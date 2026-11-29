@@ -399,6 +399,23 @@ unsafe fn poll_controller() {
     }
 }
 
+/// `NSWindowOcclusionStateVisible`: some of the window can be seen.
+const OCCLUSION_VISIBLE: usize = 1 << 1;
+
+/// Set once the key window was first found without [`OCCLUSION_VISIBLE`] (logged once).
+static KEY_OVER_OCCLUSION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the presents treat the window as unseen ([`victory_gpu::set_window_hidden`]): minimised,
+/// or with no visible part by AppKit's occlusion state. The key window counts as seen whatever that
+/// state says: on a 16 GB M4 (macOS 27.0.1) one windowed run kept `occlusionState` without its
+/// visible bit for minutes while the window was in front taking the player's keys, so every present
+/// was dropped and the window showed only its grey background. A window the player types into is
+/// on screen; once another app is in front it is no longer key and occlusion decides again.
+fn window_hidden(minimized: bool, occlusion: usize, key: bool) -> bool {
+    minimized || (occlusion & OCCLUSION_VISIBLE == 0 && !key)
+}
+
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
@@ -430,9 +447,18 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];
                 let minimized: Bool = msg_send![window, isMiniaturized];
-                // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
                 let occlusion: usize = msg_send![window, occlusionState];
-                victory_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
+                if key.as_bool()
+                    && occlusion & OCCLUSION_VISIBLE == 0
+                    && !KEY_OVER_OCCLUSION.swap(true, Ordering::Relaxed)
+                {
+                    tracing::info!(
+                        occlusion,
+                        "window: the key window reports no visible part; presenting to it anyway"
+                    );
+                }
+                let hidden = window_hidden(minimized.as_bool(), occlusion, key.as_bool());
+                victory_gpu::set_window_hidden(hidden);
                 (shown.as_bool() || minimized.as_bool()) && !finished()
             }
         });
@@ -456,6 +482,20 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_window_is_seen_whatever_its_occlusion_state() {
+        let visible = OCCLUSION_VISIBLE;
+        // Occlusion decides for a window that is not key.
+        assert!(!window_hidden(false, visible, false));
+        assert!(window_hidden(false, 0, false));
+        // The key window is seen even when AppKit reports no visible part.
+        assert!(!window_hidden(false, 0, true));
+        assert!(!window_hidden(false, visible, true));
+        // A minimised window is unseen, key or not.
+        assert!(window_hidden(true, visible, true));
+        assert!(window_hidden(true, 0, false));
+    }
 
     #[test]
     fn keys_map_to_the_pad_keys() {

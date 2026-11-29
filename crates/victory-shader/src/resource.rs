@@ -225,7 +225,7 @@ pub(crate) fn track_graphics(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = t.descriptor(inst, op, site).map_err(fail)?;
                 first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
                 if let Source::Loaded { load, .. } = source
                     && let Some((_, a)) = out.scalar.iter().find(|s| s.0 == load)
@@ -259,7 +259,7 @@ pub(crate) fn track_graphics(
                 // is no descriptor to keep alive for it.
                 Fields::Buffer { rsrc, .. } if !inst.name().ends_with("_inv") => {
                     descriptor(rsrc, Role::Resource)?;
-                    if t.stride_cleared(inst, rsrc).is_some() {
+                    if t.stride_cleared(inst, rsrc).is_some() || t.made_raw_at(inst, rsrc) {
                         out.unstrided.push(site);
                     }
                 }
@@ -380,6 +380,10 @@ struct Tracer<'a> {
     /// Live-in SGPRs whose pair an address was taken in with no root
     /// parameter filling them (tracked as title memory).
     memory_inputs: std::cell::RefCell<std::collections::BTreeSet<u8>>,
+    /// Address sums already traced, indexed by SSA value.
+    sums: std::cell::RefCell<Vec<Option<Sum>>>,
+    /// The access whose descriptor is being traced ([`Tracer::runs`]).
+    access: std::cell::Cell<Option<Site>>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -419,8 +423,29 @@ fn few_atoms(bools: &crate::structure::Bools, b: Bool) -> bool {
     true
 }
 
+/// `words` with each picked one (`Tracer::picked`, `Tracer::lane_picked`) as
+/// its pick takes it where the condition holds (`set`), or where it does not.
+fn picked_side(words: &[Term], picks: &[Option<(Value, Term, Term)>], set: bool) -> Vec<Term> {
+    words
+        .iter()
+        .zip(picks)
+        .map(|(w, p)| match p {
+            Some((_, t, f)) => {
+                if set {
+                    *t
+                } else {
+                    *f
+                }
+            }
+            None => *w,
+        })
+        .collect()
+}
+
 const MAX_ROUNDS: usize = 64;
 const MAX_JOINS: usize = 8;
+/// A spilled descriptor dword whose lane the edges of a join bring differently again.
+const SPILL: &str = "a spilled descriptor joined twice";
 
 impl<'a> Tracer<'a> {
     fn new(
@@ -479,6 +504,8 @@ impl<'a> Tracer<'a> {
             first_spilled: Default::default(),
             spill_at: Default::default(),
             memory_inputs: Default::default(),
+            sums: Default::default(),
+            access: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         // Loads from the root signature's memory are found by their address,
@@ -495,6 +522,8 @@ impl<'a> Tracer<'a> {
         }
         if !t.spilled.is_empty() {
             t.origin = t.propagate_copies(n)?;
+            // Sums traced to find them are older than these origins.
+            t.sums.take();
         }
         Ok(t)
     }
@@ -577,6 +606,45 @@ impl<'a> Tracer<'a> {
         self.p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1)
     }
 
+    /// XOR-encoded spills can decode to their original descriptor words.
+    /// Cancel equal SSA terms, including masks, only by bit-exact identities.
+    /// The bounded walk leaves genuine descriptor edits unmodified.
+    fn cancel_xor(&self, inst: &Inst, k: usize, origins: &[Option<Term>]) -> Option<Moved> {
+        let width = |i: &Inst| match i.name() { "s_xor_b32" => 1, "s_xor_b64" => 2, _ => 0 };
+        if k >= width(inst) || !matches!(inst.writes.get(k)?.0, Reg::S(0..=105)) { return None; }
+        let mut pending = vec![Term::Value(inst.writes[k].1)];
+        let mut leaves = Vec::new();
+        let mut constant = 0;
+        let mut visits = 0;
+        while let Some(t) = pending.pop() {
+            visits += 1;
+            if visits > 64 { return None; }
+            match t {
+                Term::Const(c) => constant ^= c,
+                Term::Value(v) => {
+                    if let Some(i) = self.def(v)
+                        && let Some(part) = i.writes.iter().position(|w| w.1 == v)
+                        && part < width(i)
+                        && let Fields::Sop { src, .. } = &i.fields
+                    {
+                        for op in src {
+                            pending.push(scalar_word(i, op, part, origins)?);
+                        }
+                    } else if let Some(index) = leaves.iter().position(|x| *x == v) {
+                        leaves.swap_remove(index);
+                    } else {
+                        leaves.push(v);
+                    }
+                }
+            }
+        }
+        match leaves.as_slice() {
+            [] => Some(Moved::Const(constant)),
+            [v] if constant == 0 => Some(Moved::Value(*v)),
+            _ => None,
+        }
+    }
+
     /// Optimistic copy propagation: a move's result is its source's
     /// origin, a phi's the one origin its arguments agree on.
     ///
@@ -632,7 +700,12 @@ impl<'a> Tracer<'a> {
                             .map(|pd| self.first_spilled[pd])
                             .filter(|&first| first != v)
                             .map(Moved::Value);
-                        let new = match reload.or_else(|| copy_source(inst, k)) {
+                        let new = match reload
+                            .or_else(|| copy_source(inst, k))
+                            .or_else(|| self.cancel_xor(inst, k, &o))
+                            .or_else(|| fold_scalar_pair(inst, k, &o))
+                            .or_else(|| fold_scalar(inst, k, &o))
+                        {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
                             None => match self.restored(inst, &o) {
@@ -723,6 +796,10 @@ impl<'a> Tracer<'a> {
             }
             Term::Value(v) => v,
         };
+        let index = v.0 as usize;
+        if let Some(&Some(sum)) = self.sums.borrow().get(index) {
+            return sum;
+        }
         let dynamic = Sum {
             base: None,
             offset: 0,
@@ -794,14 +871,24 @@ impl<'a> Tracer<'a> {
             return dynamic;
         };
         let (x, y) = (self.sum(a), self.sum(b));
-        if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
-            return dynamic;
+        let sum =
+            if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
+                dynamic
+            } else {
+                Sum {
+                    base: x.base.or(y.base),
+                    offset: x.offset.wrapping_add(y.offset),
+                    dynamic: x.dynamic.or(y.dynamic),
+                }
+            };
+        // The operands' origins are settled before tracing starts. Every
+        // use of this value can reuse its sum, including an opaque result.
+        let mut sums = self.sums.borrow_mut();
+        if index >= sums.len() {
+            sums.resize(index + 1, None);
         }
-        Sum {
-            base: x.base.or(y.base),
-            offset: x.offset.wrapping_add(y.offset),
-            dynamic: x.dynamic.or(y.dynamic),
-        }
+        sums[index] = Some(sum);
+        sum
     }
 
     /// The `s_getpc_b64` writing `lo` as its low dword.
@@ -1098,9 +1185,22 @@ impl<'a> Tracer<'a> {
         };
         let want = high.map_or(Term::Const(0), Term::Value);
         hi == want
-            // The high half cut to a 40-bit address (`s_bfe_u32 hi, hi, 8 bits from 0`).
+            // The high half cut to a 40- or 48-bit address (`s_bfe_u32` or `s_and_b32`).
             || matches!(hi, Term::Value(v) if self.sop2(v, &["s_bfe_u32"])
-                .is_some_and(|(_, [a, b])| a == want && b == Term::Const(0x8_0000)))
+                .is_some_and(|(_, [a, b])| a == want && matches!(b, Term::Const(0x8_0000 | 0x10_0000))))
+            || high.is_some()
+                && matches!(
+                    hi,
+                    Term::Value(v)
+                        if matches!(
+                            self.sop2(v, &["s_and_b32"]),
+                            Some((
+                                _,
+                                [a, Term::Const(0xFF | 0xFFFF)]
+                                    | [Term::Const(0xFF | 0xFFFF), a]
+                            )) if a == want
+                        )
+                )
             || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
                 |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
             ))
@@ -1216,8 +1316,8 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, in block `at`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, at: usize) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, at `at`.
+    fn descriptor(&self, inst: &Inst, op: &Operand, at: Site) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1239,9 +1339,21 @@ impl<'a> Tracer<'a> {
         if let Some(loaded) = self.stride_cleared(inst, op) {
             words = loaded;
         }
-        // Only the lanes that reach the access read the descriptor.
-        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
-        self.classify(&words, &mut Vec::new(), &mut known)
+        // Only the lanes that reach and run the access read the descriptor:
+        // at a join, lanes whose EXEC bit is clear came by an edge where it
+        // may never have been made (cool_fox fork, after its own analysis
+        // dropped a program that way).
+        let mut known = Vec::new();
+        if let Some(l) = self.lanes {
+            known.push((l.reach[at.0], true));
+            if let Some(guard) = l.guards[at.0][at.1] {
+                known.push((guard, true));
+            }
+        }
+        self.access.set(Some(at));
+        let source = self.classify(&words, &mut Vec::new(), &mut known);
+        self.access.set(None);
+        source
     }
 
     /// The source of a descriptor's words; `joins` are the phi blocks
@@ -1450,6 +1562,34 @@ impl<'a> Tracer<'a> {
         }
     }
 
+    /// The block and index of the phi that defines `w`, if one does.
+    fn phi_of(&self, w: &Term) -> Option<(usize, usize)> {
+        match *w {
+            Term::Value(v) => self.phis[v.0 as usize],
+            Term::Const(_) => None,
+        }
+    }
+
+    /// The block whose phis define some of `words` (`None` if none do); an
+    /// error if they are in several blocks, or in one a join in progress
+    /// (`joins`) came through, as a loop makes it.
+    fn joined_block(&self, words: &[Term], joins: &[usize]) -> Result<Option<usize>, &'static str> {
+        let Some((block, _)) = words.iter().find_map(|w| self.phi_of(w)) else {
+            return Ok(None);
+        };
+        if words
+            .iter()
+            .filter_map(|w| self.phi_of(w))
+            .any(|(b, _)| b != block)
+        {
+            return Err("a descriptor joined in several blocks");
+        }
+        if joins.contains(&block) {
+            return Err("a descriptor that changes in a loop");
+        }
+        Ok(Some(block))
+    }
+
     /// Words that phis of one block join, traced per predecessor (words
     /// defined before the join hold on every edge).
     fn phi(
@@ -1458,8 +1598,9 @@ impl<'a> Tracer<'a> {
         joins: &mut Vec<usize>,
         known: &mut Known,
     ) -> Result<Option<Source>, &'static str> {
+        // A phi, or a read-back of an SGPR spill whose lane a VGPR join brings ([`Self::spill_phi`]).
         let phi_of = |w: &Term| match *w {
-            Term::Value(v) => self.phis[v.0 as usize],
+            Term::Value(v) => self.phis[v.0 as usize].or_else(|| self.spill_phi(v).map(|(b, i, _)| (b, i))),
             Term::Const(_) => None,
         };
         let Some((block, _)) = words.iter().find_map(phi_of) else {
@@ -1485,11 +1626,14 @@ impl<'a> Tracer<'a> {
         let edge = |j: usize, joins: &mut Vec<usize>, known: &mut Known| {
             let edge: Vec<Term> = words
                 .iter()
-                .map(|w| match phi_of(w) {
-                    Some((_, i)) => self.origin(phis[i].args[j]),
-                    None => *w,
+                .map(|w| match (phi_of(w), *w) {
+                    (Some((_, i)), Term::Value(v)) => match self.spill_phi(v) {
+                        Some((_, _, lane)) => self.slot(phis[i].args[j], lane, &mut Vec::new()).ok().flatten().ok_or(SPILL),
+                        None => Ok(self.origin(phis[i].args[j])),
+                    },
+                    _ => Ok(*w),
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
             self.classify(&edge, joins, known)
         };
         let args = match taken.iter().position(|&t| t) {
@@ -1500,8 +1644,137 @@ impl<'a> Tracer<'a> {
             }),
             _ => (0..preds.len()).map(|j| edge(j, joins, known)).collect::<Result<_, _>>(),
         };
+        let source = match args {
+            Ok(args) => Ok(Source::Phi { block, args }),
+            // An edge holds no descriptor. With only one edge the lanes
+            // that read the descriptor can have come by, it is what the
+            // registers hold on that one (a lane that took another edge
+            // does not read it), if that can be named where it is read.
+            Err(e) => match self.only_edge(block, known) {
+                Some(j) => match edge(j, joins, known) {
+                    Ok(source) if self.anywhere(&source) => Ok(source),
+                    _ => Err(e),
+                },
+                None => Err(e),
+            },
+        };
         joins.pop();
-        Ok(Some(Source::Phi { block, args: args? }))
+        source.map(Some)
+    }
+
+    /// The one edge into the join `block` that lanes satisfying `known`
+    /// can have taken, if the lanes' paths ([`Structured`]) rule out every
+    /// other: the console compiler makes a descriptor inside a branch that
+    /// lanes failing a test skip (with `s_cbranch_execz` when none is left)
+    /// and uses it after the join, where those lanes' EXEC bits are clear
+    /// (the access's guard). None at loop headers and without the lanes'
+    /// paths. After the cool_fox fork's `only_edge`.
+    fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
+        let lanes = self.lanes?;
+        let preds = &self.p.blocks[block].preds;
+        if preds.len() < 2 || preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
+            return None;
+        }
+        let mut only = None;
+        for (j, &q) in preds.iter().enumerate() {
+            let n = known.len();
+            known.push((lanes.reach[q], true));
+            if let LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } = lanes.exits[q]
+                && taken != not_taken
+            {
+                known.push((when, taken == block));
+            }
+            let possible = meet(lanes, known);
+            known.truncate(n);
+            if possible {
+                if only.is_some() {
+                    return None;
+                }
+                only = Some(j);
+            }
+        }
+        only
+    }
+
+    /// Whether lowering can make a handle for `source` in any block: its
+    /// heap index comes from root parameters and constants alone (a table
+    /// offset the code computes exists only where the load is).
+    fn anywhere(&self, source: &Source) -> bool {
+        match source {
+            Source::Constant(_) => true,
+            Source::Built { address, .. } => address.dynamic.is_none(),
+            Source::Loaded { load, .. } => {
+                let inst = self.inst(*load);
+                match &inst.fields {
+                    Fields::Smem {
+                        base,
+                        offset,
+                        soffset,
+                        ..
+                    } => self
+                        .smem_address(inst, base, *offset, soffset)
+                        .is_ok_and(|a| a.dynamic.is_none()),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// For a `v_readlane_b32` of a constant lane whose VGPR value, past `v_writelane_b32` of other
+    /// lanes, is a phi: that phi's block and index, and the lane. The SGPR spilled there is what
+    /// each edge's VGPR holds in that lane ([`Self::slot`]).
+    fn spill_phi(&self, v: Value) -> Option<(usize, usize, u32)> {
+        let read = self.def(v).filter(|i| i.name() == "v_readlane_b32")?;
+        let Fields::Valu(f) = &read.fields else { return None };
+        let [Operand::Vector { reg, .. }, lane] = f.src[..] else { return None };
+        let lane = lane_of(lane)?;
+        let mut x = read.read(Reg::V(reg))?;
+        loop {
+            if let Some((b, i)) = self.phis[x.0 as usize] {
+                return Some((b, i, lane));
+            }
+            let w = self.def(x).filter(|i| i.name() == "v_writelane_b32")?;
+            let Fields::Valu(f) = &w.fields else { return None };
+            let (Some(Operand::Vector { reg, .. }), [_, at]) = (f.dst, &f.src[..]) else { return None };
+            if lane_of(*at)? == lane {
+                return None;
+            }
+            x = w.read(Reg::V(reg))?;
+        }
+    }
+
+    /// The origin of what lane `lane` of VGPR value `v` holds when only `v_writelane_b32` fills
+    /// it: the SGPR (or constant) written there, the same through every edge of a join.
+    fn slot(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Term>, ()> {
+        if let Some((b, i)) = self.phis[v.0 as usize] {
+            // A loop's back edge brings what the loop entered with.
+            if seen.contains(&v) {
+                return Ok(None);
+            }
+            seen.push(v);
+            let mut found = None;
+            for &a in &self.p.blocks[b].phis[i].args {
+                if let Some(t) = self.slot(a, lane, seen)? {
+                    if found.is_some_and(|f| f != t) {
+                        return Err(());
+                    }
+                    found = Some(t);
+                }
+            }
+            return Ok(found);
+        }
+        let w = self.def(v).filter(|i| i.name() == "v_writelane_b32").ok_or(())?;
+        let Fields::Valu(f) = &w.fields else { return Err(()) };
+        let (Some(Operand::Vector { reg, .. }), [value, at]) = (f.dst, &f.src[..]) else { return Err(()) };
+        if lane_of(*at).ok_or(())? != lane {
+            return self.slot(w.read(Reg::V(reg)).ok_or(())?, lane, seen);
+        }
+        self.term(w, value).map(Some).ok_or(())
     }
 
     /// Whether some lane goes from block `q` to `b` (true without the
@@ -1551,25 +1824,9 @@ impl<'a> Tracer<'a> {
             return Err("a descriptor joined too often");
         }
         joins.push(usize::MAX);
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
         let args = [true, false]
             .into_iter()
-            .map(|set| self.classify(&side(set), joins, known))
+            .map(|set| self.classify(&picked_side(words, &picks, set), joins, known))
             .collect::<Result<_, _>>();
         joins.pop();
         Ok(Some(Source::Select { scc, args: args? }))
@@ -1749,21 +2006,38 @@ impl<'a> Tracer<'a> {
         (x == d1).then_some([w0, d1, d2, d3])
     }
 
+    fn made_raw_at(&self, inst: &Inst, op: &Operand) -> bool {
+        let own_format = matches!(inst.fields, Fields::Buffer { format: Some(_), .. });
+        if !own_format && inst.name().contains("format") {
+            return false;
+        }
+        let Operand::Scalar { code, dwords: 4 } = *op else {
+            return false;
+        };
+        let Some(words) = (0..4)
+            .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        self.made_raw(&words).is_some()
+    }
+
     /// The loaded words of a buffer descriptor whose dword 1 is the load's ANDed with a constant
     /// that clears the whole stride and nothing else (bits 16-29 cleared; the base address bits
-    /// 0-15 and the swizzle bits 30-31 kept), for a buffer access that is not typed. With
-    /// stride 0 the address is base + offsets (the index times the stride adds nothing, RDNA2
-    /// ISA 8.1.5), which the loaded view's raw access gives once the index is dropped
-    /// (`Resources::unstrided`).
+    /// 0-15 and the swizzle bits 30-31 kept), for a buffer access that does not use the view's
+    /// typed format (`tbuffer_load_format_*` names its own). With stride 0 the address is
+    /// base + offsets (the index times the stride adds nothing, RDNA2 ISA 8.1.5), which the loaded
+    /// view's raw access gives once the index is dropped (`Resources::unstrided`).
     // Guess: the bounds stay the host view's size. That is the console's when the title's V#
     // checks raw bounds in bytes (OOB_SELECT 3, no swizzle: offset + payload > num_records, in
     // bytes with stride 0, ISA tables 33 and 35); select 0 would put every access out of range,
     // and select 1 would check the dropped index against num_records.
     fn stride_cleared(&self, inst: &Inst, op: &Operand) -> Option<Vec<Term>> {
-        let Fields::Buffer { format: None, .. } = inst.fields else {
+        let Fields::Buffer { format, .. } = inst.fields else {
             return None;
         };
-        if inst.name().contains("format") {
+        if format.is_none() && inst.name().contains("format") {
             return None;
         }
         let Operand::Scalar { code, dwords: 4 } = *op else {
@@ -1898,12 +2172,95 @@ impl<'a> Tracer<'a> {
         let Some(&Some(guard)) = lanes.guards.get(site.0).and_then(|g| g.get(site.1)) else {
             return Ok(());
         };
+        if self.access.get().is_some_and(|at| self.ran_under(at, site)) {
+            return Ok(());
+        }
         let mut skips = known.clone();
         skips.extend([(lanes.reach[site.0], true), (guard, false)]);
         if meet(lanes, &skips) {
             return Err("a per-lane descriptor written where some lanes may keep the old one");
         }
         Ok(())
+    }
+
+    /// Whether every lane that runs the access at `at` ran the copy at
+    /// `copy` (whose value the access reads, so the copy's block ran on the
+    /// way): the access's EXEC holds no lane the copy's EXEC did not
+    /// ([`Tracer::exec_within`]). A waterfall loop's EXEC starts as the
+    /// EXEC before it and each pass only takes lanes out, which the lane
+    /// conditions cannot tell where the loop's header forgets them.
+    fn ran_under(&self, at: Site, copy: Site) -> bool {
+        let (access, copy) = (self.inst(at), self.inst(copy));
+        let halves: &[u8] = if self.p.wave64 { &[0, 1] } else { &[0] };
+        halves.iter().all(
+            |&h| match (access.read(Reg::S(EXEC + h)), copy.read(Reg::S(EXEC + h))) {
+                (Some(e), Some(x)) => self.exec_within(e, x, h, &mut Vec::new()),
+                _ => false,
+            },
+        )
+    }
+
+    /// Whether lane mask half `v` (low dword 0, high 1: `half`) holds no lane
+    /// `x` does not: `x` itself, a phi of such, or a lane-mask operation that
+    /// keeps or takes out lanes of such (`and` of one, `andn2` or
+    /// `andn2_wrexec` of its first, `or` and `xor` of both, `v_cmpx` of the
+    /// EXEC it reads, the old EXEC an `_saveexec` saves). Going round a loop
+    /// back to a value being checked holds: lanes enter it only from the
+    /// rest.
+    fn exec_within(&self, v: Value, x: Value, half: u8, seen: &mut Vec<Value>) -> bool {
+        if v == x || seen.contains(&v) {
+            return true;
+        }
+        seen.push(v);
+        if let Some((b, i)) = self.phis[v.0 as usize] {
+            let args = self.p.blocks[b].phis[i].args.clone();
+            return args.iter().all(|&a| self.exec_within(a, x, half, seen));
+        }
+        let Some(inst) = self.def(v) else {
+            return false;
+        };
+        let exec_in = inst.read(Reg::S(EXEC + half));
+        let within = |l: &Self, w: Option<Value>, seen: &mut Vec<Value>| {
+            w.is_some_and(|w| l.exec_within(w, x, half, seen))
+        };
+        let name = inst.name();
+        if name.starts_with("v_cmpx_") {
+            return inst.write(Reg::S(EXEC + half)) == Some(v) && within(self, exec_in, seen);
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let width = if self.p.wave64 { "_b64" } else { "_b32" };
+        let Some(op) = name.strip_prefix("s_").and_then(|n| n.strip_suffix(width)) else {
+            return false;
+        };
+        // A source operand's half, or an inline 0 (no lanes).
+        let operand = |k: usize| -> Option<Option<Value>> {
+            match *src.get(k)? {
+                Operand::Scalar { code, .. } if code != NULL => {
+                    Some(Some(inst.read(Reg::S(code + half))?))
+                }
+                Operand::Const(128) => Some(None),
+                _ => None,
+            }
+        };
+        let arg = |l: &Self, k: usize, seen: &mut Vec<Value>| match operand(k) {
+            Some(None) => true,
+            Some(w) => within(l, w, seen),
+            None => false,
+        };
+        let to_exec = inst.write(Reg::S(EXEC + half)) == Some(v);
+        match op {
+            "mov" => arg(self, 0, seen),
+            "and" => arg(self, 0, seen) || arg(self, 1, seen),
+            "andn2" => arg(self, 0, seen),
+            "or" | "xor" => arg(self, 0, seen) && arg(self, 1, seen),
+            "and_saveexec" if to_exec => arg(self, 0, seen) || within(self, exec_in, seen),
+            "andn2_saveexec" if to_exec => arg(self, 0, seen),
+            "andn2_wrexec" => arg(self, 0, seen),
+            _ if op.ends_with("_saveexec") && !to_exec => within(self, exec_in, seen),
+            _ => false,
+        }
     }
 
     /// The source of descriptor dwords each lane holds its own of (a
@@ -2040,28 +2397,12 @@ impl<'a> Tracer<'a> {
         joins.push(usize::MAX);
         // Each side holds where the lane's bit of the mask is set, or clear.
         let bit = self.lanes.and_then(|l| l.masks.get(&mask).copied());
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
         let args = [true, false]
             .into_iter()
             .map(|set| {
                 let n = known.len();
                 known.extend(bit.map(|b| (b, set)));
-                let arg = self.per_lane(&side(set), joins, known);
+                let arg = self.per_lane(&picked_side(words, &picks, set), joins, known);
                 known.truncate(n);
                 arg
             })
@@ -2112,19 +2453,9 @@ impl<'a> Tracer<'a> {
         joins: &mut Vec<usize>,
         known: &mut Known,
     ) -> Result<Option<Source>, &'static str> {
-        let phi_of = |w: &Term| match *w {
-            Term::Value(v) => self.phis[v.0 as usize],
-            Term::Const(_) => None,
-        };
-        let Some((block, _)) = words.iter().find_map(phi_of) else {
+        let Some(block) = self.joined_block(words, joins)? else {
             return Ok(None);
         };
-        if words.iter().filter_map(phi_of).any(|(b, _)| b != block) {
-            return Err("a descriptor joined in several blocks");
-        }
-        if joins.contains(&block) {
-            return Err("a descriptor that changes in a loop");
-        }
         let preds = &self.p.blocks[block].preds;
         if preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
             // shortcut: what a lane holds after some passes is not traced.
@@ -2138,7 +2469,7 @@ impl<'a> Tracer<'a> {
         // one the join does not reach.
         for w in words {
             if let Term::Value(v) = *w
-                && phi_of(w).is_none()
+                && self.phi_of(w).is_none()
                 && let Some((d, _)) = self.defs[v.0 as usize]
                 && (d == block || self.reaches(block, d))
             {
@@ -2166,7 +2497,7 @@ impl<'a> Tracer<'a> {
             let arg = if meet(lanes, known) {
                 let edge: Vec<Term> = words
                     .iter()
-                    .map(|w| match phi_of(w) {
+                    .map(|w| match self.phi_of(w) {
                         Some((_, i)) => Term::Value(phis[i].args[j]),
                         None => *w,
                     })
@@ -2621,7 +2952,7 @@ pub(crate) fn vertex_roots_match_rebased(
     }
     let mut found = false;
     for (b, block) in p.blocks.iter().enumerate() {
-        for inst in &block.insts {
+        for (i, inst) in block.insts.iter().enumerate() {
             let address = |t: &Tracer<'_>| match &inst.fields {
                 Fields::Smem { base, offset, soffset, .. } if inst.name().starts_with("s_load_") => {
                     t.smem_address(inst, base, *offset, soffset).map(Some)
@@ -2634,7 +2965,7 @@ pub(crate) fn vertex_roots_match_rebased(
                         || inst.name().starts_with("buffer_load_")
                         || inst.name().starts_with("tbuffer_load_") =>
                 {
-                    t.descriptor(inst, rsrc, b).map(|src| match src {
+                    t.descriptor(inst, rsrc, (b, i)).map(|src| match src {
                         Source::Built { address, .. } => Some(address),
                         _ => None,
                     })
@@ -2902,6 +3233,122 @@ pub(crate) fn lane_of(op: Operand) -> Option<u32> {
     match op {
         Operand::Const(c) => inline(c),
         Operand::Literal(x) => Some(x),
+        _ => None,
+    }
+}
+
+/// Fold scalar descriptor construction using already-proven operands. SCC is
+/// deliberately left to instruction lowering; only the destination dword is
+/// replaced. In particular, no loaded descriptor field is guessed constant.
+fn fold_scalar(inst: &Inst, k: usize, origins: &[Option<Term>]) -> Option<Moved> {
+    let Fields::Sop { src, .. } = &inst.fields else { return None };
+    if k != 0 || !matches!(inst.writes.first()?.0, Reg::S(0..=105)) {
+        return None;
+    }
+    let term = |op: &Operand| match *op {
+        Operand::Const(c) => inline(c).map(Term::Const),
+        Operand::Literal(c) => Some(Term::Const(c)),
+        Operand::Scalar { code: NULL, .. } => Some(Term::Const(0)),
+        Operand::Scalar { code, dwords: 1 } => origins[inst.read(Reg::S(code))?.0 as usize],
+        _ => None,
+    };
+    let a = term(src.first()?)?;
+    let b = src.get(1).and_then(term);
+    let moved = |t| match t { Term::Const(c) => Moved::Const(c), Term::Value(v) => Moved::Value(v) };
+    // These are identities for every bit pattern, including untracked data.
+    match (inst.name(), a, b) {
+        ("s_and_b32", _, Some(Term::Const(0)))
+        | ("s_and_b32", Term::Const(0), _) => return Some(Moved::Const(0)),
+        ("s_and_b32", x, Some(Term::Const(u32::MAX)))
+        | ("s_or_b32" | "s_xor_b32", x, Some(Term::Const(0))) => return Some(moved(x)),
+        ("s_and_b32", Term::Const(u32::MAX), Some(x))
+        | ("s_or_b32" | "s_xor_b32", Term::Const(0), Some(x)) => return Some(moved(x)),
+        _ => {}
+    }
+    let Term::Const(a) = a else { return None };
+    let b = match b { Some(Term::Const(b)) => Some(b), _ => None };
+    let value = match inst.name() {
+        "s_not_b32" => !a,
+        "s_brev_b32" => a.reverse_bits(),
+        "s_and_b32" => a & b?,
+        "s_or_b32" => a | b?,
+        "s_xor_b32" => a ^ b?,
+        "s_andn2_b32" => a & !b?,
+        "s_orn2_b32" => a | !b?,
+        "s_nand_b32" => !(a & b?),
+        "s_nor_b32" => !(a | b?),
+        "s_xnor_b32" => !(a ^ b?),
+        "s_lshl_b32" => a << (b? & 31),
+        "s_lshr_b32" => a >> (b? & 31),
+        "s_ashr_i32" => ((a as i32) >> (b? & 31)) as u32,
+        "s_add_u32" | "s_add_i32" => a.wrapping_add(b?),
+        "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(b?),
+        "s_mul_i32" => a.wrapping_mul(b?),
+        "s_min_u32" => a.min(b?),
+        "s_max_u32" => a.max(b?),
+        "s_min_i32" => (a as i32).min(b? as i32) as u32,
+        "s_max_i32" => (a as i32).max(b? as i32) as u32,
+        "s_bfm_b32" => ((1u32 << (a & 31)) - 1) << (b? & 31),
+        "s_bfe_u32" => {
+            let b = b?;
+            let width = (b >> 16) & 0x7f;
+            if width == 0 { 0 } else { (a >> (b & 31)) & u32::MAX.checked_shr(32u32.saturating_sub(width)).unwrap_or(0) }
+        }
+        _ => return None,
+    };
+    Some(Moved::Const(value))
+}
+
+/// One scalar operand dword, respecting integer pair sign extension.
+fn scalar_word(inst: &Inst, op: &Operand, part: usize, origins: &[Option<Term>]) -> Option<Term> {
+    match *op {
+        Operand::Scalar { code: NULL, .. } => Some(Term::Const(0)),
+        Operand::Scalar { code, dwords } if part < usize::from(dwords) => {
+            origins[inst.read(Reg::S(code + part as u8))?.0 as usize]
+        }
+        Operand::Const(c @ 128..=208) => {
+            let lo = inline(c)?;
+            Some(Term::Const(if part == 0 { lo } else { ((lo as i32) >> 31) as u32 }))
+        }
+        Operand::Literal(c) if part == 0 || c < 0x8000_0000 => Some(Term::Const(if part == 0 { c } else { 0 })),
+        _ => None,
+    }
+}
+
+/// Dword-wise identities of scalar pairs preserve loaded descriptors too.
+/// BFM's inputs are 32-bit counts even though its result is a pair; both
+/// counts use six bits (RDNA2 S_BFM_B64), including width 0 producing 0.
+fn fold_scalar_pair(inst: &Inst, k: usize, origins: &[Option<Term>]) -> Option<Moved> {
+    let Fields::Sop { src, .. } = &inst.fields else { return None };
+    if k >= 2 || !matches!(inst.writes.get(k)?.0, Reg::S(0..=105)) {
+        return None;
+    }
+    let word = |op, part| scalar_word(inst, op, part, origins);
+    if inst.name() == "s_bfm_b64" {
+        let (Term::Const(width), Term::Const(shift)) = (word(src.first()?, 0)?, word(src.get(1)?, 0)?) else { return None };
+        let mask = ((1u64 << (width & 63)) - 1) << (shift & 63);
+        return Some(Moved::Const((mask >> (32 * k)) as u32));
+    }
+    let name = match inst.name() {
+        "s_and_b64" => "and", "s_or_b64" => "or", "s_xor_b64" => "xor",
+        "s_andn2_b64" => "andn", "s_orn2_b64" => "orn",
+        _ => return None,
+    };
+    let (a, b) = (word(src.first()?, k)?, word(src.get(1)?, k)?);
+    let moved = |t| match t { Term::Const(c) => Moved::Const(c), Term::Value(v) => Moved::Value(v) };
+    match (name, a, b) {
+        ("and", _, Term::Const(0)) | ("and", Term::Const(0), _)
+        | ("andn", _, Term::Const(u32::MAX)) => Some(Moved::Const(0)),
+        ("and", x, Term::Const(u32::MAX)) | ("and", Term::Const(u32::MAX), x)
+        | ("or" | "xor" | "andn", x, Term::Const(0))
+        | ("or" | "xor", Term::Const(0), x)
+        | ("orn", x, Term::Const(u32::MAX)) => Some(moved(x)),
+        ("or", _, Term::Const(u32::MAX)) | ("or", Term::Const(u32::MAX), _)
+        | ("orn", _, Term::Const(0)) => Some(Moved::Const(u32::MAX)),
+        (_, Term::Const(a), Term::Const(b)) => Some(Moved::Const(match name {
+            "and" => a & b, "or" => a | b, "xor" => a ^ b,
+            "andn" => a & !b, "orn" => a | !b, _ => unreachable!(),
+        })),
         _ => None,
     }
 }
@@ -3586,6 +4033,34 @@ pub(crate) mod tests {
         assert_eq!(value(3, 1), Term::Const(0x00C0_0000));
     }
 
+    #[test]
+    fn constant_scalar_descriptor_words_fold_without_guessing_loaded_bits() {
+        // SOP2 s2, s0, s1 after literal moves: expected exact 32-bit word.
+        let cases: &[(u32, u32, u32, u32)] = &[
+            (0x00, u32::MAX, 1, 0), (0x01, 0, 1, u32::MAX),
+            (0x06, 0xffff_fffe, 1, 0xffff_fffe), (0x09, 0xffff_fffe, 1, 0xffff_fffe),
+            (0x0e, 0xf0, 0x33, 0x30), (0x10, 0xf0, 0x33, 0xf3),
+            (0x12, 0xf0, 0x33, 0xc3), (0x14, 0xf0, 0x33, 0xc0),
+            (0x16, 0xf0, 0x33, 0xffff_fffc), (0x18, 0xf0, 0x33, 0xffff_ffcf),
+            (0x1a, 0xf0, 0x33, 0xffff_ff0c), (0x1c, 0xf0, 0x33, 0xffff_ff3c),
+            (0x1e, 1, 36, 16), (0x20, 0x8000_0000, 36, 0x0800_0000),
+            (0x22, 0x8000_0000, 36, 0xf800_0000),
+            (0x24, 12, 12, 0x00ff_f000), (0x26, u32::MAX, 3, 0xffff_fffd),
+            (0x27, 0x1234_5678, 0x0008_0008, 0x56),
+            (0x27, 0x1234_5678, 0x0000_0008, 0),
+            (0x27, 0x1234_5678, 0x0020_0008, 0x0012_3456),
+        ];
+        for &(op, a, b, expected) in cases {
+            let words = [0xBE80_03FF, a, 0xBE81_03FF, b,
+                0x8002_0100 | (op << 23), S_ENDPGM];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            let t = Tracer::new(&p, &[], HwStage::Cs, None).unwrap();
+            let dst = p.blocks[0].insts[2].write(Reg::S(2)).unwrap();
+            assert_eq!(t.origin(dst), Term::Const(expected), "opcode {op:x}");
+        }
+    }
+
     /// A register kept in a second one across an inner loop that restores
     /// it, inside a loop whose entry value is itself a loop's phi: s2 at
     /// 0x08 and at 0x0c is s2 at 0x04 whichever way it is reached. The
@@ -3718,6 +4193,249 @@ pub(crate) mod tests {
             HwStage::Cs,
         );
         assert_eq!(r.scalar, [((0, 0), at(MEMORY, 0)), ((0, 1), at(MEMORY, 0))]);
+    }
+
+    #[test]
+    fn root_constant_zero_offsets_tables_and_root_descriptors() {
+        // RootType::Constants dword 0 (s0) as an SMEM soffset and via s_add_u32
+        // on a descriptor table base (s2).
+        let r = track_words(
+            &[
+                0xBE84_0302, // s_mov_b32 s4, s2
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0x0000_0020, // s_load_dwordx4 s[8:11], s[4:5], s0 offset:0x20
+                0x8006_0002, // s_add_u32 s6, s2, s0
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xF408_0303,
+                0xFA00_0040, // s_load_dwordx4 s[12:15], s[6:7], 0x40
+                0xE030_1000,
+                0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+                0xE070_1000,
+                0x8003_0100, // buffer_store_dword v1, v0, s[12:15], 0 offen
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Table, 2, 1)],
+            HwStage::Cs,
+        );
+        let c0 = r.params.iter().find(|p| (p.1, p.2) == (0, 0)).unwrap().0;
+        assert_eq!(
+            r.scalar,
+            [
+                (
+                    (0, 2),
+                    Address {
+                        param: 1,
+                        offset: 0x20,
+                        dynamic: Some(c0),
+                    },
+                ),
+                (
+                    (0, 5),
+                    Address {
+                        param: 1,
+                        offset: 0x40,
+                        dynamic: Some(c0),
+                    },
+                ),
+            ]
+        );
+        assert_eq!(r.descriptors.len(), 2);
+
+        // Spilled RootType::Constants dword 0 (user data 16) as a table soffset.
+        let spilled = track_words(
+            &[
+                0xBE82_0300, // s_mov_b32 s2, s0
+                0x8703_FF01,
+                0x0000_00FF, // s_and_b32 s3, s1, 0xff
+                0xF400_0101,
+                0xFA00_0000, // s_load_dword s4, s[2:3], 0x0 (user data 16)
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xF408_0203,
+                0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
+                S_ENDPGM,
+            ],
+            &[param(Table, 6, 1), param(Constants, 16, 2)],
+            HwStage::Cs,
+        );
+        let sc0 = spilled
+            .params
+            .iter()
+            .find(|p| (p.1, p.2) == (1, 0))
+            .unwrap()
+            .0;
+        assert_eq!(
+            spilled.scalar,
+            [
+                ((0, 2), at(USER_DATA, 0x40)),
+                (
+                    (0, 4),
+                    Address {
+                        param: 0,
+                        offset: 0,
+                        dynamic: Some(sc0),
+                    },
+                ),
+            ]
+        );
+
+        // RootType::Constants dword 0 as byte offset on RootType::Descriptor
+        // (s_load_dword and global_load_dword), while (dword 0, dword 1) as a
+        // 64-bit pointer still classifies as MEMORY.
+        let desc = track_words(
+            &[
+                0xF400_0101,
+                0x0000_0008, // s_load_dword s4, s[2:3], s0 offset:0x8
+                0x7E02_0200, // v_mov_b32 v1, s0
+                0xDC30_800C,
+                0x0202_0001, // global_load_dword v2, v1, s[2:3] offset:12
+                0x4A06_0290, // v_add_nc_u32 v3, 16, v1
+                0xDC30_8004,
+                0x0402_0003, // global_load_dword v4, v3, s[2:3] offset:4
+                0xF400_0180,
+                0xFA00_0000, // s_load_dword s6, s[0:1], null
+                0xDC30_8000,
+                0x0500_0000, // global_load_dword v5, v0, s[0:1]
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Descriptor, 2, 2)],
+            HwStage::Cs,
+        );
+        let dc0 = desc.params.iter().find(|p| (p.1, p.2) == (0, 0)).unwrap().0;
+        assert_eq!(
+            desc.scalar,
+            [
+                (
+                    (0, 0),
+                    Address {
+                        param: 1,
+                        offset: 8,
+                        dynamic: Some(dc0),
+                    },
+                ),
+                (
+                    (0, 2),
+                    Address {
+                        param: 1,
+                        offset: 12,
+                        dynamic: Some(dc0),
+                    },
+                ),
+                (
+                    (0, 4),
+                    Address {
+                        param: 1,
+                        offset: 20,
+                        dynamic: Some(dc0),
+                    },
+                ),
+                ((0, 5), at(MEMORY, 0)),
+                ((0, 6), at(MEMORY, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn root_constant_zero_offsets_emit_to_dxil() {
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, StageIo, UsedResource};
+
+        let words: &[u32] = &[
+            0xBE86_0302, // s_mov_b32 s6, s2
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203,
+            0x0000_0000, // s_load_dwordx4 s[8:11], s[6:7], s0
+            0x800C_0002, // s_add_u32 s12, s2, s0
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF408_0306,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[12:13], 0x20
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0xDC30_8008,
+            0x0204_0001, // global_load_dword v2, v1, s[4:5] offset:8
+            0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0300, // buffer_load_dword v3, v0, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A04_0702, // v_add_nc_u32 v2, v2, v3
+            0xE070_1000,
+            0x8003_0200, // buffer_store_dword v2, v0, s[12:15], 0 offen
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    slot: 0,
+                    ..param(Constants, 0, 2)
+                },
+                RootParam {
+                    slot: 1,
+                    ..param(Table, 2, 1)
+                },
+                RootParam {
+                    slot: 2,
+                    ..param(Descriptor, 4, 2)
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 2,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let empty = crate::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+        let shader = crate::emit::emit(&empty, &native, &p, &st, &io, &res).unwrap();
+        assert!(!shader.memory);
+        assert!(shader.user_data.contains(&crate::emit::UserData {
+            index: 0,
+            slot: 0,
+            root: Constants,
+            dword: 0,
+        }));
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut shader.dxil.clone())
+                .expect("DXIL validation failed");
+        }
     }
 
     /// A live-in SGPR pair the layout does not declare holds a title-memory
@@ -3984,6 +4702,37 @@ pub(crate) mod tests {
         0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
         0xBF81_0000, // s_endpgm
     ];
+
+    /// The waterfall loop of [`WATERFALL_JOINED_WAVE32`] over one image
+    /// descriptor that is the same in every lane, moved into v[4:11] after
+    /// `v_cmpx_gt_u32` narrowed EXEC to the lanes below 16: the lanes above
+    /// keep their old VGPRs, but the loop starts with that EXEC and each
+    /// pass only takes lanes out, so no lane that samples skipped the move.
+    /// v12 starts at 0; the sample goes to the buffer at dword 16 of the
+    /// table, at lane * 4, in every lane.
+    pub(crate) fn waterfall_narrowed_wave32() -> Vec<u32> {
+        let joined = WATERFALL_JOINED_WAVE32;
+        // Up to and including s_waitcnt lgkmcnt(0).
+        let wait = joined.iter().position(|&w| w == 0xBF8C_C07F).unwrap();
+        // From the loop's first v_readfirstlane_b32 on.
+        let read = joined.iter().position(|&w| w == 0x7E18_0504).unwrap();
+        let mut w: Vec<u32> = joined[..=wait].to_vec();
+        w.extend([
+            0x7E18_0280, // v_mov_b32 v12, 0
+            0xBE97_037E, // s_mov_b32 s23, exec_lo
+            0x7DA8_0090, // v_cmpx_gt_u32 16, v0
+            0x7E08_0218, // v_mov_b32 v4, s24
+            0x7E0A_0219, // v_mov_b32 v5, s25
+            0x7E0C_021A, // v_mov_b32 v6, s26
+            0x7E0E_021B, // v_mov_b32 v7, s27
+            0x7E10_021C, // v_mov_b32 v8, s28
+            0x7E12_021D, // v_mov_b32 v9, s29
+            0x7E14_021E, // v_mov_b32 v10, s30
+            0x7E16_021F, // v_mov_b32 v11, s31
+        ]);
+        w.extend(&joined[read..]);
+        w
+    }
 
     /// The console compiler's waterfall (Grand Theft Auto VI's ray-tracing
     /// resolve and others): each lane holds its entry's byte offset in the
@@ -4708,6 +5457,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_per_lane_descriptor_moved_under_the_exec_its_waterfall_starts_with_is_traced() {
+        let words = waterfall_narrowed_wave32();
+        let r = waterfall(&words, false).unwrap();
+        let image = r
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Resource)
+            .unwrap();
+        let Source::Loaded { load, first: 0 } = image.source else {
+            panic!("{:?}", image.source)
+        };
+        let a = r.scalar.iter().find(|s| s.0 == load).unwrap().1;
+        assert_eq!((a.param, a.offset), (0, 0));
+    }
+
+    #[test]
     fn a_per_lane_descriptor_some_lanes_do_not_write_fails() {
         // The else arm of WATERFALL_JOINED_WAVE32 not skipped (its
         // s_cbranch_execz an s_nop): it runs with EXEC clear in the lanes
@@ -4871,5 +5636,65 @@ pub(crate) mod tests {
         let inf2 = infer_roots(&p2, &[], HwStage::Vs).unwrap();
         assert!(inf2.heaps.is_empty());
         assert_eq!(inf2.vertex_table, None);
+    }
+
+    #[test]
+    fn a_guarded_access_excludes_dead_lane_edges_at_a_join() {
+        // Lanes failing `v_cmp_gt_u32` clear EXEC and take `s_cbranch_execz`
+        // directly to the join block without initializing the immediate
+        // sampler `s[8:11]`. The join's `image_sample_lz` is guarded by EXEC,
+        // so only the arm where `s[8:11]` was built can execute it.
+        let code: Vec<u8> = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+            0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+            0xBF88_0004, // s_cbranch_execz -> join (skips 4 dwords)
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xBE8A_0380, // s_mov_b32 s10, 0
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xF09C_0F08,
+            0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let text: Vec<String> = crate::gfx10::decode(&code)
+            .unwrap()
+            .iter()
+            .map(|i| i.text(true))
+            .collect();
+        for want in [
+            "v_cmp_gt_u32 vcc, 16, v0",
+            "s_and_b32 exec_lo, exec_lo, vcc_lo",
+            "s_cbranch_execz",
+            "image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]",
+        ] {
+            assert!(
+                text.iter().any(|t| t.contains(want)),
+                "{want:?} not in {text:?}"
+            );
+        }
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let structured = lanes(&p).expect("structured form");
+        assert!(
+            structured.guards[2][0].is_some(),
+            "join access must carry an EXEC guard"
+        );
+        let r = track(&p, &[param(Table, 0, 1)], HwStage::Cs, Some(&structured)).unwrap();
+        assert!(
+            r.descriptors
+                .iter()
+                .any(|d| d.role == Role::Sampler && d.source == Source::Constant(vec![0; 4])),
+            "guarded join should resolve the immediate sampler from the live arm: {:?}",
+            r.descriptors
+        );
     }
 }

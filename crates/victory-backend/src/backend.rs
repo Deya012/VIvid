@@ -149,11 +149,60 @@ pub trait ComputeBackend {
     fn create_fence(&self, initial: u64) -> Result<Self::Fence, String>;
     /// Wrap `ptr..ptr+len` (page-aligned) without copying; it stays mapped while the buffer lives.
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String>;
+    /// A buffer over `len` bytes (a multiple of 64 KiB) that no single mapping holds: zero-filled
+    /// memory in which each piece `(at, src, n)` (64 KiB multiples) shows the `n` bytes mapped at
+    /// `src`, the same physical pages and not a copy, at offset `at`. Returns the buffer and
+    /// where the host maps its bytes; that mapping lives as long as the GPU uses the buffer. The
+    /// pieces are the pages as they are mapped now: mapping something else at `src` later does
+    /// not change what the buffer shows. For title ranges whose pages come from several pools
+    /// (a title maps 64 KiB physical pages into its reservations in any order, and makes buffer
+    /// views across them).
+    fn wrap_title_span(&self, _len: usize, _pieces: &[(usize, *mut u8, usize)]) -> Result<(Self::Buffer, *mut u8), String> {
+        Err("this backend wraps single mappings only".into())
+    }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
     fn allocated_bytes(&self) -> u64 {
         0
     }
+    /// The wraps of title memory and the buffer-backed texture views the backend made that are
+    /// still alive, whoever holds them (a heap entry, a cache, work in flight), with their bytes:
+    /// `[(wraps, bytes), (views, bytes)]`. Zero where the backend cannot tell.
+    fn live_wraps(&self) -> [(usize, u64); 2] {
+        [(0, 0); 2]
+    }
+    /// An identity of `buffer` for [`Self::stale_wraps`] (0 where the backend has none).
+    fn buffer_id(&self, _buffer: &Self::Buffer) -> usize {
+        0
+    }
+    /// For a trace: the wraps of title memory still alive in the backend that are not among
+    /// `current` (ids from [`Self::buffer_id`]: what the host still uses), their bytes, how many
+    /// buffer-backed texture views alive have one of them as their parent, and the objects'
+    /// retain counts. Empty where the backend cannot tell.
+    fn stale_wraps(&self, _current: &[usize]) -> String {
+        String::new()
+    }
+    /// The ids of the wraps [`Self::stale_wraps`] counts.
+    fn stale_wrap_ids(&self, _current: &[usize]) -> Vec<usize> {
+        Vec::new()
+    }
+    /// A mark of the work submitted so far, for [`Self::work_done`]; `None` where the backend
+    /// cannot tell when submitted work has finished (the caller then keeps its own bound).
+    fn work_mark(&self) -> Option<u64> {
+        None
+    }
+    /// Whether every piece of work submitted before `mark` ([`Self::work_mark`]) has finished on
+    /// the GPU, completed or failed: what it read may be let go now.
+    fn work_done(&self, _mark: u64) -> bool {
+        true
+    }
+    /// Whether [`Self::note_fill`] keeps what it is told (`VICTORY_TRACE_GATE=1` on Metal).
+    fn traces_fills(&self) -> bool {
+        false
+    }
+    /// What the fill about to be encoded at pointer `at` writes (title address, pool or span and
+    /// offset), for the report of a command buffer that fails.
+    fn note_fill(&self, _at: *const u8, _what: String) {}
     /// A zeroed buffer of the host's own (`len` bytes) and where the CPU writes it. It lives
     /// while the caller or work submitted with it holds it: memory the GPU reads after the
     /// caller let go (a page table that was replaced) must not be the caller's to free.

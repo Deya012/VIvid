@@ -9,6 +9,14 @@ use std::collections::HashMap;
 
 use crate::structure::Map;
 
+mod rect;
+mod synchronized;
+mod exchanges;
+#[cfg(test)]
+mod execute;
+#[cfg(test)]
+pub(crate) use execute::TestProgram;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
@@ -105,10 +113,8 @@ pub(crate) mod pred {
     pub const OGE: u8 = 3;
     pub const OLT: u8 = 4;
     pub const OLE: u8 = 5;
-    // Not emitted: the AMD D3D12 driver treats it as UNE, so `v_cmp_lg`
-    // lowers as OLT | OGT instead.
-    #[allow(dead_code)]
-    pub const ONE: u8 = 6;
+    // 6 (ONE) is not emitted: the AMD D3D12 driver treats it as UNE, so
+    // `v_cmp_lg` lowers as OLT | OGT instead.
     pub const ORD: u8 = 7;
     pub const UNO: u8 = 8;
     pub const UEQ: u8 = 9;
@@ -209,6 +215,12 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
+    exchanges: Vec<(usize, Vec<u32>)>,
+    exchange_releases: Vec<(u32, u64)>,
+    exchange_banks: HashMap<u32, u64>,
+    /// Barriers whose only purpose is to order an LDS atomic after the
+    /// previous LDS access (`elide_order_fences`).
+    order_fences: Vec<u32>,
     types: Vec<TypeDef>,
     type_ids: Map<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
@@ -223,6 +235,11 @@ pub(crate) struct Module {
     /// Structures chosen between by a condition: `(cond, other)` by the
     /// one taken where `cond` holds. [`Module::extract`] chooses the field.
     pub chosen: Map<V, (V, V)>,
+    /// Loads whose first four fields may lie on the next page of title
+    /// memory: per field, the condition under which it does and the load
+    /// (of that one dword, through that page's view) whose first field is
+    /// then taken instead. [`Module::extract`] chooses.
+    pub tails: Map<V, [Option<(V, V)>; 4]>,
 }
 
 impl Module {
@@ -321,6 +338,17 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn has_function(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
+    }
+
+    #[cfg(test)]
+    pub fn has_i32_const(&self, v: u32) -> bool {
+        let want = Const::Int(i64::from(v as i32));
+        self.consts.iter().any(|(_, c)| *c == want)
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -425,10 +453,18 @@ impl Module {
             t => panic!("extractvalue from {t:?}"),
         };
         let x = self.push(block, ty, Op::Extract(agg, index));
-        match self.chosen.get(&agg).copied() {
+        let x = match self.chosen.get(&agg).copied() {
             Some((cond, other)) => {
                 let y = self.push(block, ty, Op::Extract(other, index));
                 self.select(block, cond, x, y)
+            }
+            None => x,
+        };
+        let tail = self.tails.get(&agg).and_then(|fields| *fields.get(index as usize)?);
+        match tail {
+            Some((cond, other)) => {
+                let y = self.push(block, ty, Op::Extract(other, 0));
+                self.select(block, cond, y, x)
             }
             None => x,
         }
@@ -598,15 +634,243 @@ impl Module {
         }
     }
 
+    /// Calls of functions named `name` that [`Module::write`] writes, and the
+    /// blocks holding them.
+    #[cfg(test)]
+    pub fn written_call_blocks(&self, name: &str) -> Vec<usize> {
+        let plan = self.plan();
+        let mut blocks = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize]
+                    && matches!(self.insts[i as usize].op, Op::Call(f, _) if self.funcs[f as usize].name == name)
+                {
+                    blocks.push(b);
+                }
+            }
+        }
+        blocks
+    }
+
+    /// [`Module::written_call_blocks`] of the calls whose first operand
+    /// after the `dx.op` opcode is `x`.
+    #[cfg(test)]
+    pub fn written_call_blocks_on(&self, name: &str, x: V) -> Vec<usize> {
+        let plan = self.plan();
+        let mut blocks = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize]
+                    && matches!(&self.insts[i as usize].op, Op::Call(f, args) if self.funcs[*f as usize].name == name && args.get(1) == Some(&x))
+                {
+                    blocks.push(b);
+                }
+            }
+        }
+        blocks
+    }
+
     /// Calls of functions named `name` that [`Module::write`] writes.
     #[cfg(test)]
     pub fn written_calls(&self, name: &str) -> usize {
+        self.written_call_blocks(name).len()
+    }
+
+    /// Per written `dx.op.unary.f32` call, its DXIL opcode and whether its
+    /// operand was flushed via `bitcast(select((x & 0x7F80_0000) == 0, x & 0x8000_0000, x))`.
+    #[cfg(test)]
+    pub fn written_unary_f32_flushes(&self) -> Vec<(u32, bool)> {
         let plan = self.plan();
-        let calls = plan.layout.iter().flat_map(|&b| &self.blocks[b].body);
+        let mut out = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if !plan.live[i as usize] {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if self.funcs[*f as usize].name != "dx.op.unary.f32" {
+                    continue;
+                }
+                let opcode = args.first().and_then(|&v| self.int_value(v));
+                let flushed = args.get(1).is_some_and(|&v| self.is_ftz_f32(v));
+                out.push((opcode.unwrap_or(0) as u32, flushed));
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn is_ftz_f32(&self, v: V) -> bool {
+        let V::Inst(w) = v else { return false };
+        let Op::Cast(Cast::Bitcast, V::Inst(sel)) = self.insts[w as usize].op else {
+            return false;
+        };
+        let Op::Select(V::Inst(den), V::Inst(sign), x) = self.insts[sel as usize].op else {
+            return false;
+        };
+        let Op::Cmp(pred::EQ, V::Inst(exp), zero) = self.insts[den as usize].op else {
+            return false;
+        };
+        if self.int_value(zero) != Some(0) {
+            return false;
+        }
+        let Op::Bin(Bin::And, x_exp, exp_mask) = self.insts[exp as usize].op else {
+            return false;
+        };
+        let Op::Bin(Bin::And, x_sign, sign_mask) = self.insts[sign as usize].op else {
+            return false;
+        };
+        x_exp == x
+            && x_sign == x
+            && self.int_value(exp_mask) == Some(0x7F80_0000)
+            && self.int_value(sign_mask).map(|v| v as u32) == Some(0x8000_0000)
+    }
+
+    /// The blocks, instructions (phis included) and conditional branches
+    /// [`Module::write`] writes.
+    #[cfg(test)]
+    pub fn written_shape(&self) -> (usize, usize, usize) {
+        let plan = self.plan();
+        let mut shape = (plan.layout.len(), 0, 0);
+        for &b in &plan.layout {
+            let blk = &self.blocks[b];
+            let live = |&&i: &&u32| plan.live[i as usize];
+            shape.1 += blk.phis.iter().chain(&blk.body).filter(live).count();
+            shape.2 += usize::from(matches!(self.term(b), Some(Term::CondBr(..))));
+        }
+        shape
+    }
+
+    /// The arguments of each call of a function named `name` that
+    /// [`Module::write`] writes, as integers where they are constants or
+    /// sums of constants (lowering adds offsets up unfolded), else `None`.
+    #[cfg(test)]
+    pub fn written_call_args(&self, name: &str) -> Vec<Vec<Option<i64>>> {
+        fn sum(m: &Module, v: V) -> Option<i64> {
+            match v {
+                V::Inst(i) => match m.insts[i as usize].op {
+                    Op::Bin(Bin::Add, a, b) => Some(i64::from(
+                        (sum(m, a)? as i32).wrapping_add(sum(m, b)? as i32),
+                    )),
+                    _ => None,
+                },
+                v => m.int_value(v),
+            }
+        }
+        let plan = self.plan();
+        let mut calls = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && plan.live[i as usize]
+                    && self.funcs[*f as usize].name == name
+                {
+                    calls.push(args.iter().map(|&a| sum(self, a)).collect());
+                }
+            }
+        }
         calls
-            .filter(|&&i| plan.live[i as usize])
-            .filter(|&&i| matches!(self.insts[i as usize].op, Op::Call(f, _) if self.funcs[f as usize].name == name))
-            .count()
+    }
+
+    /// The written CFG is acyclic and every call of `name` is unavoidable from entry
+    /// to return. If-conversion uses this final check to keep exchanges outside
+    /// guarded effects, including guards introduced by instruction lowering.
+    pub fn calls_on_all_paths(&self, name: &str) -> bool {
+        let plan = self.plan();
+        fn acyclic(m: &Module, b: usize, state: &mut [u8]) -> bool {
+            match state[b] {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
+            state[b] = 1;
+            let next = match m.term(b) {
+                Some(Term::Br(q)) => vec![q],
+                Some(Term::CondBr(_, t, f)) => vec![t, f],
+                _ => vec![],
+            };
+            if !next.into_iter().all(|q| acyclic(m, q, state)) { return false; }
+            state[b] = 2;
+            true
+        }
+        if !acyclic(self, 0, &mut vec![0; self.blocks.len()]) { return false; }
+        plan.layout.iter().filter(|&&b| self.blocks[b].body.iter().any(|&i| {
+            plan.live[i as usize] && matches!(self.insts[i as usize].op,
+                Op::Call(f, _) if self.funcs[f as usize].name == name)
+        })).all(|&avoid| {
+            let mut stack = vec![0];
+            let mut seen = vec![false; self.blocks.len()];
+            while let Some(b) = stack.pop() {
+                if b == avoid || std::mem::replace(&mut seen[b], true) { continue; }
+                match self.term(b) {
+                    Some(Term::Ret) => return false,
+                    Some(Term::Br(q)) => stack.push(q),
+                    Some(Term::CondBr(_, t, f)) => stack.extend([t, f]),
+                    None => {}
+                }
+            }
+            true
+        })
+    }
+
+    /// Every written operand is defined on all paths to its use, including guarded
+    /// resource results and loop-carried phi operands.
+    pub fn values_dominate_uses(&self) -> bool {
+        let plan = self.plan();
+        let n = self.blocks.len();
+        let mut predecessors = vec![Vec::new(); n];
+        let mut owner = vec![(usize::MAX, usize::MAX); self.insts.len()];
+        for &b in &plan.layout {
+            for &q in successors(self.term(b)).iter() {
+                predecessors[plan.to(q)].push(b);
+            }
+            for (k, &i) in self.blocks[b].phis.iter().chain(&self.blocks[b].body).enumerate() {
+                owner[i as usize] = (b, k);
+            }
+        }
+        let mut dom = vec![vec![true; n]; n];
+        loop {
+            let mut changed = false;
+            for &b in &plan.layout {
+                let mut d = if let Some(&p) = predecessors[b].first() {
+                    dom[p].clone()
+                } else { vec![false; n] };
+                for &p in predecessors[b].iter().skip(1) {
+                    for k in 0..n { d[k] &= dom[p][k]; }
+                }
+                d[b] = true;
+                changed |= d != dom[b];
+                dom[b] = d;
+            }
+            if !changed { break; }
+        }
+        let available = |v: V, b: usize, k: usize| match v {
+            V::Inst(i) => {
+                let (from, at) = owner[i as usize];
+                from < n && dom[b][from] && (from != b || at < k)
+            }
+            _ => true,
+        };
+        for &b in &plan.layout {
+            for (k, &i) in self.blocks[b].phis.iter().chain(&self.blocks[b].body).enumerate() {
+                if !plan.live[i as usize] { continue; }
+                let op = &self.insts[i as usize].op;
+                let mut valid = true;
+                if let Op::Phi(incoming) = op {
+                    for &(v, p) in incoming.iter().filter(|&&(_, p)| plan.edge(self, p, b)) {
+                        valid &= available(v, plan.src(p), usize::MAX);
+                    }
+                } else {
+                    for_each_operand(op, |v| valid &= available(v, b, k));
+                }
+                if !valid { return false; }
+            }
+            if let Some(Term::CondBr(c, _, _)) = self.term(b)
+                && !available(c, b, usize::MAX) { return false; }
+        }
+        true
     }
 
     /// Binary instructions of this type and opcode that [`Module::write`] writes.
@@ -624,7 +888,7 @@ impl Module {
     /// with `prefix`, in order: the name and each argument's constant value
     /// (a float's bits, through bitcasts), if it is one.
     #[cfg(test)]
-    pub fn written_call_args(&self, prefix: &str) -> Vec<(String, Vec<Option<i64>>)> {
+    pub fn written_prefix_call_args(&self, prefix: &str) -> Vec<(String, Vec<Option<i64>>)> {
         fn constant(m: &Module, v: V) -> Option<i64> {
             match v {
                 V::Const(i) => match m.consts[i as usize].1 {
@@ -638,6 +902,8 @@ impl Module {
                         let value = match op {
                             Bin::Add => a.wrapping_add(b),
                             Bin::LShr => a.checked_shr(b)?,
+                            Bin::AShr => (a as i32).checked_shr(b)? as u32,
+                            Bin::Shl => a.checked_shl(b)?,
                             Bin::And => a & b,
                             _ => return None,
                         };

@@ -1752,6 +1752,7 @@ impl PoolState {
 static INSTANCE: u64 = 0;
 
 fn new_pool_object(callback: usize, context: usize) -> *mut PoolObject {
+    victory_platform::thread::POOL_OBJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Box::into_raw(Box::new(PoolObject {
         callback,
         context,
@@ -1762,6 +1763,7 @@ fn new_pool_object(callback: usize, context: usize) -> *mut PoolObject {
 
 impl PoolObject {
     fn submit(&'static self, state: &mut PoolState, delay: Duration, period: Duration) {
+        victory_platform::thread::POOL_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let generation = state.timer_generation;
         let armed = Instant::now();
         // An immediately due callback is queued before the submitting call returns.

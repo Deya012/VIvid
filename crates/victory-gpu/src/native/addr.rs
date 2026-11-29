@@ -25,7 +25,16 @@
 //! changed since it was made. shortcut: whole, not incrementally; at 64 KiB a page and 8 bytes an
 //! entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page that is not wholly inside one
 //! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
+//!
+//! With `VICTORY_POOL_WINDOWS=1` ([`super::windows`]) a pair shows a run of a pool's *live* windows
+//! (a chunk of it at most), not a chunk of the whole pool, so the pairs every heap carries name only
+//! what the title uses; the pages of the windows not live are null pages. The pair layout is the
+//! host's: the shader sees the table and the heap indices only. Known loss: a pass that writes by
+//! address into a window not live yet drops the write (and reads zeros) until the window is live
+//! (the next look at the pools, or a resolve that names it). Such passes are rare (0 of 22,025
+//! before the world, 5-7 of 28,243 in the prologue).
 
+use super::windows::{Live, WINDOW};
 use std::rc::Rc;
 use victory_backend::backend::ComputeBackend;
 
@@ -49,7 +58,8 @@ const LEVEL_1: usize = 4096;
 /// A level-2 block: 4096 entries of two dwords (address bits 16-27).
 const BLOCK: usize = 4096 * 2;
 
-/// What a view pair shows: `[chunk * CHUNK, ..)` of pool `pool` (whose mapping is at `base`).
+/// What a view pair shows: `[chunk * CHUNK, ..)` of pool `pool` (whose mapping is at `base`), or
+/// of its run of live windows `run` (`VICTORY_POOL_WINDOWS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PairKey {
     pub pool: usize,
@@ -57,6 +67,33 @@ pub struct PairKey {
     /// The pool's length.
     pub len: u64,
     pub chunk: u64,
+    /// The windows `(first, last)` of the run whose chunk the pair shows; `None`: the whole pool.
+    pub run: Option<(u64, u64)>,
+}
+
+impl PairKey {
+    /// The pair for pool offset `pool_at` of `m`'s pool: a chunk of the pool, or with `live` a chunk
+    /// of the run of live windows holding it (`None` when its window is not live).
+    fn at(m: &Mapping, pool_at: u64, live: Option<&Live>) -> Option<PairKey> {
+        let (run, from) = match live {
+            None => (None, 0),
+            Some(live) => {
+                let run = live.run_of(m.pool, pool_at / WINDOW)?;
+                (Some(run), run.0 * WINDOW)
+            }
+        };
+        Some(PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk: (pool_at - from) / CHUNK, run })
+    }
+
+    /// The pool offset the pair's view starts at.
+    pub fn start(&self) -> u64 {
+        self.run.map_or(0, |r| r.0 * WINDOW) + self.chunk * CHUNK
+    }
+
+    /// Where what the pair may show ends: the pool's end, or its run's.
+    fn end(&self) -> u64 {
+        self.run.map_or(self.len, |(first, last)| super::windows::span(self.len, first, last).1)
+    }
 }
 
 /// A mapping of the pool table, as the table builder reads it.
@@ -108,19 +145,29 @@ impl Pairs {
 
     /// Pool `pool` was released: its pairs are free for other pools.
     pub fn release(&mut self, pool: usize) {
+        self.retain(|k| k.pool != pool);
+    }
+
+    /// Frees the pairs `keep` says no to (for other keys).
+    pub fn retain(&mut self, keep: impl Fn(&PairKey) -> bool) {
         for k in &mut self.keys {
-            if k.is_some_and(|k| k.pool == pool) {
+            if k.is_some_and(|k| !keep(&k)) {
                 *k = None;
                 self.epoch += 1;
             }
         }
     }
 
-    /// The bytes of the pool a pair shows: from `chunk * CHUNK`, a chunk and a page long, as far
-    /// as the pool goes.
+    /// Free slots for new pairs.
+    pub fn free(&self) -> usize {
+        PAIRS - 1 - self.keys.len() + self.keys.iter().filter(|k| k.is_none()).count()
+    }
+
+    /// The bytes of the pool a pair shows: from its start, a chunk and a page long, as far as the
+    /// pool (or its run of windows) goes.
     pub fn span(key: &PairKey) -> (u64, u32) {
-        let from = key.chunk * CHUNK;
-        (from, (key.len - from).min(CHUNK + PAGE) as u32)
+        let from = key.start();
+        (from, (key.end() - from).min(CHUNK + PAGE) as u32)
     }
 }
 
@@ -131,6 +178,12 @@ pub fn pair_index(first: u32, n: u32) -> u32 {
 
 /// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
 pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
+    build_live(maps, pairs, first, None)
+}
+
+/// [`build`], with pairs over runs of live windows where `live` is given: the pages of windows
+/// that are not live are null pages.
+pub fn build_live(maps: &[Mapping], pairs: &mut Pairs, first: u32, live: Option<&Live>) -> Vec<u32> {
     let null = pair_index(first, 0);
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
@@ -148,12 +201,7 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
             if pool_at + PAGE > m.pool_len {
                 continue;
             }
-            let key = PairKey {
-                pool: m.pool,
-                base: m.base,
-                len: m.pool_len,
-                chunk: pool_at / CHUNK,
-            };
+            let Some(key) = PairKey::at(m, pool_at, live) else { continue };
             let Some(pair) = pairs.pair(key) else { continue };
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
@@ -161,7 +209,7 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
                 words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
             }
             let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
-            let in_view = pool_at - key.chunk * CHUNK;
+            let in_view = pool_at - key.start();
             words[at] = pair_index(first, pair);
             words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
         }
@@ -175,7 +223,7 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
 /// view at offset 0.
 pub fn root_view(maps: &[Mapping], pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
     let mapping = maps.iter().find(|m| address >= m.at && address - m.at < m.len);
-    mapped_root_view(mapping, pairs, first, address)
+    mapped_root_view(mapping, pairs, first, address, None)
 }
 
 /// Root view in a pool-table snapshot: starts are strictly increasing and no range extends
@@ -184,21 +232,18 @@ pub fn root_view(maps: &[Mapping], pairs: &mut Pairs, first: u32, address: u64) 
 fn sorted_root_view(maps: &[Mapping], pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
     let end = maps.partition_point(|m| m.at <= address);
     let mapping = maps[..end].last().filter(|m| address - m.at < m.len);
-    mapped_root_view(mapping, pairs, first, address)
+    mapped_root_view(mapping, pairs, first, address, None)
 }
 
-pub(super) fn mapped_root_view(mapping: Option<&Mapping>, pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
+/// [`root_view`] in `mapping`; with `live`, the pair of the run of live windows holding the
+/// address (the null view where its window is not live).
+pub(super) fn mapped_root_view(mapping: Option<&Mapping>, pairs: &mut Pairs, first: u32, address: u64, live: Option<&Live>) -> (u32, u32) {
     let null = (pair_index(first, 0), 0);
     let Some(m) = mapping else { return null };
     let pool_at = m.offset + (address - m.at);
-    let key = PairKey {
-        pool: m.pool,
-        base: m.base,
-        len: m.pool_len,
-        chunk: pool_at / CHUNK,
-    };
+    let Some(key) = PairKey::at(m, pool_at, live) else { return null };
     match pairs.pair(key) {
-        Some(pair) => (pair_index(first, pair), (pool_at - key.chunk * CHUNK) as u32),
+        Some(pair) => (pair_index(first, pair), (pool_at - key.start()) as u32),
         None => null,
     }
 }
@@ -252,7 +297,6 @@ pub struct Pages<B: ComputeBackend> {
 }
 
 impl<B: ComputeBackend> Pages<B> {
-    /// `bytes` rounded up to 16 KiB (a page on Apple silicon; a multiple of every page size here).
     pub fn new(backend: &B, bytes: usize) -> Result<Pages<B>, String> {
         let len = bytes.max(1).next_multiple_of(1 << 14);
         let (buf, ptr) = backend.host_buffer(len)?;
@@ -263,10 +307,9 @@ impl<B: ComputeBackend> Pages<B> {
         })
     }
 
-    pub fn ptr(&self) -> *mut u8 {
-        self.ptr
-    }
+    pub fn ptr(&self) -> *mut u8 { self.ptr }
 
+    /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
     /// dword old or new (one aligned store a dword), not the words all old or all new.
     pub fn write_at(&self, at: usize, words: &[u32]) {
@@ -380,7 +423,7 @@ mod tests {
     fn resolve(words: &[u32], pairs: &Pairs, va: u64) -> Option<(usize, u64)> {
         let (view, offset) = lookup(words, va)?;
         let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
-        Some((key.pool, key.chunk * CHUNK + u64::from(offset)))
+        Some((key.pool, key.start() + u64::from(offset)))
     }
 
     #[test]
@@ -485,5 +528,77 @@ mod tests {
         assert_eq!(resolve(&words, &pairs, 0x20_0000_0010), Some((999, 0x10)));
         assert_eq!(lookup(&words, 0x20_0000_0000).unwrap().0, pair_index(FIRST, 6));
         assert_eq!(pairs.keys.len(), PAIRS - 1);
+    }
+
+    #[test]
+    fn with_live_windows_pages_outside_them_are_null_and_a_run_is_one_pair() {
+        // A pool of 63 windows and a bit, shown whole at one address; windows 0-3 and 6-10 live.
+        let len = 63 * WINDOW + 0x10_0000;
+        let at = 0x40_0000_0000u64;
+        let maps = [map(at, len, 20, len, 0)];
+        let mut live = Live::default();
+        live.mark(20, len, 0, 3);
+        live.mark(20, len, 6, 10);
+        let mut pairs = Pairs::default();
+        let words = build_live(&maps, &mut pairs, FIRST, Some(&live));
+        // One pair a run, each over its run only.
+        assert_eq!(pairs.keys.len(), 2);
+        for (k, run) in pairs.keys.iter().zip([(0, 3), (6, 10)]) {
+            let k = k.unwrap();
+            assert_eq!(k.run, Some(run));
+            let (from, size) = Pairs::span(&k);
+            assert_eq!((from, u64::from(size)), (run.0 * WINDOW, (run.1 - run.0 + 1) * WINDOW));
+        }
+        for off in [0, 0x1234, 4 * WINDOW - 4, 6 * WINDOW, 8 * WINDOW + 0x10, 11 * WINDOW - 4] {
+            assert_eq!(resolve(&words, &pairs, at + off), Some((20, off)), "{off:#x}");
+            // The offset is inside the pair's view.
+            let (view, o) = lookup(&words, at + off).unwrap();
+            let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
+            assert!(u64::from(o) + 4 <= u64::from(Pairs::span(&key).1), "{off:#x}");
+        }
+        for off in [4 * WINDOW, 5 * WINDOW + 0x40, 11 * WINDOW, 40 * WINDOW, 63 * WINDOW] {
+            assert_eq!(resolve(&words, &pairs, at + off), None, "{off:#x}");
+        }
+        // Root views follow the same runs.
+        assert_eq!(mapped_root_view(Some(&maps[0]), &mut pairs, FIRST, at + 7 * WINDOW + 8, Some(&live)), (pair_index(FIRST, 2), (WINDOW + 8) as u32));
+        assert_eq!(mapped_root_view(Some(&maps[0]), &mut pairs, FIRST, at + 5 * WINDOW, Some(&live)), (pair_index(FIRST, 0), 0));
+        // Windows 4-5 become live: the runs join into a new pair; the old ones still show what
+        // they showed (tables already submitted keep them) until slots run short.
+        live.mark(20, len, 4, 5);
+        let words = build_live(&maps, &mut pairs, FIRST, Some(&live));
+        assert_eq!(pairs.keys.len(), 3);
+        assert_eq!(pairs.keys[2].unwrap().run, Some((0, 10)));
+        for off in [0, 4 * WINDOW + 4, 10 * WINDOW] {
+            let (view, _) = lookup(&words, at + off).unwrap();
+            assert_eq!(view, pair_index(FIRST, 3), "{off:#x}");
+            assert_eq!(resolve(&words, &pairs, at + off), Some((20, off)));
+        }
+        let epoch = pairs.epoch;
+        pairs.retain(|k| k.run.is_none_or(|r| live.runs(k.pool).contains(&r)));
+        assert_ne!(pairs.epoch, epoch);
+        assert_eq!(pairs.keys.iter().flatten().count(), 1);
+        assert_eq!(pairs.free(), PAIRS - 2);
+    }
+
+    #[test]
+    fn a_live_run_longer_than_a_chunk_has_a_pair_per_chunk_of_it() {
+        let len = 63 * WINDOW;
+        let at = 0x40_0000_0000u64;
+        let maps = [map(at, len, 3, len, 0)];
+        let mut live = Live::default();
+        // 40 windows from window 2: a chunk (32 windows) and 8 more.
+        live.mark(3, len, 2, 41);
+        let mut pairs = Pairs::default();
+        let words = build_live(&maps, &mut pairs, FIRST, Some(&live));
+        assert_eq!(pairs.keys.len(), 2);
+        let second = pairs.keys[1].unwrap();
+        assert_eq!(second.start(), 2 * WINDOW + CHUNK);
+        assert_eq!(Pairs::span(&second), (2 * WINDOW + CHUNK, 8 * WINDOW as u32));
+        assert_eq!(Pairs::span(&pairs.keys[0].unwrap()).1 as u64, CHUNK + PAGE);
+        for off in [2 * WINDOW, 2 * WINDOW + CHUNK - 4, 2 * WINDOW + CHUNK, 42 * WINDOW - 4] {
+            assert_eq!(resolve(&words, &pairs, at + off), Some((3, off)), "{off:#x}");
+        }
+        assert_eq!(resolve(&words, &pairs, at + 42 * WINDOW), None);
+        assert_eq!(resolve(&words, &pairs, at + WINDOW), None);
     }
 }

@@ -13,8 +13,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod host;
 // Also built for tests, which run where `host` cannot.
-#[cfg(any(windows, test))]
-mod paged;
+pub(crate) mod paged;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -501,9 +500,12 @@ pub(crate) enum View {
 /// generation, so descriptors (and host slots made from them) naming the
 /// old one go stale instead of naming whatever is made at the same address
 /// next.
-/// shortcut: views without a resource object (constant buffers, memory
-/// views, samplers) are kept for the run; they are bounded by the title's
-/// memory and sampler states.
+/// Views without a resource object (constant buffers, placed views) have no
+/// release to end them: the title makes them at new addresses all the time
+/// (380,000 a minute in a 1080p world run, about 145 MB of malloc a minute),
+/// so on macOS a sweep frees those no descriptor heap names ([`sweep_views`]).
+/// Samplers are kept for the run: they are bounded by the title's sampler
+/// states.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -511,6 +513,11 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// When each entry was last recorded, in seconds since the first ([`seconds`]).
+    touched: Vec<u32>,
+    /// The generation each entry had when the sweep freed it (0: never freed by it), to tell a
+    /// descriptor naming a swept view ([`note_swept`]).
+    swept: Vec<u32>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -518,7 +525,134 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    touched: Vec::new(),
+    swept: Vec::new(),
 });
+
+/// Seconds since the first view was recorded.
+fn seconds() -> u32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs() as u32
+}
+
+/// Descriptor heaps of views, shader-visible or not, in the host's memory or the title's: start
+/// and slots. A heap leaves the list before it is freed, which waits for a sweep reading it.
+#[cfg(target_os = "macos")]
+static VIEW_HEAPS: std::sync::RwLock<Vec<(u64, usize)>> = std::sync::RwLock::new(Vec::new());
+
+#[cfg(any(target_os = "macos", test))]
+/// The sweep runs once the table holds this many live entries: a run that never gets there
+/// keeps every view, as before.
+const SWEEP_FROM: usize = 1 << 19;
+#[cfg(any(target_os = "macos", test))]
+/// A view recorded this recently is kept even if no heap names it: it may be on its way from
+/// the title's own memory into a heap.
+const SWEEP_AFTER: u32 = 60;
+/// Views the sweep freed so far.
+static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Descriptors read since that named a view the sweep had freed: a view named from outside
+/// every heap (the sweep's shortcut). Warned about the first time.
+static STALE_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A descriptor naming entry `i` at `generation` was found stale: if the sweep freed that view,
+/// count it, and warn the first time.
+fn note_swept(views: &Views, i: u32, generation: u32) {
+    if generation != 0 && views.swept.get(i as usize) == Some(&generation) {
+        let n = STALE_SWEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
+            tracing::warn!(entry = i, generation, "a descriptor names a view the sweep freed: the title kept it outside every descriptor heap (VICTORY_VIEWS_SWEEP=0 keeps them all)");
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+/// Frees the entries of views with no resource object (constant buffers, placed views) that no
+/// heap names (`named`, by entry: entries past its end were made since, and count as named)
+/// and that were last recorded before `before`: their generation moves on, so a descriptor
+/// still naming one reads as stale (a null view, as for a released resource), and the entry is
+/// used again. Returns how many.
+fn sweep(views: &mut Views, named: &[bool], before: u32) -> usize {
+    let mut freed = 0;
+    for i in 0..views.list.len() {
+        if named.get(i).copied().unwrap_or(true) || views.touched.get(i).is_none_or(|&t| t >= before) {
+            continue;
+        }
+        let (view, generation) = &views.list[i];
+        if !matches!(view, View::Constant(..) | View::Placed(..)) || views.index.get(view) != Some(&(i as u32)) {
+            continue;
+        }
+        let (view, generation) = (view.clone(), *generation);
+        views.index.remove(&view);
+        views.list[i].1 = generation.wrapping_add(1).max(1);
+        if views.swept.len() <= i {
+            views.swept.resize(i + 1, 0);
+        }
+        views.swept[i] = generation;
+        views.free.push(i as u32);
+        freed += 1;
+    }
+    freed
+}
+
+/// The entries the view heaps' descriptors name now (by tag and index; the generation is left
+/// to the descriptor's reader), for `len` entries.
+#[cfg(target_os = "macos")]
+fn named_entries(len: usize) -> Vec<bool> {
+    let mut named = vec![false; len];
+    let step = increment(VIEWS_KIND).unwrap_or(32) as u64;
+    let heaps = VIEW_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, slots) in heaps.iter() {
+        for k in 0..slots as u64 {
+            // SAFETY: a slot of a live heap (it leaves `VIEW_HEAPS`, whose lock we hold, before
+            // it is freed). The title may be writing it: a torn record names some entry or none.
+            let [tag, i, _] = unsafe { ((start + k * step) as *const [u32; 3]).read_unaligned() };
+            if tag == VIEW_TAG && let Some(n) = named.get_mut(i as usize) {
+                *n = true;
+            }
+        }
+    }
+    named
+}
+
+/// Frees the views no heap names ([`sweep`]) once the table is large
+/// (`VICTORY_VIEWS_SWEEP=0` keeps them all). Runs on a thread of its own every 10 s.
+#[cfg(target_os = "macos")]
+pub(crate) fn sweep_views() -> usize {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("VICTORY_VIEWS_SWEEP").is_ok_and(|v| v.trim() == "0")) {
+        return 0;
+    }
+    let len = {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        if views.list.len() - views.free.len() < SWEEP_FROM {
+            return 0;
+        }
+        views.list.len()
+    };
+    let started = std::time::Instant::now();
+    let named = named_entries(len);
+    let before = seconds().saturating_sub(SWEEP_AFTER);
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let freed = sweep(&mut views, &named, before);
+    let live = views.list.len() - views.free.len();
+    drop(views);
+    let total = SWEPT.fetch_add(freed as u64, std::sync::atomic::Ordering::Relaxed) + freed as u64;
+    let marked = named.iter().filter(|&&n| n).count();
+    tracing::info!(marked, freed, live, total, ms = started.elapsed().as_millis() as u64, "views no descriptor heap names freed");
+    freed
+}
+
+/// Starts the thread of [`sweep_views`], once.
+#[cfg(target_os = "macos")]
+fn start_sweeping() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory views sweep".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            sweep_views();
+        });
+    });
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 impl View {
@@ -558,13 +692,21 @@ pub(crate) fn record(handle: u64, view: View) {
         }
     };
     let generation = views.list[i as usize].1;
+    let now = seconds();
+    if views.touched.len() <= i as usize {
+        views.touched.resize(i as usize + 1, now);
+    }
+    views.touched[i as usize] = now;
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     drop(views);
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
-    crate::native::glue::mirror(handle);
+    {
+        start_sweeping();
+        crate::native::glue::mirror(handle, true);
+    }
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -573,6 +715,14 @@ pub(crate) fn record(handle: u64, view: View) {
 pub(crate) fn span(this: This) -> Option<(u64, bool, usize)> {
     let h = heap(this);
     matches!(h.desc.kind, VIEWS_KIND | SAMPLERS).then(|| (h.start, h.samplers(), h.desc.count as usize))
+}
+
+/// The views table's entries, distinct live views and free entries: for the memory trace (views
+/// with no resource object stay for the run).
+pub(crate) fn view_counts() -> (usize, usize, usize, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    (views.list.len(), views.index.len(), views.free.len(), SWEPT.load(Relaxed), STALE_SWEPT.load(Relaxed))
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -624,6 +774,9 @@ pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
         .iter()
         .map(|&[tag, i, generation]| {
             let (view, current) = views.list.get(i as usize)?;
+            if tag == VIEW_TAG && *current != generation {
+                note_swept(&views, i, generation);
+            }
             (tag == VIEW_TAG && *current == generation).then(|| view.clone())
         })
         .collect()
@@ -635,10 +788,63 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    view_record(record)
+}
+
+/// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
+/// it must not record, forget or look up views itself.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R {
+    if handle == 0 {
+        return f(None);
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    f(view_records().get(record).ok())
+}
+
+/// The view table, locked: the views of many records (a bound table's) are read in place under
+/// one lock. Held only to decode: dropped before anything that can record or forget a view.
+pub(crate) struct ViewRecords(std::sync::MutexGuard<'static, Views>);
+
+/// Why a record names no view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordError {
+    /// Twelve zero bytes.
+    Empty,
+    /// Not a view record.
+    Foreign,
+    /// A record of a view whose resource was released since.
+    Stale,
+}
+
+pub(crate) fn view_records() -> ViewRecords {
+    ViewRecords(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl ViewRecords {
+    /// The view `record` (tag, index, generation) names, if it is current.
+    pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
+        let [tag, i, generation] = std::array::from_fn(|n| {
+            u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+        });
+        if tag != VIEW_TAG {
+            return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
+        }
+        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
+        if *current != generation {
+            note_swept(&self.0, i, generation);
+            return Err(RecordError::Stale);
+        }
+        Ok(view)
+    }
+}
+
+/// Decode the exact record already read by a native table scan. Re-reading the title's slot
+/// here could pair a newer view with the older bytes saved in its mirror stamp.
+pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {
+    view_records().get(record).ok().cloned()
 }
 
 /// A description of `N` words, if the title passes one.
@@ -718,9 +924,17 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
-    let Some(step) = increment(kind).map(u64::from) else {
-        return;
-    };
+    if let Some(range) = copy_range(count, dst, src, kind) {
+        #[cfg(target_os = "macos")]
+        crate::native::glue::mirror_ranges(&[range]);
+        #[cfg(not(target_os = "macos"))]
+        let _ = range;
+    }
+}
+
+/// Copy title bytes immediately; callers batch native mirrors after all their ranges are copied.
+fn copy_range(count: u32, dst: u64, src: u64, kind: u32) -> Option<(u64, u32, u64)> {
+    let step = increment(kind).map(u64::from)?;
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
@@ -729,11 +943,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
         }
-        #[cfg(target_os = "macos")]
-        for i in 0..u64::from(count) {
-            crate::native::glue::mirror(dst + i * step);
-        }
+        return Some((dst, count, step));
     }
+    None
 }
 
 /// Device method: ranges of descriptors (start and count each) gathered
@@ -773,18 +985,21 @@ pub(crate) extern "system" fn copy(
     let src = ranges(src_ranges, src_starts, src_sizes);
     let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let mut mirrored = Vec::new();
+    'ranges: for (mut from, mut left) in src {
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
+                let Some(next) = dst.next() else { break 'ranges };
                 (to, room) = next;
             }
             let n = left.min(room);
-            copy_simple(std::ptr::null(), n, to, from, kind);
+            if let Some(range) = copy_range(n, to, from, kind) { mirrored.push(range); }
             let bytes = u64::from(n) * u64::from(step);
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
     }
+    #[cfg(target_os = "macos")]
+    crate::native::glue::mirror_ranges(&mirrored);
 }
 
 /// The view recorded at `handle`, if one is.
@@ -864,7 +1079,12 @@ pub(crate) extern "system" fn create_heap(
     }
     #[cfg(target_os = "macos")]
     if visible {
-        crate::native::glue::heap_created(start, desc.kind == SAMPLERS, desc.count as usize);
+        crate::native::glue::heap_created(start, desc.kind == SAMPLERS, desc.count as usize, !placed);
+    }
+    // Only a heap handed out (as `object::hand_out` will): one it drops frees its memory.
+    #[cfg(target_os = "macos")]
+    if desc.kind == VIEWS_KIND && object::is(iid, &HEAP_IIDS) && !out.is_null() {
+        VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner()).push((start, desc.count as usize));
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = visible;
@@ -909,6 +1129,12 @@ extern "system" fn release(this: This) -> u32 {
     {
         crate::native::glue::heap_released(start);
     }
+    #[cfg(target_os = "macos")]
+    if !this.is_null() && object::refs(this) == 1 && heap(this).desc.kind == VIEWS_KIND {
+        // Waits for a sweep reading it.
+        let start = heap(this).start;
+        VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|&(s, _)| s != start);
+    }
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
@@ -939,24 +1165,49 @@ static FUNCTIONS: Table<24> = {
 /// 30-31, dword 2 bits 0-13 and 14-29), dword 3 an identity swizzle, the
 /// view's first and last level (bits 12-15, 16-19) and the image type (bits
 /// 28-31). `None` for buffers and samplers.
-// shortcut: the address, format and tiling fields read 0 (no translated
-// shader reads them: the shader refuses such reads where it can tell),
-// and the swizzle is the identity whatever the view's component mapping.
-pub(crate) fn texture_words(view: &View) -> Option<[u32; 4]> {
-    let (resource, desc, unordered) = match view {
-        View::Shader(r, desc) => (crate::resource::texture_desc(*r as crate::object::This)?, *desc, false),
-        View::Unordered(r, _, desc) => (crate::resource::texture_desc(*r as crate::object::This)?, *desc, true),
-        View::Placed(unordered, resource, desc) if resource[0] != 1 => {
-            (*resource, desc[..10].try_into().ok(), *unordered)
-        }
+// shortcut: the format and tiling fields read 0 (no translated shader
+// reads them: the shader refuses such reads where it can tell), the address
+// is the view's in title memory, and the swizzle is the identity whatever
+// the view's component mapping.
+pub(crate) fn texture_words(view: &View) -> Option<[u32; 8]> {
+    let (resource, desc, unordered, at) = match view {
+        View::Shader(r, desc) => (
+            crate::resource::texture_desc(*r as crate::object::This)?,
+            *desc,
+            false,
+            texture_memory(*r as crate::object::This)?,
+        ),
+        View::Unordered(r, _, desc) => (
+            crate::resource::texture_desc(*r as crate::object::This)?,
+            *desc,
+            true,
+            texture_memory(*r as crate::object::This)?,
+        ),
+        View::Placed(unordered, resource, desc) if resource[0] != 1 => (
+            *resource,
+            desc[..10].try_into().ok(),
+            *unordered,
+            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+        ),
         _ => return None,
     };
-    Some(image_words(&resource, desc.as_ref(), unordered))
+    Some(image_words(&resource, desc.as_ref(), unordered, at))
+}
+
+/// A texture's title address: where the view's bytes are.
+pub(crate) fn texture_memory(at: crate::object::This) -> Option<u64> {
+    Some(crate::resource::texture_memory(at)?.0 as u64)
 }
 
 /// [`texture_words`] of a texture of resource description `resource` (as
-/// words) through a view of description `desc` (none: the resource's own).
-pub(crate) fn image_words(resource: &[u32; 14], desc: Option<&[u32; 10]>, unordered: bool) -> [u32; 4] {
+/// words) at title address `at` through a view of description `desc` (none:
+/// the resource's own).
+pub(crate) fn image_words(
+    resource: &[u32; 14],
+    desc: Option<&[u32; 10]>,
+    unordered: bool,
+    at: u64,
+) -> [u32; 8] {
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let height = resource[6];
     let (depth, mips) = (resource[7] & 0xFFFF, resource[7] >> 16);
@@ -973,7 +1224,9 @@ pub(crate) fn image_words(resource: &[u32; 14], desc: Option<&[u32; 10]>, unorde
             let ty = [0, 0, 8, 12, 9, 13, 14, 15, 10, 11, 11].get(d[1] as usize).copied().unwrap_or(0);
             match (unordered, d[1]) {
                 (_, 6 | 7) => (ty, 0, 1),
-                (true, _) => (ty, d[4], 1),
+                // In `D3D12_UNORDERED_ACCESS_VIEW_DESC`, `MipSlice` is at word 2 (`d[4]` holds
+                // `ArraySize` / `WSize` / 0).
+                (true, _) => (ty, d[2], 1),
                 (false, _) => (ty, d[4], if d[5] == u32::MAX { mips.saturating_sub(d[4]) } else { d[5] }),
             }
         }
@@ -992,15 +1245,100 @@ pub(crate) fn image_words(resource: &[u32; 14], desc: Option<&[u32; 10]>, unorde
     let (w, h) = (width.saturating_sub(1) as u32, height.saturating_sub(1));
     let last = first + count.max(1) - 1;
     [
-        0,
-        (w & 3) << 30,
+        at as u32,
+        // A host encoding, not the console's word (see the translator's "View addresses"): bit 0
+        // says the entry holds a texture, the address high starts one bit up, and bits 30-31 keep
+        // the low two bits of the width less one, which the size queries read out of dword 1.
+        ((at >> 32) as u32 & 0x7FFF) << 1 | 1 | (w & 3) << 30,
         (w >> 2 & 0x3FFF) | (h & 0xFFFF) << 14,
         0xFAC | (first & 0xF) << 12 | (last & 0xF) << 16 | ty << 28,
+        // The array's fields (the translator's "View addresses"): a writable view's array
+        // pitch, the last level relative to the first (MAX_MIP) and the tuning value 4.
+        0,
+        u32::from(unordered) | (count.max(1) - 1) << 4 | 4 << 20,
+        0,
+        0,
     ]
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The sweep frees views with no resource that no heap names and that were not recorded
+    /// lately, moves their generation on and hands their entries out again; it keeps views a
+    /// heap names, views recorded lately, views of resources and samplers, and entries made
+    /// after the heaps were read.
+    #[test]
+    fn the_sweep_frees_unnamed_constant_and_placed_views_only() {
+        use super::{View, Views, sweep};
+        let mut views = Views {
+            list: Vec::new(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Vec::new(),
+            touched: Vec::new(),
+            swept: Vec::new(),
+        };
+        let add = |views: &mut Views, view: View, touched: u32| {
+            let i = views.list.len() as u32;
+            views.list.push((view.clone(), 1));
+            views.index.insert(view, i);
+            views.touched.push(touched);
+        };
+        add(&mut views, View::Constant(0x1000, 256), 0); // 0: old, unnamed: freed
+        add(&mut views, View::Constant(0x2000, 256), 0); // 1: named by a heap: kept
+        add(&mut views, View::Constant(0x3000, 256), 100); // 2: recorded lately: kept
+        add(&mut views, View::Placed(false, [7; 14], [9; 16]), 0); // 3: old, unnamed: freed
+        add(&mut views, View::Shader(0x5000, None), 0); // 4: a resource's: kept
+        add(&mut views, View::Sampler([1; 13]), 0); // 5: a sampler: kept
+        add(&mut views, View::Constant(0x6000, 256), 0); // 6: made after the heaps were read: kept
+        let named = [false, true, false, false, false, false];
+        assert_eq!(sweep(&mut views, &named, 50), 2);
+        assert_eq!(views.free, [0, 3]);
+        assert_eq!((views.list[0].1, views.list[3].1), (2, 2), "descriptors naming them go stale");
+        assert!(!views.index.contains_key(&View::Constant(0x1000, 256)));
+        assert!(!views.index.contains_key(&View::Placed(false, [7; 14], [9; 16])));
+        for (i, view) in [(1, View::Constant(0x2000, 256)), (2, View::Constant(0x3000, 256)), (6, View::Constant(0x6000, 256))] {
+            assert_eq!(views.index.get(&view), Some(&i));
+            assert_eq!(views.list[i as usize].1, 1);
+        }
+        // Freed entries are not freed twice.
+        assert_eq!(sweep(&mut views, &named, 50), 0);
+        assert_eq!((views.swept[0], views.swept[3]), (1, 1), "the generation they were freed at");
+    }
+
+    /// A ring of 10,000 constant buffer views no heap names any more is freed; a view a heap
+    /// names and a sampler are kept.
+    #[test]
+    fn a_ring_of_constant_views_no_heap_names_is_freed() {
+        use super::{View, Views, sweep};
+        let mut views = Views {
+            list: Vec::new(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Vec::new(),
+            touched: Vec::new(),
+            swept: Vec::new(),
+        };
+        let mut push = |view: View| {
+            let i = views.list.len() as u32;
+            views.list.push((view.clone(), 1));
+            views.index.insert(view, i);
+            views.touched.push(0);
+        };
+        for k in 0..10_000u64 {
+            push(View::Constant(0x1_0000_0000 + k * 256, 256));
+        }
+        push(View::Constant(0x2_0000_0000, 256)); // 10,000: named
+        push(View::Sampler([3; 13])); // 10,001: a sampler
+        let mut named = vec![false; 10_002];
+        named[10_000] = true;
+        assert_eq!(sweep(&mut views, &named, 60), 10_000);
+        assert_eq!(views.index.len(), 2);
+        assert_eq!(views.index.get(&View::Constant(0x2_0000_0000, 256)), Some(&10_000));
+        assert_eq!(views.index.get(&View::Sampler([3; 13])), Some(&10_001));
+        assert_eq!(views.free.len(), 10_000);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_rtv_preserves_base_3d_views_and_checks_explicit_shapes() {
@@ -1205,5 +1543,34 @@ pub(crate) mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
+    }
+
+    #[test]
+    fn image_words_encode_uav_mip_slice_from_word_two() {
+        let mut res2d = [0u32; 14];
+        res2d[0] = 3; // TEXTURE2D
+        res2d[4] = 64;
+        res2d[6] = 64;
+        res2d[7] = 6 | (7 << 16);
+
+        // RWTexture2D: d[2] = MipSlice (3), d[3] = PlaneSlice (0), d[4] = 0.
+        let mut uav2d = [0u32; 10];
+        (uav2d[0], uav2d[1], uav2d[2]) = (28, 4, 3);
+        let w2d = super::image_words(&res2d, Some(&uav2d), true, 0);
+        assert_eq!(((w2d[3] >> 12) & 0xF, (w2d[3] >> 16) & 0xF), (3, 3));
+
+        // RWTexture2DArray: d[2] = MipSlice (2), d[3] = FirstArraySlice (0), d[4] = ArraySize (6).
+        let mut uav2d_arr = [0u32; 10];
+        (uav2d_arr[0], uav2d_arr[1], uav2d_arr[2], uav2d_arr[4]) = (28, 5, 2, 6);
+        let w_arr = super::image_words(&res2d, Some(&uav2d_arr), true, 0);
+        assert_eq!(((w_arr[3] >> 12) & 0xF, (w_arr[3] >> 16) & 0xF), (2, 2));
+
+        // RWTexture3D: d[2] = MipSlice (1), d[3] = FirstWSlice (0), d[4] = WSize (u32::MAX).
+        let mut res3d = res2d;
+        res3d[0] = 4; // TEXTURE3D
+        let mut uav3d = [0u32; 10];
+        (uav3d[0], uav3d[1], uav3d[2], uav3d[4]) = (28, 8, 1, u32::MAX);
+        let w3d = super::image_words(&res3d, Some(&uav3d), true, 0);
+        assert_eq!(((w3d[3] >> 12) & 0xF, (w3d[3] >> 16) & 0xF), (1, 1));
     }
 }

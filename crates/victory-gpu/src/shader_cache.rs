@@ -24,6 +24,9 @@ use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::{HwStage, RootType};
 
+mod encoding;
+use encoding::{decode, encode, seal, unseal};
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -93,8 +96,10 @@ pub fn first_binds_file() -> Option<&'static std::path::Path> {
 
 /// Written into a build folder each time a run opens it: its time orders the folders for [`prune`].
 const LAST_USED: &str = "last-used";
-/// Build folders kept: this build's and the newest others (about 400 MB each).
-const KEEP_BUILDS: usize = 3;
+/// Build folders kept: this build's and the newest others (about 400 MB each). Several trees
+/// built side by side (one per branch being tried) each have their own: with too few kept, one
+/// tree's run deleted another's warmed cache.
+const KEEP_BUILDS: usize = 12;
 
 /// A folder stamped this recently is never deleted: another run (the other `game-run.sh` slot
 /// shares the cache folder) may still be using it.
@@ -163,10 +168,41 @@ fn native_key(settings: &str) -> [u8; 32] {
 /// Whether the native host's cache holds the translation of `container` with `settings` (as
 /// [`native_shader`] would key it), without reading or translating it.
 pub fn native_present(container: &[u8], settings: &str) -> bool {
-    let Some(cache) = NATIVE.get() else { return false };
+    native_path(container, settings).is_some_and(|p| p.is_file())
+}
+
+/// Where the native host's cache keeps (or would keep) the translation of `container` with
+/// `settings`: enough to read it back ([`native_read`]) once the container is let go. `None` with
+/// the cache off.
+pub fn native_path(container: &[u8], settings: &str) -> Option<PathBuf> {
+    NATIVE.get().map(|cache| entry_path(cache, &native_key(settings), container))
+}
+
+/// The path [`cached`] keeps `container`'s translation at in `cache` under `build`.
+fn entry_path(cache: &Cache, build: &[u8; 32], container: &[u8]) -> PathBuf {
     let converter = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
-    let input = [&native_key(settings)[..], container].concat();
-    cache.path_for(&victory_pipeline::CacheKey::new(&converter, &input)).is_file()
+    let input = [&build[..], container].concat();
+    cache.path_for(&victory_pipeline::CacheKey::new(&converter, &input))
+}
+
+/// The translation (or refusal) an entry of the cache holds ([`native_path`]), counted as a hit;
+/// `None` if it is not there or does not read back.
+pub fn native_read(path: &std::path::Path) -> Option<Result<HostShader, String>> {
+    let shader = crate::read_file(path).ok().and_then(|b| decode(unseal(&b)?))?;
+    HITS.fetch_add(1, Ordering::Relaxed);
+    Some(shader)
+}
+
+/// Writes `translation` as an entry at `path`, as [`cached`] would.
+#[cfg(test)]
+pub(crate) fn write_entry(path: &std::path::Path, translation: &Result<HostShader, String>) {
+    std::fs::write(path, seal(encode(translation))).unwrap();
+}
+
+/// A translation to write and read back in tests.
+#[cfg(test)]
+pub(crate) fn sample_translation() -> HostShader {
+    tests::shader()
 }
 
 /// Shaders found in the cache and translated since the start (both hosts). The slow-translation
@@ -203,8 +239,10 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
-/// This file, whose `encode` and `decode` define the entries.
-const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
+/// The entry format (`shader_cache/encoding.rs`, `encode` and `decode`): only that file is part
+/// of the key, so the rest of this one (folders, pruning, logs) can change without emptying the
+/// cache.
+const ENCODING: &[u8] = include_bytes!("shader_cache/encoding.rs");
 
 fn key(translator: &str, encoding: &[u8], limit: u32, switches: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -310,11 +348,18 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        bvh_no_hit: false,
+        // Multi-wave lowerings are for a 32-lane host only.
+        no_if_convert: false,
+        no_sync_loops: false,
+        no_comm_waves: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,
         // shortcut: this key has no options; integer targets are made on the native host only.
         integer_targets: 0,
+        pixel_reads: None,
+        ..Default::default()
     };
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
@@ -391,241 +436,37 @@ fn cached(
     ((converter.translate)(container), false)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
-/// A container that does not translate: the reason follows.
-const REFUSED: &[u8; 4] = b"VSHE";
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// Little-endian words and length-prefixed lists; a refusal is its
-/// reason's text.
-fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
-    let s = match translation {
-        Ok(s) => s,
-        Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    };
-    // Every field by name: a field added to `HostShader` must be added here
-    // (and to `decode`).
-    let HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        memory,
-        memory_writes,
-        view_addresses,
-        heap,
-        heap_writes,
-        view_marks,
-        splits,
-        table_entries,
-    } = s;
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|x| x == stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, dxil.len() as u32);
-    out.extend(dxil);
-    word(&mut out, user_data.len() as u32);
-    for u in user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, samplers.len() as u32);
-    for sampler in samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, static_samplers.len() as u32);
-    for t in static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [root_cbvs, root_srvs, root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(
-        &mut out,
-        u32::from(*memory)
-            | u32::from(*memory_writes) << 1
-            | u32::from(*view_addresses) << 2
-            | u32::from(*heap) << 3
-            | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
-    );
-    word(&mut out, splits.len() as u32);
-    for &(a, b) in splits {
-        word(&mut out, a);
-        word(&mut out, b);
-    }
-    word(&mut out, table_entries.len() as u32);
-    for &(slot, n) in table_entries {
-        word(&mut out, u32::from(slot));
-        word(&mut out, n);
-    }
-    out
-}
-
-/// An entry: the blake3 sum of the encoding, then the encoding.
-fn seal(encoding: Vec<u8>) -> Vec<u8> {
-    [blake3::hash(&encoding).as_bytes().as_slice(), &encoding].concat()
-}
-
-/// The encoding in an entry; `None` if the sum does not match (a damaged or cut-short file).
-fn unseal(entry: &[u8]) -> Option<&[u8]> {
-    let (sum, encoding) = entry.split_at_checked(32)?;
-    (blake3::hash(encoding).as_bytes() == sum).then_some(encoding)
-}
-
-fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    if let Some(reason) = bytes.strip_prefix(REFUSED) {
-        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let memory = r.word()?;
-    let n = r.word()? as usize;
-    let mut splits = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        splits.push((r.word()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut table_entries = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        table_entries.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    r.0.is_empty().then_some(Ok(HostShader {
-        splits,
-        table_entries,
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        memory: memory & 1 != 0,
-        memory_writes: memory & 2 != 0,
-        view_addresses: memory & 4 != 0,
-        heap: memory & 8 != 0,
-        heap_writes: memory & 16 != 0,
-        view_marks: memory & 32 != 0,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn shader() -> HostShader {
+    /// What a prewarm that writes to disk relies on: the path [`native_path`] names is the one
+    /// [`cached`] wrote, and [`native_read`] gives back what was translated, or the refusal.
+    #[test]
+    fn an_entry_reads_back_from_its_path_without_its_container() {
+        let dir = std::env::temp_dir().join(format!("victory-entry-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(dir.clone()).unwrap();
+        let build = [7u8; 32];
+        let (made, hit) = cached(&cache, &build, b"container", |_| Ok(shader()));
+        assert!(!hit);
+        let path = entry_path(&cache, &build, b"container");
+        assert!(path.is_file());
+        assert_eq!(native_read(&path), Some(made));
+        let _ = cached(&cache, &build, b"refused", |_| Err("no".to_owned()));
+        assert_eq!(native_read(&entry_path(&cache, &build, b"refused")), Some(Err("no".to_owned())));
+        assert_eq!(native_read(&entry_path(&cache, &build, b"never written")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(super) fn shader() -> HostShader {
         HostShader {
             splits: vec![(3, 9), (4, 10)],
             table_entries: vec![(1, 7), (5, 130)],
+            // The fields pragyaangaur's translator added (encoded since `VSH3`).
+            root_srv_bytes: vec![(0, 64), (2, 4096)],
+            heap_index_sources: vec![],
+            half_views: vec![(1, 3)],
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {

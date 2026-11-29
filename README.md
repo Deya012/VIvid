@@ -1,3 +1,60 @@
+<h1 align="center">GTA VI on macOS: native Metal, 16 GB Macs</h1>
+
+<p align="center">
+A fork of <a href="https://github.com/LakshanSivakumar/Native-Victory-macOS">Native VIctory for macOS</a> that gathers the public forks' work and gets the <b>prologue playable on a 16 GB Apple Silicon Mac</b>.<br>
+No Wine, no CrossOver: the game's code runs in our own process and its GPU work goes straight to Metal.
+</p>
+
+<p align="center">
+<img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
+<img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
+<img alt="Status: prologue playable at 2 to 3 fps" src="https://img.shields.io/badge/status-prologue%20playable%2C%202--3%20fps-orange">
+<img alt="GPL-3.0 licence" src="https://img.shields.io/badge/licence-GPL--3.0-lightgrey">
+</p>
+
+> [!IMPORTANT]
+> **No game files are included here, ever.** You need your own legally obtained copy of the game. This is an unofficial research project, not affiliated with Rockstar Games or Take-Two Interactive.
+
+## Status (29 November 2026, Apple M4, 16 GB, Series S mode)
+
+- The game boots, loads story mode and reaches the **prologue's prison yard**, lit, with the player in control ("Approach a cellmate to interact with them.").
+- **30-minute runs with no out-of-memory error**: the process stays around 12.3 GB, flat (it ran out of memory within 3 minutes before this fork's fixes).
+- **About 2 to 3 frames per second** in the world at 720p output.
+- Not done yet:
+  - the world still shows defects: polygon spikes on characters, floating or missing geometry, very dark characters;
+  - about 240 shaders are still refused by the translator, and their draws or passes are skipped;
+  - one crash was seen in three runs of 25 to 30 minutes, while the prologue streamed its next cutscene (under investigation).
+
+## What this fork adds
+
+- **One branch with the public forks' work**: the shader translator of [pragyaangaur/VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS) on the native host, the descriptor fixes of upstream #545 (32-byte view addresses), and fixes from the other forks.
+- **Shader translation up to 40 times faster**: the slowest world compute shader went from about 576 s to 15 s (the same DXIL on a 312-container sample at each step), and 21 previously refused shaders now translate.
+- **No more frozen world on a missing shader**: a frame waits at most its budget, then puts the shader off; bypass workers keep the prewarm queue moving past slow shaders; compute passes that write buffers wait a little longer before being put off.
+- **Memory on 16 GB Macs**:
+  - pool windows of 16 MiB (`VICTORY_POOL_WINDOW_MIB`);
+  - texture caps (`VICTORY_TEXTURE_DROP_TOP_MIP=3`, `VICTORY_TEXTURE_MAX_SIDE`);
+  - a GPU leak fixed: heap entries kept 4.6 GB of replaced pool runs alive;
+  - host heap growth fixed: autorelease pools around Metal submission, and a sweep of the descriptor views table;
+  - translated shaders kept on disk rather than in memory (`VICTORY_PREWARM_TO_DISK`, about 0.9 GB less).
+- **720p output** without the FidelityFX divide-by-zero crash, and `VICTORY_RENDER_SCALE` that also sizes the title's targets.
+- **A stable shader cache key** (only the translator and the entry format count), and a warm-up on every core in about 3 minutes.
+
+## Play on a 16 GB Mac
+
+```bash
+tools/macos/native-setup.sh                                   # once: the toolchain
+cargo build --release --target x86_64-apple-darwin -p victory # after each update
+tools/macos/play-16gb.sh "/path/to/your/game folder"          # 720p; add --1080p for 1080p
+```
+
+Close other heavy apps first. Click the game window, then: **W/A/S/D** move, **I/J/K/L** camera, **Enter** or **Space** = A, **Esc** = B, **Tab** = Menu. Xbox, DualShock 4 and DualSense pads work too. The first run after an update translates shaders as it goes; warming the cache first is faster (see `docs/native-host.md`, "Warm-up ahead of a run").
+
+## Credits
+
+Built on [Native VIctory for macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) by Lakshan Sivakumar, on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak, and on [VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur, with the work of the contributors of their public forks. The original README follows.
+
+---
+
 <h1 align="center">Native VIctory for macOS</h1>
 
 <p align="center">

@@ -4,6 +4,7 @@
 
 use super::bitcode::{Attr, Md, Module, Ty, Uses, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
+use crate::native::HwStage;
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -25,7 +26,8 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// Steps of a mip in a minimum LOD clamp of the view-stride table.
 pub const VIEW_MIN_LOD_STEPS: u32 = 256;
 /// In a view-stride table dword: a typed buffer view of an integer format
-/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
+/// (`UINT` or `SINT`), whose 32-bit accesses use the `.i32` overloads and whose
+/// 16-bit typed accesses (`_d16`) pass bits.
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
@@ -61,15 +63,50 @@ pub const VIEW_READS: u32 = VIEW_WRITE_BITS;
 /// the read marks in the same buffer (`emit`, "Atomic locks"); a power of
 /// two.
 pub const ATOMIC_LOCKS: u32 = 1 << 16;
+/// Rounds in which every lane of a wave tries its lock once, before the
+/// lanes still not done take turns (`emit`, "Atomic locks", with
+/// [`Options::atomic_lock_rounds`](super::Options)).
+pub const ATOMIC_LOCK_ROUNDS: u32 = 4;
+/// Tries a lane of a compute or mesh program makes at a lock another wave
+/// holds before it goes on without it (`emit`, "Atomic locks"). A lane that
+/// waits it out can lose its update, so the bound has to outlast a busy
+/// lock: at 2^16 tries, 2,048 groups adding into one texel lost adds on an
+/// M5 Pro (2 of 100 runs in turns, 1 of 40 in rounds), as 8 groups did on
+/// an M2 Max (#240), and at 2^22 none did in 100 runs of each. macOS does
+/// not end a compute dispatch for running long, so the wait costs time only.
+pub const ATOMIC_LOCK_SPINS: u32 = 1 << 22;
+/// The same in the other stages, whose draws macOS ends when their pixels
+/// run about 50 ms (`docs/macos.md`, "Metal ends long draws"). An ended draw
+/// loses all it drew and can stop the queue, which is worse than one lost
+/// update, so a lane there keeps the shorter bound.
+pub const ATOMIC_LOCK_SPINS_DRAWN: u32 = 1 << 16;
+const _: () = assert!(ATOMIC_LOCK_SPINS_DRAWN < ATOMIC_LOCK_SPINS);
+
+/// How many tries a lane of `stage` makes at a held lock before it goes on
+/// without it: [`ATOMIC_LOCK_SPINS`] in compute and mesh programs,
+/// [`ATOMIC_LOCK_SPINS_DRAWN`] in the others.
+pub const fn atomic_lock_spins(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs | HwStage::Ms => ATOMIC_LOCK_SPINS,
+        _ => ATOMIC_LOCK_SPINS_DRAWN,
+    }
+}
 /// Where the lock words start in the buffer bound at `u`[`VIEW_WRITES`], in
 /// bytes: after the written pages and the read marks.
 pub const ATOMIC_LOCKS_AT: u32 = (VIEW_READS + HEAP_VIEWS) / 8;
+/// Where the count of lanes that gave up waiting for a lock is, in bytes
+/// of the buffer bound at `u`[`VIEW_WRITES`]: the dword after the lock
+/// words. Each lane that waits out its bound adds one before it goes on
+/// without the lock (`emit`, "Atomic locks"); the host reads and clears it
+/// after a submission.
+pub const ATOMIC_LOCKS_GAVE_UP_AT: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
 /// The bytes of the buffer bound at `u`[`VIEW_WRITES`]: the written pages,
-/// the read marks, then the lock words.
-pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
+/// the read marks, the lock words, then the count of lanes that gave up.
+pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_GAVE_UP_AT + 4;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
@@ -112,6 +149,8 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    /// Repack pruned signature rows in element order at `finish` time.
+    pub repack_signatures: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -206,6 +245,7 @@ impl Shader {
                 res_ret_i32,
             },
             pixel,
+            repack_signatures: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -839,6 +879,19 @@ impl Shader {
             self.m.named_md("dx.resources", vec![r]);
         }
 
+        if self.pixel {
+            container::same_mode_per_row(&mut self.inputs, true);
+            if self.repack_signatures {
+                container::repack_rows(&mut self.inputs);
+            }
+        } else {
+            container::same_mode_per_row(&mut self.outputs, false);
+            if self.repack_signatures {
+                container::repack_rows(&mut self.outputs);
+                container::repack_rows(&mut self.prims);
+            }
+        }
+
         let graphics = self.threads.is_none() || self.mesh.is_some();
         if graphics {
             // shortcut: every output is declared to depend on every input; the
@@ -878,11 +931,6 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
-        if self.pixel {
-            container::same_mode_per_row(&mut self.inputs, true);
-        } else {
-            container::same_mode_per_row(&mut self.outputs, false);
-        }
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());

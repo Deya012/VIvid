@@ -297,6 +297,53 @@ fn free_gap(lowest: usize, highest: usize, len: usize, align: usize) -> Option<u
     None
 }
 
+/// Bytes of `[addr, addr + len)` whose pages are in memory now (`mincore`), in whole pages. Pages
+/// never touched (nor wired) are not counted; 0 when the range is not mapped.
+pub fn resident_bytes(addr: usize, len: usize) -> usize {
+    unsafe extern "C" {
+        fn mincore(addr: *const u8, len: usize, vec: *mut u8) -> i32;
+    }
+    const MINCORE_INCORE: u8 = 1;
+    let page = page_size();
+    let start = addr & !(page - 1);
+    let end = (addr + len).div_ceil(page) * page;
+    let mut resident = 0;
+    // A few thousand pages at a time keeps the vector small for multi-GiB pools.
+    let chunk = 4096 * page;
+    let mut at = start;
+    let mut vec = vec![0u8; 4096];
+    while at < end {
+        let n = (end - at).min(chunk);
+        // SAFETY: `vec` holds one byte per page of `[at, at + n)`.
+        if unsafe { mincore(at as *const u8, n, vec.as_mut_ptr()) } != 0 {
+            return resident;
+        }
+        resident += vec[..n / page].iter().filter(|&&v| v & MINCORE_INCORE != 0).count() * page;
+        at += n;
+    }
+    resident
+}
+
+/// The malloc zones' blocks in use, bytes in use and bytes allocated (all zones together: the
+/// host's and the title's, whose `malloc` is the process's).
+pub fn malloc_statistics() -> (u64, u64, u64) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MallocStatistics {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut MallocStatistics);
+    }
+    let mut s = MallocStatistics::default();
+    // SAFETY: a null zone asks for all zones; `s` is the C struct.
+    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut s) };
+    (u64::from(s.blocks_in_use), s.size_in_use as u64, s.size_allocated as u64)
+}
+
 /// The process's memory footprint in bytes (what the system charges it for).
 pub fn footprint() -> usize {
     const TASK_VM_INFO: i32 = 22;
@@ -612,6 +659,26 @@ mod tests {
         fn release_entry(&self, entry: MachPort) {
             self.0.borrow_mut().push(CleanupCall::Release(entry));
         }
+    }
+
+    #[test]
+    fn resident_bytes_counts_only_touched_pages() {
+        let page = page_size();
+        let len = 64 * page;
+        let mut buf = vec![0u8; len + page];
+        // A page-aligned window of the vector; fresh pages of a large vector are untouched.
+        let base = (buf.as_mut_ptr() as usize).div_ceil(page) * page;
+        let untouched = resident_bytes(base, len);
+        for i in 0..8 {
+            // SAFETY: inside `buf`.
+            unsafe { ((base + i * 2 * page) as *mut u8).write_volatile(1) };
+        }
+        let touched = resident_bytes(base, len);
+        assert!(touched >= untouched);
+        assert!(touched - untouched <= 8 * page, "{touched} - {untouched}");
+        assert!(touched >= 8 * page, "{touched}");
+        assert!(touched <= len);
+        drop(buf);
     }
 
     #[test]

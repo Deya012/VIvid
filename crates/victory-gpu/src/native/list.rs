@@ -15,6 +15,9 @@ use victory_backend::resources::{
 /// `(record, pool_generation, resources_epoch)` of a heap entry whose mirror attempt has not completed yet.
 type PendingMirror = ([u8; 12], u64, u64);
 
+pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
+use super::entries::Entries;
+
 /// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
 /// a backend `texture_buffer` view (`typed`: all typed and 4-, 8-, or 16-byte structured views;
 /// `explicit`: `stride == 0` typed views). Two bits per entry (~10 KiB for a 40,000-entry heap).
@@ -60,6 +63,10 @@ impl PendingTyped {
 
     pub fn count(&self) -> usize {
         self.typed.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn is_explicit(&self, index: usize) -> bool {
+        self.explicit.get(index >> 6).is_some_and(|w| (w >> (index & 63)) & 1 != 0)
     }
 
     pub fn has_explicit(&self) -> bool {
@@ -125,8 +132,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// entries so far, and the pairs' epoch they were written in.
     pub pairs: std::cell::Cell<(u64, usize)>,
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
-    /// generation it is current for.
-    pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
+    /// generation and live-windows version ([`super::windows`]) it is current for.
+    pub table: std::cell::RefCell<Option<((u64, u64), Rc<super::addr::Pages<B>>)>>,
     /// The view-stride table (the translator's root SRV `t255`: a dword an entry, see
     /// `NativeHost::view_strides`), made the first time a shader needs it and kept current by
     /// every mirrored write after that.
@@ -135,12 +142,26 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// entry, see `NativeHost::view_addresses`), made the first time a shader reads them and kept
     /// current by every mirrored write after that.
     pub addresses: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
-    /// The title record (tag, view index, generation) each entry was last mirrored from.
-    pub mirrored: std::cell::RefCell<std::collections::HashMap<usize, [u8; 12]>>,
+    /// Successful mirrors, including the mappings/resource identities they resolved against.
+    pub mirrored: std::cell::RefCell<MirrorStamps>,
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
     /// so unchanged entries are retried only once the pool table or registered resources change.
-    pub pending_mirror: std::cell::RefCell<std::collections::HashMap<usize, PendingMirror>>,
+    pub pending_mirror: std::cell::RefCell<Entries<PendingMirror>>,
     pub images: std::cell::RefCell<Shown>,
+    /// The entries that show a buffer view through a span buffer (`NativeHost::span`): which
+    /// span, and which of its buffers. Written again when the title maps the range differently.
+    pub spanned: std::cell::RefCell<Entries<super::host::SpanRef>>,
+    /// The entries given the null view because their buffer view's memory was not mapped: tried
+    /// again when the pool table changes.
+    pub unmapped: std::cell::RefCell<std::collections::BTreeSet<usize>>,
+    /// The entries that show a plane of a depth texture's writable twin (an unordered access
+    /// view of the depth texture, `NativeHost::twin_plane`), with the depth texture's key.
+    pub twin_uavs: std::cell::RefCell<Entries<usize>>,
+    /// Colour reads that follow an existing twin, without marking it written.
+    pub twin_srvs: std::cell::RefCell<Entries<usize>>,
+    /// The entries that show a depth texture itself (a shader resource view), with its key:
+    /// what a use reads once the texture has a twin.
+    pub depth_srvs: std::cell::RefCell<Entries<usize>>,
     /// With `VICTORY_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,
@@ -149,10 +170,26 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// `Some` for a view one pool run holds or a wrap of the title's own pages, `None` for the
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
-    pub title_views: std::cell::RefCell<std::collections::HashMap<usize, TitleView>>,
+    pub title_views: std::cell::RefCell<Entries<TitleView>>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
+    /// Whether the title's records of this heap can be read with plain loads
+    /// (`NativeHost::records_readable`).
+    pub records: std::cell::Cell<Records>,
+}
+
+/// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Records {
+    /// Memory the title placed the heap in, or of unknown origin: `Some((scope, readable))`
+    /// once the whole range was asked of the kernel in preparation scope `scope`.
+    Title(Option<(u64, bool)>),
+    /// Memory the descriptor heap object itself owns: mapped until the title releases the heap,
+    /// which reaches `NativeHost::drop_heap` first, under the host's lock.
+    Owned,
+    /// The title released the heap: lists that still bind it read through the kernel.
+    Released,
 }
 
 /// A heap buffer view over title memory: its address, length and the signature of the mappings
@@ -161,28 +198,82 @@ pub type TitleView = (u64, u64, Option<u64>);
 
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
-#[derive(Default)]
 pub struct Shown {
-    of: std::collections::HashMap<usize, usize>,
+    of: Entries<usize>,
     entries: std::collections::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: std::collections::HashMap<usize, Vec<usize>>,
 }
 
-impl<B: GraphicsBackend> NativeHeap<B> {
+impl Shown {
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
+    }
+
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
-    pub fn shows(&self, index: usize, resource: Option<usize>) {
-        let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
+    ///
+    /// A texture's list gains the entry each time the entry comes back to it, and keeps the ones
+    /// that moved on: for a texture that lives long (a target, a global texture) under a heap the
+    /// title rewrites as a ring, that grew without end (8 to 16 bytes a rewrite). When the list is
+    /// full it drops the entries that no longer show the texture, and keeps room for as many
+    /// pushes as entries left before the next look, so each push costs O(1) amortised.
+    fn shows(&mut self, index: usize, resource: Option<usize>) {
+        let Shown { of, entries, .. } = self;
         match resource {
             Some(r) => {
                 if of.insert(index, r) != Some(r) {
-                    entries.entry(r).or_default().push(index);
+                    let listed = entries.entry(r).or_default();
+                    if listed.len() >= 64 && listed.len() == listed.capacity() {
+                        listed.retain(|i| of.get(i) == Some(&r));
+                        listed.sort_unstable();
+                        listed.dedup();
+                        let keep = (2 * listed.len()).max(64);
+                        if listed.capacity() > 2 * keep {
+                            listed.shrink_to(keep);
+                        } else {
+                            listed.reserve(listed.len().max(32));
+                        }
+                    }
+                    listed.push(index);
                 }
             }
             None => {
                 of.remove(&index);
             }
         }
+    }
+
+    /// Entries listed for each texture, stale ones included, and entries that show a texture:
+    /// for the memory trace.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.entries.values().map(Vec::len).sum(), self.of.len())
+    }
+}
+
+impl<B: GraphicsBackend> NativeHeap<B> {
+    /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
+    pub fn shows(&self, index: usize, resource: Option<usize>) {
+        self.images.borrow_mut().shows(index, resource);
+    }
+
+    /// [`Shown::counts`] of this heap.
+    pub fn shown_counts(&self) -> (usize, usize) {
+        self.images.borrow().counts()
+    }
+
+    pub fn mark_mirrored(&self, index: usize, stamp: super::host::MirrorStamp) {
+        let mut pending = self.pending_mirror.borrow_mut();
+        if !pending.is_empty() { pending.remove(&index); }
+        self.mirrored.borrow_mut().insert(index, stamp);
+    }
+
+    pub fn shown(&self, index: usize) -> Option<usize> {
+        self.images.borrow().of.get(&index).copied()
+    }
+
+    /// Every entry that shows a title texture, with the texture's key (`VICTORY_TRACE_STALE`).
+    pub fn shown_entries(&self) -> Vec<(usize, usize)> {
+        self.images.borrow().of.iter().map(|(i, &k)| (i, k)).collect()
     }
 
     /// Whether an entry shows title texture `resource`.
@@ -205,6 +296,17 @@ impl<B: GraphicsBackend> NativeHeap<B> {
             gone.insert(resource, listed.clone());
         }
         listed
+    }
+
+    /// The title texture entry `index` shows now, if any.
+    pub fn shows_at(&self, index: usize) -> Option<usize> {
+        self.images.borrow().of.get(&index).copied()
+    }
+
+    /// The entries that show title texture `resource` now.
+    pub fn entries_of(&self, resource: usize) -> Vec<usize> {
+        let Shown { of, entries, .. } = &*self.images.borrow();
+        entries.get(&resource).map(|e| e.iter().copied().filter(|i| of.get(i) == Some(&resource)).collect()).unwrap_or_default()
     }
 
     /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,
@@ -253,8 +355,15 @@ pub struct Binding {
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
     /// when `ps` is `None` because the pixel shader had no user-data or root views of its own).
     pub ps_heap_access: Option<StageHeapAccess>,
+    /// Whether the shader takes views from the resource heap at indices it computes
+    /// (`HostShader::heap`): which ones, no table says (`bake.rs`).
+    pub heap: bool,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
     pub name: Rc<str>,
+    /// A described pipeline's rectangle-list variant whose vertex shader fetches stage-in
+    /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
+    /// each, as a guessed pipeline's rectangles are.
+    pub rect_strip: bool,
 }
 
 /// One statically bounded resource-heap access of a translated shader stage.
@@ -337,7 +446,9 @@ impl Binding {
             heap_typed_buffers: typed_buffers && shader.heap,
             heap_access: info.heap_access,
             ps_heap_access: None,
+            heap: shader.heap,
             name: "".into(),
+            rect_strip: false,
         }
     }
 
@@ -1535,10 +1646,25 @@ impl<B: GraphicsBackend> NativeList<B> {
         (&self.state.graphics_root, self.state.graphics_binding.as_deref())
     }
 
+    /// The resource heap `SetDescriptorHeaps` bound last: the one a shader that takes views
+    /// from the heap at indices it computes reads.
+    #[cfg(target_os = "macos")]
+    pub(super) fn resource_heap(&self) -> Option<&Rc<NativeHeap<B>>> {
+        self.state.heaps.0.as_ref()
+    }
+
     /// The compute root parameters the next dispatch takes (for traces).
     #[cfg(target_os = "macos")]
     pub(super) fn compute_args(&self) -> &[Option<Root<B>>] {
         &self.state.compute_root
+    }
+
+    /// Replacing scalar root state is local to this list, except when it would drop a table's
+    /// shared Rc. Inspecting the discriminant does not touch that Rc's reference count.
+    #[cfg(target_os = "macos")]
+    pub(super) fn plain_root(&self, compute: bool, slot: usize) -> bool {
+        let roots = if compute { &self.state.compute_root } else { &self.state.graphics_root };
+        !matches!(roots.get(slot), Some(Some(Root::Table(..))))
     }
 
     /// `Reset`: forget everything recorded and set.
@@ -2030,13 +2156,17 @@ impl<B: GraphicsBackend> NativeList<B> {
             root: self.state.graphics_root.clone(),
             heaps: self.state.heaps.clone(),
             targets: self.state.targets.clone(),
-            vertex: self
-                .state
-                .vertex
-                .iter()
-                .map(|(&slot, &(addr, size))| (slot, addr, size))
-                .collect(),
-            index: self.state.index,
+            // A mesh dispatch reads no vertex or index buffers: stale ones are not resolved.
+            vertex: if matches!(call, DrawCall::Mesh { .. }) {
+                Vec::new()
+            } else {
+                self.state
+                    .vertex
+                    .iter()
+                    .map(|(&slot, &(addr, size))| (slot, addr, size))
+                    .collect()
+            },
+            index: if matches!(call, DrawCall::Mesh { .. }) { None } else { self.state.index },
             state: self.state.draw,
             call,
             indirect,
@@ -2118,5 +2248,39 @@ impl<B: GraphicsBackend> NativeList<B> {
             first_instance,
             wide,
         })
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::Shown;
+
+    /// Entries that come back to a texture again and again under a ring keep its list within
+    /// twice the entries that show it, and every entry that shows it stays listed.
+    #[test]
+    fn a_long_lived_textures_list_stays_bounded_under_a_ring() {
+        let mut s = Shown::new(4096, true);
+        // 32 entries cycle between texture 1 and texture 2, 10,000 times.
+        for round in 0..10_000 {
+            let r = 1 + round % 2;
+            for index in 0..32 {
+                s.shows(index, Some(r));
+            }
+        }
+        let (listed, live) = s.counts();
+        assert_eq!(live, 32);
+        assert!(listed <= 2 * 128 + 64, "{listed} listed for {live} live");
+        // The texture shown now has all 32 entries, the other none.
+        let now = 1 + 9_999 % 2;
+        let mut of_now: Vec<usize> = s.entries[&now].iter().copied().filter(|i| s.of.get(i) == Some(&now)).collect();
+        of_now.sort_unstable();
+        of_now.dedup();
+        assert_eq!(of_now, (0..32).collect::<Vec<_>>());
+        assert!(s.entries[&(3 - now)].iter().all(|i| s.of.get(i) != Some(&(3 - now))));
+        // Entries going to a buffer leave the textures.
+        for index in 0..32 {
+            s.shows(index, None);
+        }
+        assert_eq!(s.counts().1, 0);
     }
 }

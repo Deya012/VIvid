@@ -16,12 +16,16 @@ use victory_metal::metal::Metal;
 
 #[path = "addr_tests.rs"]
 mod addr_tests;
+#[path = "cube_tests.rs"]
+mod cube_tests;
 #[path = "heap_tests.rs"]
 mod heap_tests;
 #[path = "legacy_fma_tests.rs"]
 mod legacy_fma_tests;
 #[path = "mesh_tests.rs"]
 mod mesh_tests;
+#[path = "rect_tests.rs"]
+mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]
 mod scaled_vertex_tests;
 #[path = "shader_tests.rs"]
@@ -34,8 +38,12 @@ mod stale_tests;
 mod state_tests;
 #[path = "texture_tests.rs"]
 mod texture_tests;
+#[path = "tile_wave_tests.rs"]
+mod tile_wave_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
+#[path = "volume_tests.rs"]
+mod volume_tests;
 
 fn host() -> Option<Host> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
@@ -45,6 +53,54 @@ fn host() -> Option<Host> {
         return None;
     }
     Some(Host::new(Metal::new().unwrap()))
+}
+
+#[test]
+fn volume_view_mips_and_full_depth_reach_the_backend() {
+    use crate::descriptor::{View, record};
+    let host = super::host::NativeHost::new(super::vertex_tests::Capture::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    host.heap(HeapKind::Resource, handle, 1).unwrap();
+    let texture = Rc::new(TextureDesc {
+        dim: TexDim::D3,
+        depth_or_layers: 24,
+        mips: 2,
+        unordered_access: true,
+        ..TextureDesc::d2(Format::Rgb10a2Unorm, 24, 16)
+    });
+    let key = Rc::as_ptr(&texture) as usize;
+    let mut resource = [0; 14];
+    resource[0] = 4;
+    let address = 0x12000;
+    host.register_texture(key, &texture);
+    host.register_texture(super::textures::placed_key(address, &resource), &texture);
+    for unordered in [false, true] {
+        let mut d = [0; 10];
+        d[..2].copy_from_slice(&[24, 8]);
+        let object = if unordered {
+            d[2..5].copy_from_slice(&[1, 0, 12]);
+            View::Unordered(key, 0, Some(d))
+        } else {
+            d[4..6].copy_from_slice(&[1, 1]);
+            View::Shader(key, Some(d))
+        };
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&d);
+        placed[10] = address as u32;
+        for view in [object, View::Placed(unordered, resource, placed)] {
+            record(handle, view);
+            assert!(host.mirror(handle).unwrap());
+            assert_eq!(*host.backend.views.borrow().last().unwrap(), ViewDesc {
+                format: Format::Rgb10a2Unorm,
+                mips: (1, 1),
+                slices: (0, usize::MAX),
+                swizzle: ViewDesc::IDENTITY,
+                dim: Some(ViewDim::D3),
+            });
+        }
+    }
+    crate::descriptor::forget(key);
 }
 
 #[test]
@@ -83,8 +139,10 @@ fn array_texture_ranges_reach_the_backend_for_object_and_placed_views() {
                 host.backend.views.borrow_mut().pop(),
                 Some(ViewDesc {
                     format: Format::Rgba8Unorm,
+                    dim: Some(ViewDim::D2Array),
                     mips: (1, if unordered { 1 } else { 3 }),
                     slices: (2, if unordered { 1 } else { 4 }),
+                    swizzle: ViewDesc::IDENTITY,
                 })
             );
         }
@@ -168,15 +226,31 @@ struct TitlePages {
 }
 
 impl TitlePages {
-    /// One title page of `page` bytes per pool offset in `from`, in that order.
+    /// One title page of `page` bytes per pool offset in `from`, in that order, at a title
+    /// address on a `page` boundary, as the title's own mappings are (64 KiB pages on the
+    /// console). Under Rosetta `mach_vm_allocate` hands out addresses on 4 KiB boundaries only,
+    /// and one beside another test's allocation was often off a 16 KiB one: a wrap of the title's
+    /// pages ([`Host::title_alias`]) rounds out to 16 KiB, past the pages registered, so it found
+    /// a gap and the view fell back to a linear read of the pool (the poisoned page).
     fn new(h: &Host, pool: &Alias, info: &PoolInfo, from: &[usize], page: usize) -> TitlePages {
+        assert!(page.is_power_of_two() && page >= 1 << 14, "title pages of 16 KiB or more");
         let len = from.len() * page;
-        let mut va = 0u64;
+        let va: u64;
         // SAFETY: Mach VM calls on our own task; each remap overwrites a page of our reservation
         // with a view of a page of the pool's own mapping.
         unsafe {
             let t = mach_task_self();
-            assert_eq!(mach_vm_allocate(t, &mut va, len as u64, 1), 0);
+            // One page more than the pages, so a page boundary falls in it; the ends go back.
+            let (mut base, size) = (0u64, (len + page) as u64);
+            assert_eq!(mach_vm_allocate(t, &mut base, size, 1), 0);
+            va = base.next_multiple_of(page as u64);
+            if va > base {
+                assert_eq!(mach_vm_deallocate(t, base, va - base), 0);
+            }
+            let end = va + len as u64;
+            if base + size > end {
+                assert_eq!(mach_vm_deallocate(t, end, base + size - end), 0);
+            }
             for (k, &off) in from.iter().enumerate() {
                 let (mut at, mut cur, mut max) = (va + (k * page) as u64, 0, 0);
                 // VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, shared (not copied).
@@ -457,7 +531,9 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     walks();
     run(&h, &[]);
     assert_eq!(walks(), 2);
-    // Remapped under them: still one walk a range, and the copy the program reads follows.
+    // Remapped under them: one comparison walk a range, then one fresh validation of the
+    // remapped wrap; the two other copies hold the same record and replay that decode from the
+    // mirror cache, which is keyed by the mapping generation the validation just checked.
     let pso = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
     title.remap(&h, &info, &pool, 1, 4 * page, page);
     title.write(dst, &[0xCAFE_CAFEu32; 64]);
@@ -469,7 +545,12 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     l.dispatch(1, 1, 1).unwrap();
     walks();
     run(&h, &[&l]);
-    assert_eq!(walks(), 2);
+    // Two ranges compared (the copies', the output's), and the remapped wrap validated. The
+    // output's entry, mirrored again for the table (the pool table changed), takes its mapping's
+    // signature without a walk where its 16 KiB pages are all in that mapping; they are not where
+    // the title pages here are not aligned to 16 KiB (4 KiB host pages: x86-64 under Rosetta).
+    let reaches_out = !title.va.is_multiple_of(16384);
+    assert_eq!(walks(), 3 + u64::from(reaches_out));
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);
@@ -1804,6 +1885,57 @@ fn a_released_pool_leaves_the_residency_set() {
     dispatch(&second);
     assert_eq!(h.backend.residency_counts().added, 2);
     assert_eq!(second.read::<u32>(4096, 64), (0..64).map(|i| i * 2).collect::<Vec<_>>());
+}
+
+/// The native list snapshots graphics roots, ignores stale vertex/index state, resolves the
+/// 12-byte mesh record through an aliased pool, and reads a prior GPU copy at execution time.
+#[test]
+fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 1);
+    let ms = fixture("tri_ms");
+    let ps = fixture("mesh_ps");
+    let pso = h
+        .render_pipeline(&RenderPipelineDesc {
+            mesh: Some(MeshPipelineDesc {
+                mesh: &ms,
+                layout: None,
+                amplification: None,
+                amplification_layout: None,
+                more: &[],
+            }),
+            ps: Some(&ps),
+            color: &[Format::Rgba8Unorm],
+            // The full-screen fixture is CCW; default CW front faces would back-cull it.
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+    td.render_target = true;
+    let color = Rc::new(h.backend.create_texture(&td).unwrap());
+    pool.write(64, &[0u32; 3]);
+    pool.write(128, &[1u32; 3]);
+    let mut l = NativeList::default();
+    l.copy_buffer_region(pool.va(64), pool.va(128), 12);
+    l.set_graphics_pipeline(&pso, Topology::Triangles);
+    l.set_graphics_root_constants(0, &[0f32, 1., 0., 1.].map(f32::to_bits));
+    l.set_render_targets(&[color.clone()], None);
+    l.clear_render_target(&color, [0.; 4]);
+    l.set_vertex_buffer(0, 0xDEAD_0000);
+    l.set_index_buffer(0xDEAD_0000, true);
+    l.dispatch_mesh_indirect(pool.va(64), None).unwrap();
+    // Recording must own the old graphics arguments.
+    l.set_graphics_root_constants(0, &[1f32, 0., 0., 1.].map(f32::to_bits));
+    run(&h, &[&l]);
+    assert_eq!(h.unmapped(), 0);
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    h.backend.read_texture(&color, 0, 0, &mut pixels, 64, 0);
+    assert!(
+        pixels.chunks_exact(4).all(|p| p == [0, 255, 0, 255]),
+        "center {:?}",
+        &pixels[544..548]
+    );
 }
 
 #[test]

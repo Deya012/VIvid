@@ -9,7 +9,9 @@
 
 use crate::descriptor::View;
 use std::collections::HashMap;
-use victory_backend::resources::{Address, BorderColor, Filter, Format, SamplerDesc};
+use victory_backend::resources::{
+    Address, BorderColor, Compare, Filter, Format, SamplerDesc, ViewDesc, ViewDim,
+};
 
 /// A registered resource: title address and size for buffers, the native texture for images.
 pub(super) enum Res<T> {
@@ -20,7 +22,9 @@ pub(super) enum Res<T> {
 /// What a heap entry holds, in backend terms.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decoded {
-    /// A raw buffer SRV, UAV or CBV: `size` bytes at title address `addr`.
+    /// A buffer SRV, UAV or CBV: `size` bytes at title address `addr`, plus an optional
+    /// `(format, writable)` `texture_buffer` view for `buffer_load_format_*` /
+    /// `buffer_store_format_*`.
     Buffer {
         addr: u64,
         size: u32,
@@ -29,13 +33,16 @@ pub enum Decoded {
     /// ranges and an optional format override. A count of `u32::MAX` includes every remaining mip
     /// or slice; the backend clips it to the texture. With no mip, slice, or format override, bind
     /// the original texture, including every mip and slice. `min_lod`: the view's minimum LOD
-    /// clamp in its own mips ([`min_lod`]; 0 for none).
+    /// clamp in its own mips ([`min_lod`]; 0 for none). `swizzle`: its component mapping
+    /// ([`swizzle`]).
     Image {
         resource: usize,
+        dim: Option<ViewDim>,
         mips: Option<(u32, u32)>,
         slices: Option<(u32, u32)>,
         format: Option<Format>,
         min_lod: f32,
+        swizzle: [u8; 4],
     },
     Sampler {
         desc: SamplerDesc,
@@ -45,9 +52,16 @@ pub enum Decoded {
 
 /// SRV and UAV `ViewDimension` of a buffer.
 const BUFFER: u32 = 1;
+const TEXTURE_1D: u32 = 2;
+const TEXTURE_1D_ARRAY: u32 = 3;
 /// SRV `ViewDimension` of `Texture2D`; UAV's numbering is the same up to 3D.
 const TEXTURE_2D: u32 = 4;
 const TEXTURE_2D_ARRAY: u32 = 5;
+const TEXTURE_2D_MS: u32 = 6;
+const TEXTURE_2D_MS_ARRAY: u32 = 7;
+const TEXTURE_3D: u32 = 8;
+const TEXTURE_CUBE: u32 = 9;
+const TEXTURE_CUBE_ARRAY: u32 = 10;
 const FLAG_RAW: u32 = 1;
 
 /// Bytes per element of a buffer view and the range it covers from `base`.
@@ -133,10 +147,24 @@ pub fn format(dxgi: u32) -> Option<Format> {
 /// heap indices"; what `descriptor::host::view_stride` and `view_kind` give the D3D12 host): a
 /// buffer view's element size in bytes (its structure stride, 4 for a raw view or a constant
 /// buffer, else its format's element size; at least 1), with `VIEW_INTEGER` (and `VIEW_SIGNED`)
-/// for a typed view of an integer format. 0 for anything [`decode`] makes no buffer of: a shader
-/// that takes a buffer at a heap index it computes reads the null view there.
+/// for an integer format. Images have a zero stride with their component-kind bits; anything
+/// else decoded without a buffer has 0. A computed buffer index with zero stride reads null.
 pub(super) fn stride_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> u32 {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+    // Images carry only component-kind bits, never a buffer stride. Packed image stores
+    // use these bits to distinguish integer channels from floats and normalized channels.
+    let image_format = match view {
+        View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) if d[1] != BUFFER => Some(d[0]),
+        View::Placed(_, res, d) if res[0] != BUFFER => Some(d[0]),
+        _ => None,
+    };
+    if let Some(format) = image_format {
+        return match crate::resource::pc_format(format) {
+            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+            _ => 0,
+        };
+    }
     let buffer = |r: &usize| matches!(resources.get(r), Some(Res::Buffer(..)));
     let (format, stride, flags) = match view {
         View::Constant(..) => return 4,
@@ -185,6 +213,16 @@ pub(super) fn min_lod(d: &[u32; 10], first: u32) -> f32 {
     if clamp.is_finite() { clamp.max(0.0) } else { 0.0 }
 }
 
+/// A shader-resource view's `Shader4ComponentMapping` (description word 2) as the components
+/// red, green, blue and alpha read ([`ViewDesc::swizzle`]): three bits each, then the bit D3D12
+/// sets on every valid mapping. A word without that bit (a zeroed record) reads as the identity.
+pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
+    if mapping & 1 << 12 == 0 {
+        return ViewDesc::IDENTITY;
+    }
+    std::array::from_fn(|i| (mapping >> (3 * i) & 7).min(5) as u8)
+}
+
 /// The view-stride table's dword `HEAP_VIEWS + i` for `view` at index `i`: a texture shader
 /// view's minimum LOD clamp in 256ths of a mip (`VIEW_MIN_LOD_STEPS`), for samples at an
 /// explicit level, which Metal does not clamp; 0 for anything else.
@@ -201,27 +239,62 @@ pub(super) fn min_lod_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
 
 /// Object and placed views have the same SRV/UAV union layout.
 fn texture_view(resource: usize, unordered: bool, d: &[u32; 10]) -> Option<Decoded> {
-    let (mips, layers) = if unordered {
-        ((d[2], 1), (d[3], d[4]))
-    } else {
-        ((d[4], d[5]), (d[6], d[7]))
-    };
     let format = format(d[0]);
-    let slices = if d[1] == TEXTURE_2D_ARRAY {
-        // An empty or unrepresentable array view must not fall back to the whole texture.
-        if layers.1 == 0 || mips.1 == 0 || format.is_none() {
-            return None;
+    let std_mips = if unordered { (d[2], 1) } else { (d[4], d[5]) };
+    let std_layers = if unordered { (d[3], d[4]) } else { (d[6], d[7]) };
+    let (dim, mips, slices) = match (unordered, d[1]) {
+        (_, TEXTURE_1D) => (Some(ViewDim::D2), std_mips, Some((0, 1))),
+        (_, TEXTURE_1D_ARRAY) => {
+            if std_layers.1 == 0 || std_mips.1 == 0 || format.is_none() {
+                return None;
+            }
+            (Some(ViewDim::D2Array), std_mips, Some(std_layers))
         }
-        Some(layers)
-    } else {
-        None
+        (_, TEXTURE_2D) => (Some(ViewDim::D2), std_mips, Some((0, 1))),
+        (_, TEXTURE_2D_ARRAY) => {
+            // An empty or unrepresentable array view must not fall back to the whole texture.
+            if std_layers.1 == 0 || std_mips.1 == 0 || format.is_none() {
+                return None;
+            }
+            (Some(ViewDim::D2Array), std_mips, Some(std_layers))
+        }
+        (_, TEXTURE_2D_MS) => (Some(ViewDim::D2), (0, 1), Some((0, 1))),
+        (_, TEXTURE_2D_MS_ARRAY) => {
+            let layers = if unordered { (d[2], d[3]) } else { (d[4], d[5]) };
+            if layers.1 == 0 || format.is_none() {
+                return None;
+            }
+            (Some(ViewDim::D2Array), (0, 1), Some(layers))
+        }
+        (_, TEXTURE_3D) => (Some(ViewDim::D3), std_mips, None),
+        (false, TEXTURE_CUBE) => {
+            if std_mips.1 == 0 || format.is_none() {
+                return None;
+            }
+            (Some(ViewDim::Cube), std_mips, Some((0, 6)))
+        }
+        (false, TEXTURE_CUBE_ARRAY) => {
+            let (first_face, num_cubes) = (d[6], d[7]);
+            if num_cubes == 0 || std_mips.1 == 0 || format.is_none() {
+                return None;
+            }
+            let faces = if num_cubes == u32::MAX {
+                u32::MAX
+            } else {
+                num_cubes.saturating_mul(6)
+            };
+            (Some(ViewDim::CubeArray), std_mips, Some((first_face, faces)))
+        }
+        _ => return None,
     };
     Some(Decoded::Image {
         resource,
+        dim,
         mips: Some(mips),
         slices,
         format,
         min_lod: if unordered { 0.0 } else { min_lod(d, mips.0) },
+        swizzle: if unordered { ViewDesc::IDENTITY } else { swizzle(d[2]) },
     })
 }
 
@@ -234,6 +307,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
         View::Constant(addr, size) => Some(Decoded::Buffer {
             addr: *addr,
             size: *size,
+
         }),
         // SRV words: format, dimension, mapping, pad, then the union (buffer: first element (8
         // bytes), count, stride, flags; 2D: first mip, mip count).
@@ -274,34 +348,38 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             Res::Buffer(addr, size) => Some(Decoded::Buffer {
                 addr,
                 size: size.min(u64::from(u32::MAX)) as u32,
+
             }),
             Res::Texture(_) if matches!(view, View::Shader(..)) => Some(Decoded::Image {
                 resource: *r,
+                dim: None,
                 mips: None,
                 slices: None,
                 format: None,
                 min_lod: 0.0,
+                swizzle: ViewDesc::IDENTITY,
             }),
             Res::Texture(_) => None,
         },
-        View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
+        View::Shader(r, Some(d)) if (TEXTURE_1D..=TEXTURE_CUBE_ARRAY).contains(&d[1]) => {
             texture_view(*r, false, d)
         }
-        View::Unordered(r, _, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
+        View::Unordered(r, _, Some(d)) if (TEXTURE_1D..=TEXTURE_3D).contains(&d[1]) => {
             texture_view(*r, true, d)
         }
         View::Shader(r, Some(d)) | View::Unordered(r, _, Some(d)) => Some(Decoded::Image {
             resource: *r,
+            dim: None,
             mips: None,
             slices: None,
             format: format(d[0]),
             // The whole texture is bound: its mips are the resource's.
             min_lod: if matches!(view, View::Shader(..)) { min_lod(d, 0) } else { 0.0 },
+            swizzle: if matches!(view, View::Shader(..)) { swizzle(d[2]) } else { ViewDesc::IDENTITY },
         }),
         View::ConsoleSampler(w) => Some(sampler(&crate::sampler::console_fields(w))),
-        // shortcut: the plain D3D12 sampler description (13 words) is not decoded; titles on this
-        // console use `CreateSamplerX`.
-        View::Sampler(_) | View::Placed(..) => None,
+        View::Sampler(w) => Some(sampler(&crate::sampler::d3d12_fields(w))),
+        View::Placed(..) => None,
     }
 }
 
@@ -329,7 +407,33 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
         1 => Address::Wrap,
         2 => Address::Mirror,
         4 if border_color.is_some() => Address::Border,
+        5 => Address::MirrorOnce,
         _ => Address::Clamp,
+    };
+    let compare = if f.mode == 0 {
+        match f.compare {
+            1 => Some(Compare::Never),
+            2 => Some(Compare::Less),
+            3 => Some(Compare::Equal),
+            4 => Some(Compare::LessEqual),
+            5 => Some(Compare::Greater),
+            6 => Some(Compare::NotEqual),
+            7 => Some(Compare::GreaterEqual),
+            8 => Some(Compare::Always),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let lod_min = if f.min_lod.is_nan() {
+        0.0
+    } else {
+        f.min_lod.clamp(0.0, f32::MAX)
+    };
+    let lod_max = if f.mip == 0 || f.max_lod.is_nan() {
+        lod_min
+    } else {
+        f.max_lod.clamp(lod_min, f32::MAX)
     };
     Decoded::Sampler {
         desc: SamplerDesc {
@@ -347,6 +451,9 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
             } else {
                 1
             },
+            compare,
+            lod_min,
+            lod_max,
         },
         lod_bias: if f.bias.is_nan() {
             0.0
@@ -519,6 +626,56 @@ mod tests {
     type Resources = HashMap<usize, Res<()>>;
 
     #[test]
+    fn volume_views_keep_mips_without_mistaking_w_slices_for_array_layers() {
+        let mut resource = [0; 14];
+        resource[0] = 4; // TEXTURE3D resource
+        for unordered in [false, true] {
+            // First W / W size are currently unsupported. Even a sub-range binds the
+            // full depth of the selected mip, never a 2D array or a single plane.
+            for (first_w, w_size) in [(0, 12), (4, 4), (0, u32::MAX)] {
+                let mut d = [0; 10];
+                d[..2].copy_from_slice(&[24, TEXTURE_3D]);
+                let object = if unordered {
+                    d[2..5].copy_from_slice(&[1, first_w, w_size]);
+                    View::Unordered(7, 0, Some(d))
+                } else {
+                    d[4..6].copy_from_slice(&[1, 2]);
+                    View::Shader(7, Some(d))
+                };
+                let mut placed = [0; 16];
+                placed[..10].copy_from_slice(&d);
+                for view in [object, View::Placed(unordered, resource, placed)] {
+                    let Some(Decoded::Image { mips, slices, format, .. }) = decode(&view, &Resources::new()) else { panic!("3D view") };
+                    assert_eq!(mips, Some((1, if unordered { 1 } else { 2 })));
+                    assert_eq!(slices, None);
+                    assert_eq!(format, Some(Format::Rgb10a2Unorm));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn image_component_kinds_do_not_make_images_look_like_buffers() {
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        for (format, kind) in [(24, 0), (26, 0), (42, VIEW_INTEGER), (43, VIEW_INTEGER | VIEW_SIGNED), (10, 0)] {
+            for unordered in [false, true] {
+                let mut d = [0; 10];
+                d[..2].copy_from_slice(&[format, TEXTURE_3D]);
+                let object = if unordered { View::Unordered(7, 0, Some(d)) } else { View::Shader(7, Some(d)) };
+                let mut resource = [0; 14];
+                resource[0] = 4;
+                let mut placed = [0; 16];
+                placed[..10].copy_from_slice(&d);
+                for view in [object, View::Placed(unordered, resource, placed)] {
+                    let word = stride_word(&view, &HashMap::<usize, Res<()>>::new());
+                    assert_eq!(word, kind);
+                    assert_eq!(word & VIEW_STRIDE_BITS, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn texture_srvs_keep_all_remaining_mips_from_the_first_requested() {
         let mut srv = [0; 10];
         (srv[0], srv[1], srv[4], srv[5]) = (28, TEXTURE_2D, 2, u32::MAX);
@@ -532,6 +689,27 @@ mod tests {
                 panic!("expected a texture view");
             };
             assert_eq!(mips, Some((2, u32::MAX)));
+        }
+    }
+
+    /// A shader-resource view's component mapping reaches the host view, for object and placed
+    /// views alike: the default and a zeroed word are the identity; forced 0 and 1 are kept.
+    #[test]
+    fn a_texture_views_component_mapping_is_its_swizzle() {
+        let mut resource = [0; 14];
+        resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        // Red reads alpha, green 1, blue red, alpha 0.
+        let mapped = 3 | 5 << 3 | 4 << 9 | 1 << 12; // blue: 0 (red) at bits 6-8
+        for (mapping, want) in [(0x1688, ViewDesc::IDENTITY), (0, ViewDesc::IDENTITY), (mapped, [3, 5, 0, 4])] {
+            let mut placed = [0; 16];
+            (placed[0], placed[1], placed[2], placed[5]) = (28, TEXTURE_2D, mapping, 1);
+            let srv: [u32; 10] = placed[..10].try_into().unwrap();
+            for view in [View::Shader(7, Some(srv)), View::Placed(false, resource, placed)] {
+                let Some(Decoded::Image { swizzle, .. }) = decode(&view, &Resources::new()) else {
+                    panic!("expected a texture view");
+                };
+                assert_eq!(swizzle, want, "{mapping:#x}");
+            }
         }
     }
 
@@ -576,7 +754,7 @@ mod tests {
         let resources = Resources::from([(7, Res::Texture(())), (8, Res::Buffer(0x1000, 256))]);
         assert_eq!(
             decode(&View::Shader(7, None), &resources),
-            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None, min_lod: 0.0 })
+            Some(Decoded::Image { resource: 7, dim: None, mips: None, slices: None, format: None, min_lod: 0.0, swizzle: ViewDesc::IDENTITY })
         );
         assert_eq!(
             decode(&View::Shader(8, None), &resources),
@@ -678,7 +856,8 @@ mod tests {
             decode(&View::Shader(7, Some(srv)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0010,
-                size: 64
+                size: 64,
+
             })
         );
         // A structured UAV: 5 elements of 12 bytes.
@@ -690,10 +869,21 @@ mod tests {
             decode(&View::Unordered(7, 0, Some(uav)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0000,
-                size: 60
+                size: 60,
+
             })
         );
-        // A typed R32_FLOAT view: the format gives the element size.
+        // A 16-byte structured UAV also carries an Rgba32Float texture_buffer format.
+        uav[5] = 16;
+        assert_eq!(
+            decode(&View::Unordered(7, 0, Some(uav)), &base),
+            Some(Decoded::Buffer {
+                addr: 0x1000_0000,
+                size: 80,
+
+            })
+        );
+        // A typed R32_FLOAT view: the format gives the element size and texture_buffer format.
         srv[0] = 41;
         srv[4] = 0;
         srv[8] = 0;
@@ -701,7 +891,8 @@ mod tests {
             decode(&View::Shader(7, Some(srv)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0000,
-                size: 64
+                size: 64,
+
             })
         );
         assert_eq!(decode(&View::Shader(8, Some(srv)), &base), None);
@@ -709,7 +900,8 @@ mod tests {
             decode(&View::Constant(0x2000, 256), &base),
             Some(Decoded::Buffer {
                 addr: 0x2000,
-                size: 256
+                size: 256,
+
             })
         );
     }
@@ -828,5 +1020,92 @@ mod tests {
             let (bytes, block) = crate::resource::element(dxgi).expect("title element");
             assert_eq!(fmt.block(), (block as usize, bytes as usize), "DXGI {dxgi}");
         }
+    }
+
+    #[test]
+    fn cube_cube_array_and_3d_views_carry_explicit_dimensions_mips_and_slices() {
+        let mut cube = [0u32; 10];
+        (cube[0], cube[1], cube[4], cube[5], cube[6]) = (28, TEXTURE_CUBE, 1, 3, 2.5f32.to_bits());
+        assert_eq!(
+            decode(&View::Shader(7, Some(cube)), &Resources::new()),
+            Some(Decoded::Image {
+                resource: 7,
+                dim: Some(ViewDim::Cube),
+                mips: Some((1, 3)),
+                slices: Some((0, 6)),
+                format: Some(Format::Rgba8Unorm),
+                min_lod: 1.5,
+                swizzle: ViewDesc::IDENTITY,
+            })
+        );
+
+        let mut cube_arr = [0u32; 10];
+        (cube_arr[0], cube_arr[1], cube_arr[4], cube_arr[5], cube_arr[6], cube_arr[7], cube_arr[8]) =
+            (28, TEXTURE_CUBE_ARRAY, 2, u32::MAX, 6, 2, 3.0f32.to_bits());
+        assert_eq!(
+            decode(&View::Shader(7, Some(cube_arr)), &Resources::new()),
+            Some(Decoded::Image {
+                resource: 7,
+                dim: Some(ViewDim::CubeArray),
+                mips: Some((2, u32::MAX)),
+                slices: Some((6, 12)),
+                format: Some(Format::Rgba8Unorm),
+                min_lod: 1.0,
+                swizzle: ViewDesc::IDENTITY,
+            })
+        );
+        cube_arr[7] = 0;
+        assert_eq!(decode(&View::Shader(7, Some(cube_arr)), &Resources::new()), None);
+
+        let mut uav3d = [0u32; 10];
+        (uav3d[0], uav3d[1], uav3d[2], uav3d[4]) = (28, TEXTURE_3D, 2, u32::MAX);
+        assert_eq!(
+            decode(&View::Unordered(7, 0, Some(uav3d)), &Resources::new()),
+            Some(Decoded::Image {
+                resource: 7,
+                dim: Some(ViewDim::D3),
+                mips: Some((2, 1)),
+                slices: None,
+                format: Some(Format::Rgba8Unorm),
+                min_lod: 0.0,
+                swizzle: ViewDesc::IDENTITY,
+            })
+        );
+    }
+
+    #[test]
+    fn d3d12_samplers_decode_filters_comparison_addressing_and_border() {
+        // D3D12_FILTER_COMPARISON_MIN_LINEAR_MAG_POINT_MIP_LINEAR = 0x91;
+        // AddressU = WRAP (1), AddressV = MIRROR (2), AddressW = BORDER (4);
+        // ComparisonFunc = LESS_EQUAL (4); MaxAnisotropy = 1; BorderColor = OpaqueWhite.
+        let mut w = [0u32; 13];
+        w[0] = 0x91;
+        w[1..4].copy_from_slice(&[1, 2, 4]);
+        w[4] = (-0.5f32).to_bits();
+        w[5] = 1;
+        w[6] = 4;
+        w[7..11].copy_from_slice(&[1.0f32; 4].map(f32::to_bits));
+        w[11] = 0.25f32.to_bits();
+        w[12] = 8.0f32.to_bits();
+        let Some(Decoded::Sampler { desc, lod_bias }) = decode(&View::Sampler(w), &Resources::new())
+        else {
+            panic!("expected a decoded D3D12 sampler");
+        };
+        assert_eq!((desc.min, desc.mag, desc.mip), (Filter::Linear, Filter::Nearest, Filter::Linear));
+        assert_eq!(desc.address, [Address::Wrap, Address::Mirror, Address::Border]);
+        assert_eq!(desc.border_color, BorderColor::OpaqueWhite);
+        assert_eq!(desc.compare, Some(Compare::LessEqual));
+        assert_eq!(desc.max_anisotropy, 1);
+        assert_eq!((desc.lod_min, desc.lod_max, lod_bias), (0.25, 8.0, -0.5));
+
+        // D3D12_FILTER_ANISOTROPIC = 0x55 with MaxAnisotropy = 8.
+        w[0] = 0x55;
+        w[5] = 8;
+        let Some(Decoded::Sampler { desc: aniso, .. }) = decode(&View::Sampler(w), &Resources::new())
+        else {
+            panic!("expected anisotropic D3D12 sampler");
+        };
+        assert_eq!((aniso.min, aniso.mag, aniso.mip), (Filter::Linear, Filter::Linear, Filter::Linear));
+        assert_eq!((aniso.compare, aniso.max_anisotropy), (None, 8));
     }
 }

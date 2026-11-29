@@ -79,6 +79,7 @@ impl Archive {
         let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
         if add() {
             self.added.fetch_add(1, Ordering::Relaxed);
+            ADDED.fetch_add(1, Ordering::Relaxed);
         }
         note(started, what);
     }
@@ -182,6 +183,7 @@ impl Archive {
         }
         note(started, "pipeline archive written");
     }
+
 }
 
 impl Drop for Archive {
@@ -438,4 +440,13 @@ mod tests {
             )
             .expect("reopened archive should hit FailOnBinaryArchiveMiss");
     }
+}
+
+/// Pipelines added to the archives over the run (an archive keeps what it was given in memory, and
+/// its writes do not let go of it).
+static ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`ADDED`], for the memory trace.
+pub fn additions() -> u64 {
+    ADDED.load(Ordering::Relaxed)
 }

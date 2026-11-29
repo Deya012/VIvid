@@ -128,6 +128,12 @@ impl<T> Queue<T> {
         self.ready.notify_one();
     }
 
+    /// The next shader if there is one, without waiting.
+    pub(crate) fn try_pop(&self) -> Option<T> {
+        let mut l = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        l.0.pop_front().or_else(|| l.1.pop_front())
+    }
+
     /// The next shader, waiting for one.
     pub(crate) fn pop(&self) -> T {
         let mut l = self.lists.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,6 +144,21 @@ impl<T> Queue<T> {
             l = self.ready.wait(l).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+/// How long a prewarm worker may stay on one shader before a bypass worker takes the queue in its
+/// place: a few programs take minutes to translate (327 to 576 s seen at the first world frame),
+/// and on a Mac with four performance cores the pool is two workers, so two of them held every
+/// other shader behind them.
+pub(crate) const STUCK_AFTER: Duration = Duration::from_secs(3);
+
+/// How many workers have been on their current shader for at least `after`, given when each
+/// started it (`None`: idle).
+pub(crate) fn stuck(started: &[Option<Instant>], now: Instant, after: Duration) -> usize {
+    started
+        .iter()
+        .filter(|s| s.is_some_and(|t| now.saturating_duration_since(t) >= after))
+        .count()
 }
 
 /// The list of first binds: what the last runs bound, then what this one binds that they did not.
@@ -258,6 +279,28 @@ pub(crate) fn lower_priority() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bypass_worker_sees_only_workers_held_past_the_limit() {
+        let now = Instant::now();
+        let ago = |s: u64| now.checked_sub(Duration::from_secs(s));
+        let started = [None, ago(1), ago(3), ago(400)];
+        assert_eq!(stuck(&started, now, STUCK_AFTER), 2);
+        assert_eq!(stuck(&[None, None], now, STUCK_AFTER), 0);
+        assert_eq!(stuck(&[], now, STUCK_AFTER), 0);
+    }
+
+    #[test]
+    fn try_pop_takes_what_pop_would_and_never_waits() {
+        let q: Queue<u32> = Queue::new();
+        assert_eq!(q.try_pop(), None);
+        q.push(1, false);
+        q.push(2, true);
+        // Shaders bound before go first, as with `pop`.
+        assert_eq!(q.try_pop(), Some(2));
+        assert_eq!(q.pop(), 1);
+        assert_eq!(q.try_pop(), None);
+    }
 
     #[test]
     fn shaders_bound_before_come_first() {

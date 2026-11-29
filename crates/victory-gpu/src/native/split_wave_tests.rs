@@ -659,6 +659,112 @@ fn a_mask_selected_by_scc_joined_with_data_nanded_with_exec_is_each_lanes_bit() 
     assert_eq!(got[40..], [1; 24]);
 }
 
+/// A whole-wave sum of 16-bit floats (`WaveActiveSum` of `min16float`: `v_add_f16` steps, which
+/// keep the high half of their destination), the words of a title's deformation kernel: lanes
+/// 0..39 of each console wave stay and hold 1.0 in the low half and the thread's number plus one
+/// in the high half; the rest leave for the end. The sum is 40.0 (32 lanes of the lower host
+/// wave and 8 of the upper), and the high half is lane 0's.
+fn half_sum() -> Vec<u32> {
+    let mut w = vec![
+        0x360A_00BF, // v_and_b32 v5, 63, v0
+        0x7D88_0AA8, // v_cmp_gt_u32 vcc, 40, v5
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        skip_execz(28),
+        0x4A0E_0081, // v_add_nc_u32 v7, 1, v0
+        0x340E_0E90, // v_lshlrev_b32 v7, 16, v7
+        0x380E_0EFF, 0x0000_3C00, // v_or_b32 v7, 0x3c00, v7
+        0xBE84_25C1, // s_or_saveexec_b64 s[4:5], -1
+        0xD501_0001, 0x0012_0E80, // v_cndmask_b32 v1, 0, v7, s[4:5]
+        0x6402_02E9, 0xDE54_C101, // v_add_f16 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x6402_02E9, 0x9360_1201, // v_add_f16 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+        0x6402_02E9, 0x0009_2401, // v_add_f16 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+        0x6402_02FA, 0xFF09_4001, // v_add_f16 v1, v1, v1 row_mirror bound_ctrl:1
+        0xD778_0002, 0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x6402_0302, // v_add_f16 v1, v2, v1
+        0xD760_0007, 0x0001_4101, // v_readlane_b32 s7, v1, 32
+        0x6402_0207, // v_add_f16 v1, s7, v1
+        0xD760_0007, 0x0001_0101, // v_readlane_b32 s7, v1, 0
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0x7E04_0207, // v_mov_b32 v2, s7
+        V_LSHLREV_V1_2_V0,
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+/// 40.0 as a 16-bit float.
+const F16_40: u32 = 0x5100;
+
+#[test]
+fn a_whole_wave_sum_of_16_bit_floats_adds_both_halves() {
+    let got = run_io(&half_sum(), 0, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [1 << 16 | F16_40; 40]);
+    assert_eq!(got[40..], [CANARY; 24]);
+}
+
+/// The same in a group of two console waves (four host waves), where the lanes that left are
+/// kept on to the end so that both halves of each wave reach the exchange: each wave sums its own
+/// lanes and keeps its own lane 0's high half (threads 0 and 64).
+#[test]
+fn a_whole_wave_sum_of_16_bit_floats_in_each_wave_of_a_group() {
+    let got = run_io(&half_sum(), 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [1 << 16 | F16_40; 40]);
+    assert_eq!(got[40..64], [CANARY; 24]);
+    assert_eq!(got[64..104], [65 << 16 | F16_40; 40]);
+    assert_eq!(got[104..], [CANARY; 24]);
+}
+
+/// One lane clears a word of LDS, every lane ORs a bit into it atomically, and that lane reads
+/// the word back: the title's tiled lighting gathers a tile's material mask this way (its
+/// `tiled_lighting` compute shaders), with no barrier, since the console runs the wave in
+/// lockstep. Lane `i` gives bit `2 * (i / 4)`, so the word is every even bit, from both halves,
+/// and an odd bit is something no lane put there. (This program stores by address and has LDS,
+/// so it runs upstream's lowering; `tile_wave_tests` has the same gather under the console flow.)
+#[test]
+fn a_word_of_lds_one_lane_clears_gathers_every_lanes_bits() {
+    let w = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0xD834_0000, // ds_write_b32 v4, v4
+        0x0000_0404,
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0x2C0A_0082, // v_lshrrev_b32 v5, 2, v0
+        0x340A_0A81, // v_lshlrev_b32 v5, 1, v5
+        0x7E0C_0281, // v_mov_b32 v6, 1
+        0x340A_0D05, // v_lshlrev_b32 v5, v5, v6
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0xD828_0000, // ds_or_b32 v4, v5
+        0x0000_0504,
+        S_WAITCNT_LGKM,
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        skip_execz(7),
+        0x7E06_0280, // v_mov_b32 v3, 0
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    for round in 0..4 {
+        let got = run(&w, 1, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got[0], 0x5555_5555, "round {round}: {:#010x}", got[0]);
+        assert_eq!(got[1..], [CANARY; 63]);
+    }
+}
+
 #[test]
 fn a_mask_join_read_by_two_ands_with_execs_its_skipping_lanes_are_not_in_is_theirs_at_zero() {
     // `s[8:9]` holds the lanes below 50, then loaded data for lanes 0..39 (a join of data and a
@@ -1615,10 +1721,6 @@ fn wave64_lane63_writelane_and_salu_or_reductions_run_on_the_gpu() {
             0x88FE_107E, // s_or_b64 exec, exec, s[16:17]
             S_ENDPGM,
         ]);
-        assert!(
-            refusal(&lockstep_words).is_some(),
-            "readlane behind EXEC branch must refuse emit_fast"
-        );
         assert_eq!(&run_io(&lockstep_words, 0, 64, 0), fast_out);
     }
 }
@@ -2000,6 +2102,117 @@ fn a_whole_wave_half_sum_reads_across_the_host_waves() {
     assert_eq!(got, want, "60.0, and lane 63 (off) holds the identity");
 }
 
+/// Exercises lane-mask phis, post-loop wave-converged ballots across split 64-lane waves,
+/// `s_mov exec, s` loop-header `EXEC` shadows, unchanged masks carried across divergent loops,
+/// loop-local scalar mask accumulators, and wave32 `s_movk_i32`/`s_cmovk_i32` masks read as data
+/// (#524).
+#[test]
+fn lane_mask_phis_post_loop_ballots_and_wave32_movk_masks_run_on_the_gpu() {
+    // Part 1: 128 threads (two 64-lane console waves split into four 32-lane Metal SIMD-groups,
+    // fast path without lockstep):
+    // - `s[16:17]` carries an unchanged mask of console lanes `< 50` (`50` bits per wave) through
+    //   a non-trivial phi inside a 4-iteration per-lane loop and reads `s_bcnt1` inside the loop;
+    // - `s[14:15]` shadows `EXEC` at the loop header via `s_mov_b64 exec, s[14:15]`;
+    // - `s[10:11]` accumulates exited lanes with `(lane & 3) == 0` (`16` bits per 64-lane wave,
+    //   `0x1111` in bits `32..47` of `s11`) and is balloted across the split halves at `OEND`.
+    const SPLIT_LOOP_MASK: &[u32] = &[
+        0x3606_00BF, // v_and_b32 v3, 63, v0
+        0xD4C4_0008, 0x0202_06B2, // v_cmp_gt_u32 s[8:9], 50, v3
+        0xBE90_0408, // s_mov_b64 s[16:17], s[8:9]
+        0xBE8A_0480, // s_mov_b64 s[10:11], 0
+        0xBE8C_0480, // s_mov_b64 s[12:13], 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0x2C08_0684, // v_lshrrev_b32 v4, 4, v3
+        0xBE94_0410, // loop: s_mov_b64 s[20:21], s[16:17]
+        0xBE90_0414, // s_mov_b64 s[16:17], s[20:21]
+        0xBE86_1010, // s_bcnt1_i32_b64 s6, s[16:17]
+        0x7E0C_0206, // v_mov_b32 v6, s6
+        0x7D84_0880, // v_cmp_eq_u32 vcc, 0, v4
+        0x4E08_0881, // v_subrev_nc_u32 v4, 1, v4
+        0x360A_0683, // v_and_b32 v5, 3, v3
+        0xD4C2_0012, 0x0202_0A80, // v_cmp_eq_u32 s[18:19], 0, v5
+        0x8792_126A, // s_and_b64 s[18:19], vcc, s[18:19]
+        0x888A_120A, // s_or_b64 s[10:11], s[10:11], s[18:19]
+        0x888C_6A0C, // s_or_b64 s[12:13], s[12:13], vcc
+        0x8A8E_0C0E, // s_andn2_b64 s[14:15], s[14:15], s[12:13]
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xBF89_FFF1, // s_cbranch_execnz loop
+        0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
+        0xBE87_100A, // s_bcnt1_i32_b64 s7, s[10:11]
+        0x8705_FF0B, 0x0000_FFFF, // s_and_b32 s5, s11, 0xffff
+        0x8F07_9007, // s_lshl_b32 s7, s7, 16
+        0x8805_0705, // s_or_b32 s5, s5, s7
+        0x340C_0C98, // v_lshlrev_b32 v6, 24, v6
+        0x3804_0C05, // v_or_b32 v2, s5, v6
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal(SPLIT_LOOP_MASK), None);
+    let got = run_io(SPLIT_LOOP_MASK, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(
+        got,
+        vec![(50u32 << 24) | (16u32 << 16) | 0x1111; 128],
+        "both 64-lane waves must ballot unchanged + post-loop masks across their split 32-lane halves"
+    );
+
+    // Part 2: wave32 (`run32`) exercising:
+    // - loop-local mask accumulator `s10` read inside a divergent loop (`s_bcnt1` before exit gives
+    //   `(lane / 4) * 4` in `v2`);
+    // - `s_movk_i32 s8, 0` merged across a divergent `if (lane < 12)` into a join phi read via
+    //   `s_bcnt1` (`6` even lanes `< 12` in bits `8..15`);
+    // - `s_cmovk_i32 s9, 0x00ff` on `s4 == 1` over a 20-lane mask (`20` when `flag == 0`, `8` when
+    //   `flag == 1` in bits `16..23`).
+    const WAVE32_MASKS: &[u32] = &[
+        0x2C06_0082, // v_lshrrev_b32 v3, 2, v0
+        0xBE8A_0380, // s_mov_b32 s10, 0
+        0xBE8B_037E, // s_mov_b32 s11, exec_lo
+        0xBE86_0F0A, // loop32: s_bcnt1_i32_b32 s6, s10
+        0x7D84_0680, // v_cmp_eq_u32 vcc_lo, 0, v3
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x4E06_0681, // v_subrev_nc_u32 v3, 1, v3
+        0x880A_6A0A, // s_or_b32 s10, s10, vcc_lo
+        0x8A0B_0A0B, // s_andn2_b32 s11, s11, s10
+        0xBEFE_030B, // s_mov_b32 exec_lo, s11
+        0xBF89_FFF8, // s_cbranch_execnz loop32
+        0x887E_0A7E, // s_or_b32 exec_lo, exec_lo, s10
+        0xB008_0000, // s_movk_i32 s8, 0
+        0x7D88_008C, // v_cmp_gt_u32 vcc_lo, 12, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0003, // s_cbranch_execz join32
+        0x3608_0081, // v_and_b32 v4, 1, v0
+        0x7D84_0880, // v_cmp_eq_u32 vcc_lo, 0, v4
+        0x8808_6A08, // s_or_b32 s8, s8, vcc_lo
+        0xBEFE_030C, // join32: s_mov_b32 exec_lo, s12
+        0xBE87_0F08, // s_bcnt1_i32_b32 s7, s8
+        0x7D88_0094, // v_cmp_gt_u32 vcc_lo, 20, v0
+        0x8709_7E6A, // s_and_b32 s9, vcc_lo, exec_lo
+        0xBF06_8104, // s_cmp_eq_u32 s4, 1
+        0xB109_00FF, // s_cmovk_i32 s9, 0x00ff
+        0xBE85_0F09, // s_bcnt1_i32_b32 s5, s9
+        0x8F07_8807, // s_lshl_b32 s7, s7, 8
+        0x8F05_9005, // s_lshl_b32 s5, s5, 16
+        0x8807_0507, // s_or_b32 s7, s7, s5
+        0x3804_0407, // v_or_b32 v2, s7, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(WAVE32_MASKS), None);
+    for (flag, cmov_bits) in [(0u32, 20u32), (1u32, 8u32)] {
+        let got = run32(WAVE32_MASKS, flag);
+        let want: Vec<u32> = (0..32u32)
+            .map(|i| (cmov_bits << 16) | (6 << 8) | ((i / 4) * 4))
+            .collect();
+        assert_eq!(got, want, "flag={flag}");
+    }
+}
+
 /// `v_cvt_pk_u16_u32` and `v_cvt_pk_i16_i32` saturate each source to 16 bits, src0 in the low
 /// half and src1 in the high one. Lane `i` packs `i << 12` (from lane 16 past 0xffff) and
 /// `0x10002 - i` (past 0xffff in lanes 0 to 2) unsigned; and `(i << 12) - 0x10000` (below -32768
@@ -2037,4 +2250,355 @@ fn integer_pairs_pack_to_16_bits_with_saturation() {
     let want: Vec<u32> =
         (0..32i32).map(|i| s((i << 12) - 0x10000) | s(0x10002 - i) << 16).collect();
     assert_eq!(got, want, "signed");
+}
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-shader/tests/fixtures/predicated_gpu.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-shader/tests/fixtures/synchronized_gpu.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-shader/tests/fixtures/communicating_gpu.rs"));
+
+#[test]
+fn a_branch_on_a_first_lane_read_takes_the_whole_console_wave() {
+    // `v_readfirstlane` of the lane number is console lane 0's (0) for all 64 lanes, so every
+    // lane takes the branch and reads lane 40's address there. Were each host wave to read its own
+    // first lane (0 and 32), the upper half would skip the branch: its lanes would keep -1, and the
+    // lower half would wait for it at the lane read's exchange.
+    let w = [
+        V_LSHLREV_V1_2_V0,
+        0x7E04_02C1, // v_mov_b32 v2, -1
+        0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+        0xBF06_8006, // s_cmp_eq_u32 s6, 0
+        0xBF84_0003, // s_cbranch_scc0 3
+        0xD760_0007,
+        0x0001_5101, // v_readlane_b32 s7, v1, 40
+        0x7E04_0207, // v_mov_b32 v2, s7
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run(&w, 0, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![160; 64]);
+}
+
+#[test]
+fn ds_append_and_consume_across_split_host_waves() {
+    // 1. Single 64-lane console wave with divergent `if (v0 < 40)` (32 active lanes in lower half
+    // + 8 in upper half): `ds_append` increments `LDS[8]` from 100 to 140 once, returning 100 to
+    // all 40 active lanes across both host halves while lanes 40..63 keep 777.
+    let one_wave = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0x7E04_02FF, 100, // v_mov_b32 v2, 100
+        0x7E08_0288, // v_mov_b32 v4, 8
+        0xD834_0000, 0x0000_0204, // ds_write_b32 v4, v2
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7E04_02FF, 777, // v_mov_b32 v2, 777
+        0x7E08_0288, // v_mov_b32 v4, 8
+        0xBEFC_0388, // s_mov_b32 m0, 8
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        skip_execz(3),
+        0xD8F8_0000, 0x0200_0000, // ds_append v2
+        S_WAITCNT_LGKM,
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000, 0x0300_0004, // ds_read_b32 v3, v4
+        S_WAITCNT_LGKM,
+        0x3406_0690, // v_lshlrev_b32 v3, 16, v3
+        0x3804_0503, // v_or_b32 v2, v3, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&one_wave, 1 << 15, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [(140 << 16) | 100; 40]);
+    assert_eq!(got[40..], [(140 << 16) | 777; 24]);
+
+    // 2. Two 64-lane console waves (128 threads = four 32-lane host waves) with odd lanes active
+    // (`(v0 & 1) == 1`, so console lane 0 is inactive in both waves; 32 active lanes per console
+    // wave): `ds_append` at `LDS[0]` (initially 10) and `ds_consume` at `LDS[4]` (initially 200).
+    let two_waves = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0x7E04_028A, // v_mov_b32 v2, 10
+        0x7E06_02FF, 200, // v_mov_b32 v3, 200
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0xD834_0000, 0x0000_0204, // ds_write_b32 v4, v2
+        0xD834_0004, 0x0000_0304, // ds_write_b32 v4, v3 offset:4
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7E04_02FF, 555, // v_mov_b32 v2, 555
+        0x7E0A_02FF, 666, // v_mov_b32 v5, 666
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x360C_0081, // v_and_b32 v6, 1, v0
+        0x7D84_0C81, // v_cmp_eq_u32 vcc, 1, v6
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xD8F8_0000, 0x0200_0000, // ds_append v2
+        0xD8F4_0004, 0x0500_0000, // ds_consume v5 offset:4
+        S_WAITCNT_LGKM,
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0x340A_0A90, // v_lshlrev_b32 v5, 16, v5
+        0x3804_0505, // v_or_b32 v2, v5, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    try_translate_wave(&two_waves, 5, 1 << 15, 128, true, shaders::options()).unwrap();
+    let got = run_io(&two_waves, 1 << 15, 128, 0);
+    for (i, &w) in got.iter().enumerate() {
+        if i % 2 == 0 {
+            assert_eq!(w, (666 << 16) | 555, "even lane {i} must stay untouched");
+        }
+    }
+    let w0_app = got[1] & 0xFFFF;
+    let w1_app = got[65] & 0xFFFF;
+    let w0_con = got[1] >> 16;
+    let w1_con = got[65] >> 16;
+    for k in (1..64).step_by(2) {
+        assert_eq!(got[k], (w0_con << 16) | w0_app, "wave 0 lane {k} across both host halves");
+        assert_eq!(got[64 + k], (w1_con << 16) | w1_app, "wave 1 lane {} across both host halves", 64 + k);
+    }
+    let mut apps = [w0_app, w1_app];
+    apps.sort_unstable();
+    assert_eq!(apps, [10, 42]);
+    let mut cons = [w0_con, w1_con];
+    cons.sort_unstable();
+    assert_eq!(cons, [168, 200]);
+}
+
+/// Uniform/constant `v_cndmask_b32` prefix scans masked via constant SGPRs (with lane 63 of the
+/// inclusive prefix also read for the wave total) and integer `WaveActiveProduct` reductions built
+/// from `v_mul_lo_u32`, `v_readfirstlane_b32`, and `s_mul_i32` run across split wave64 halves.
+#[test]
+fn whole_wave_const_uniform_prefixes_integer_products_and_readfirstlane_run_across_halves() {
+    // Program 1: active lanes are even `i < 40` (20 lanes in wave 0, 0 in wave 1). Each active
+    // lane contributes uniform `s18 = 3` (copied from `s4` before `LANES_BELOW_40` clobbers
+    // `s[4:5]`) via `v_cndmask_b32_e64 v4, 0, s18, s[22:23]`; rows and halves are masked via
+    // constant SGPR pairs in `v_cndmask_b32` without changing `EXEC`, and lane 63 of the inclusive
+    // prefix is read outside the section even though lane 63 is inactive.
+    let mut prefix_uni = vec![0xBE92_0304]; // s_mov_b32 s18, s4
+    prefix_uni.extend_from_slice(&LANES_BELOW_40);
+    prefix_uni.extend([
+        0x360A_0081, // v_and_b32 v5, 1, v0
+        0x7D84_0A80, // v_cmp_eq_u32 vcc, 0, v5
+        0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0xBE96_25C1, // s_or_saveexec_b64 s[22:23], -1
+        0xD501_0004,
+        0x0058_2480, // v_cndmask_b32_e64 v4, 0, s18, s[22:23]
+        0x7E18_0304, // v_mov_b32 v12, v4
+        0x4A18_18FA,
+        0xFF01_110C, // v_add_nc_u32_dpp v12, v12, v12 row_shr:1
+        0x4A18_18FA,
+        0xFF01_120C, // v_add_nc_u32_dpp v12, v12, v12 row_shr:2
+        0x4A18_18FA,
+        0xFF01_140C, // v_add_nc_u32_dpp v12, v12, v12 row_shr:4
+        0x4A18_18FA,
+        0xFF01_180C, // v_add_nc_u32_dpp v12, v12, v12 row_shr:8
+        0xD760_000E,
+        0x0201_1F0C, // v_readlane_b32 s14, v12, 15
+        0xBE90_03FF,
+        0xFFFF_0000, // s_mov_b32 s16, 0xffff0000
+        0xBE91_0380, // s_mov_b32 s17, 0
+        0xD501_000D,
+        0x0040_1C80, // v_cndmask_b32_e64 v13, 0, s14, s[16:17]
+        0x4A18_1B0C, // v_add_nc_u32 v12, v12, v13
+        0xD760_000E,
+        0x0201_3F0C, // v_readlane_b32 s14, v12, 31
+        0xBE90_0380, // s_mov_b32 s16, 0
+        0xBE91_03FF,
+        0x0000_FFFF, // s_mov_b32 s17, 0x0000ffff
+        0xD501_000D,
+        0x0040_1C80, // v_cndmask_b32_e64 v13, 0, s14, s[16:17]
+        0x4A18_1B0C, // v_add_nc_u32 v12, v12, v13
+        0xD760_000E,
+        0x0201_5F0C, // v_readlane_b32 s14, v12, 47
+        0xBE90_0380, // s_mov_b32 s16, 0
+        0xBE91_03FF,
+        0xFFFF_0000, // s_mov_b32 s17, 0xffff0000
+        0xD501_000D,
+        0x0040_1C80, // v_cndmask_b32_e64 v13, 0, s14, s[16:17]
+        0x4A18_1B0C, // v_add_nc_u32 v12, v12, v13
+        0x4E0A_1904, // v_subrev_nc_u32 v5, v4, v12
+        0xBEFE_0416, // s_mov_b64 exec, s[22:23]
+        0xD760_000E,
+        0x0201_7F0C, // v_readlane_b32 s14, v12, 63
+        0x8F0E_900E, // s_lshl_b32 s14, s14, 16
+        0x3804_0A0E, // v_or_b32 v2, s14, v5
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ]);
+    assert_eq!(refusal(&prefix_uni), None);
+    let got = run_io(&prefix_uni, 0, 128, 3);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..128)
+        .map(|i| {
+            if i < 40 && i % 2 == 0 {
+                (60 << 16) | ((i / 2) * 3)
+            } else {
+                CANARY
+            }
+        })
+        .collect();
+    assert_eq!(got, want);
+
+    // Program 2: active lanes are `i < 40 && i % 8 == 0` (`[0, 8, 16, 24, 32]`), contributing
+    // factors `2, 3, 4, 5, 6` whose product across the two host waves is `720`.
+    let mut prod = LANES_BELOW_40.to_vec();
+    prod.extend([
+        0x360A_0087, // v_and_b32 v5, 7, v0
+        0x7D84_0A80, // v_cmp_eq_u32 vcc, 0, v5
+        0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0x2C08_0083, // v_lshrrev_b32 v4, 3, v0
+        0x4A08_0882, // v_add_nc_u32 v4, 2, v4
+        0xBE96_25C1, // s_or_saveexec_b64 s[22:23], -1
+        0xD501_000C,
+        0x005A_0881, // v_cndmask_b32_e64 v12, 1, v4, s[22:23]
+        0x7E1A_02FA,
+        0xFF00_B10C, // v_mov_b32_dpp v13, v12 quad_perm:[1,0,3,2]
+        0xD569_000C,
+        0x0202_1B0C, // v_mul_lo_u32 v12, v12, v13
+        0x7E1A_02FA,
+        0xFF00_4E0C, // v_mov_b32_dpp v13, v12 quad_perm:[2,3,0,1]
+        0xD569_000C,
+        0x0202_1B0C, // v_mul_lo_u32 v12, v12, v13
+        0x7E1A_02FA,
+        0xFF01_410C, // v_mov_b32_dpp v13, v12 row_half_mirror
+        0xD569_000C,
+        0x0202_1B0C, // v_mul_lo_u32 v12, v12, v13
+        0x7E1A_02FA,
+        0xFF01_400C, // v_mov_b32_dpp v13, v12 row_mirror
+        0xD569_000C,
+        0x0202_1B0C, // v_mul_lo_u32 v12, v12, v13
+        0xD778_000D,
+        0x0305_830C, // v_permlanex16_b32 v13, v12, -1, -1
+        0xD569_000C,
+        0x0202_1B0C, // v_mul_lo_u32 v12, v12, v13
+        0x7E1C_050C, // v_readfirstlane_b32 s14, v12
+        0xD760_000F,
+        0x0201_410C, // v_readlane_b32 s15, v12, 32
+        0x930E_0F0E, // s_mul_i32 s14, s14, s15
+        0xBEFE_0416, // s_mov_b64 exec, s[22:23]
+        0x7E04_020E, // v_mov_b32 v2, s14
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ]);
+    assert_eq!(refusal(&prod), None);
+    let got = run_io(&prod, 0, 128, 0);
+    let want: Vec<u32> = (0..128)
+        .map(|i| if i < 40 && i % 8 == 0 { 720 } else { CANARY })
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// `ds_append` in divergent code of a group of two console waves, the shape of a prologue list
+/// builder (`victory_shader` `communicating_tests::ds_append_in_divergent_code_counts_each_console_wave_once`):
+/// thread 0 zeroes the counter (byte 8; M0 is never set), then the lanes below thread 100 append:
+/// all 64 of wave 0, 36 of wave 1 (32 in its lower host half, 4 in its upper). One atomic per
+/// console wave, adding its active lanes across both halves; every active lane of a wave gets the
+/// wave's old value, the others keep -1. The fast path refuses it; the console schedule runs it.
+#[test]
+fn ds_append_in_divergent_code_counts_each_console_wave_once() {
+    let w = [
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7E0C_0280, // v_mov_b32 v6, 0
+        0x7E0E_02C1, // v_mov_b32 v7, -1
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0xD834_0008, 0x0000_0506, // ds_write_b32 v6, v5 offset:8
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D88_00FF, 100, // v_cmp_gt_u32 vcc, 100, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(3),
+        0xD8F8_0008, 0x0700_0000, // ds_append v7 offset:8
+        S_WAITCNT_LGKM,
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0x7E04_0307, // v_mov_b32 v2, v7
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&w, 1 << 15, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    let (old0, old1) = (got[0], got[64]);
+    assert!(matches!((old0, old1), (0, 64) | (36, 0)), "{got:?}");
+    assert_eq!(got[..64], [old0; 64]);
+    assert_eq!(got[64..100], [old1; 36]);
+    assert_eq!(got[100..], [u32::MAX; 28]);
+}
+
+/// Title barriers a wave may skip without breaking the console's pairing of its barriers
+/// (`victory_shader` `lower/title_barriers.rs`), in a group of two console waves: a phase (an
+/// LDS write and a barrier) behind a branch on the root constant `s4`, which both waves take
+/// alike, and wave 1 leaving for a bare `s_endpgm` (a lane of it has thread id 120 or more)
+/// before the last barrier. Every thread writes 1 to its LDS word, then 2 in the phase; the upper
+/// half of each wave adds console lane 40's thread id (across the host halves, so the schedule
+/// runs the program). Wave 0 then reads wave 1's words, what wave 1 wrote before it ended; wave 1
+/// stores nothing.
+#[test]
+fn a_wave_that_ends_and_a_uniformly_skipped_phase_keep_the_title_barriers() {
+    let w = [
+        V_LSHLREV_V1_2_V0,
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xD834_0000, 0x0000_0201, // ds_write_b32 v1, v2
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0xBF84_0005, // s_cbranch_scc0 skip
+        0x7E04_0282, // v_mov_b32 v2, 2
+        0xD834_0000, 0x0000_0201, // ds_write_b32 v1, v2
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x3606_00BF, // skip: v_and_b32 v3, 63, v0
+        0x7D82_069F, // v_cmp_lt_u32 vcc, 31, v3
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(6),
+        0xD760_000E, 0x0001_5100, // v_readlane_b32 s14, v0, 40
+        0x4A04_040E, // v_add_nc_u32 v2, s14, v2
+        0xD834_0000, 0x0000_0201, // ds_write_b32 v1, v2
+        S_WAITCNT_LGKM,
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0x7D82_00FF, 119, // v_cmp_lt_u32 vcc, 119, v0
+        0x8794_7E6A, // s_and_b64 s[20:21], vcc, exec
+        0xBF84_0001, // s_cbranch_scc0 +1
+        S_ENDPGM,
+        0xBF8A_0000, // s_barrier
+        0x3A02_00FF, 64, // v_xor_b32 v1, 64, v0
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0xD8D8_0000, 0x0200_0001, // ds_read_b32 v2, v1
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    for flag in [0, 1] {
+        let got = run_io(&w, 1 << 15, 128, flag);
+        if got.is_empty() {
+            return;
+        }
+        let base = if flag == 0 { 2 } else { 1 };
+        assert_eq!(got[..32], [base; 32], "flag {flag}");
+        assert_eq!(got[32..64], [base + 104; 32], "flag {flag}");
+        assert_eq!(got[64..], [CANARY; 64], "flag {flag}");
+    }
 }

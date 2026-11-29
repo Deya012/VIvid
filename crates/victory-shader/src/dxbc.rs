@@ -29,8 +29,6 @@ impl FourCC {
     pub const PSG1: FourCC = FourCC(*b"PSG1");
     pub const SFI0: FourCC = FourCC(*b"SFI0");
     pub const HASH: FourCC = FourCC(*b"HASH");
-    pub const ILDB: FourCC = FourCC(*b"ILDB");
-    pub const ILDN: FourCC = FourCC(*b"ILDN");
 }
 
 impl std::fmt::Debug for FourCC {

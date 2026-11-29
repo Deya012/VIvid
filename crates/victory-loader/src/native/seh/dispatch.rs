@@ -371,6 +371,12 @@ extern "C" fn raise_exception(
 /// # Safety
 /// `ctx` and `rec` stay valid until the thread is resumed.
 unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
+    // Recover the opt-in, byte-checked pool trap before title handlers (including breakpad).
+    // SAFETY: both are valid for this dispatch, and the faulting image is mapped.
+    if unsafe { super::step_over::step_over(&mut *ctx, &*rec) } {
+        // SAFETY: only RIP advanced past the verified int3.
+        unsafe { resume(ctx) };
+    }
     // SAFETY: both are ours for this dispatch.
     if unsafe { super::super::dump::write_trap(&*ctx, &*rec) } {
         // SAFETY: forwarded from the caller.
@@ -401,11 +407,34 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                 std::env::var("VICTORY_PEEK"),
                 unwind::image_base_of(c.rip as usize),
             ) {
-                for rva in list.split(',').filter_map(|v| usize::from_str_radix(v.trim(), 16).ok()) {
-                    // Beyond the image: an absolute address.
-                    let at = if rva > 0x1000_0000 { rva } else { base + rva };
+                // Windows `CONTEXT` order of the general registers.
+                const REGS: [&str; 16] = [
+                    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10",
+                    "r11", "r12", "r13", "r14", "r15",
+                ];
+                for item in list.split(',').map(str::trim) {
+                    // `<register>+<hex offset>`: the qword at that register plus the offset, when
+                    // the register looks like a pointer (an object's fields at a fault).
+                    let at = if let Some((reg, offset)) = item.split_once('+') {
+                        let (Some(r), Ok(offset)) = (
+                            REGS.iter().position(|n| *n == reg),
+                            usize::from_str_radix(offset, 16),
+                        ) else {
+                            continue;
+                        };
+                        let p = c.gpr[r] as usize;
+                        if !(0x10000..0x7fff_ffff_0000).contains(&p) {
+                            tracing::warn!("peek {item}: {reg} = {p:#x} is no pointer");
+                            continue;
+                        }
+                        p + offset
+                    } else {
+                        let Ok(rva) = usize::from_str_radix(item, 16) else { continue };
+                        // Beyond the image: an absolute address.
+                        if rva > 0x1000_0000 { rva } else { base + rva }
+                    };
                     let v = (at as *const u64).read_unaligned();
-                    tracing::warn!("peek {at:#x} = {v:#x}");
+                    tracing::warn!("peek {item} {at:#x} = {v:#x}");
                 }
                 // The qwords rcx points at, when it looks like a pointer.
                 if (0x10000..0x7fff_ffff_0000).contains(&c.gpr[1]) {
