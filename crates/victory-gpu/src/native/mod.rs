@@ -36,6 +36,8 @@ pub mod descriptors;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
+pub(crate) mod ambient;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 pub mod host;
 pub mod list;
@@ -46,6 +48,7 @@ pub mod offline;
 pub mod shaders;
 pub mod state;
 pub mod textures;
+pub(crate) mod content_hash;
 pub mod title;
 pub(crate) mod twin;
 pub mod windows;

@@ -383,6 +383,23 @@ pub(crate) fn jump(site: u64, len: usize, to: u64) -> Option<Vec<u8>> {
     Some(c)
 }
 
+/// The stores of `file` that `wanted` picks (by RVA), decoded.
+#[cfg(any(windows, target_os = "macos"))]
+fn stores_to_patch(info: &ImageInfo, file: &[u8], wanted: impl Fn(u32) -> bool) -> Vec<(u32, Store)> {
+    masked_stores(info, file)
+        .into_iter()
+        .filter(|m| wanted(m.rva))
+        .filter_map(|m| {
+            let section = info
+                .sections
+                .iter()
+                .find(|s| s.rva <= m.rva && m.rva < s.rva + s.file_size)?;
+            let at = (section.file_offset + (m.rva - section.rva)) as usize;
+            Some((m.rva, decode_store(file, at)?))
+        })
+        .collect()
+}
+
 /// Patches the masked stores of the image mapped at `base` that `wanted`
 /// picks (by RVA) to jump to trampolines of plain stores, and returns how
 /// many it patched. Before any title thread runs.
@@ -394,18 +411,7 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: impl Fn(u32) -> b
         VirtualAlloc, VirtualProtect,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let stores: Vec<(u32, Store)> = masked_stores(info, file)
-        .into_iter()
-        .filter(|m| wanted(m.rva))
-        .filter_map(|m| {
-            let section = info
-                .sections
-                .iter()
-                .find(|s| s.rva <= m.rva && m.rva < s.rva + s.file_size)?;
-            let at = (section.file_offset + (m.rva - section.rva)) as usize;
-            Some((m.rva, decode_store(file, at)?))
-        })
-        .collect();
+    let stores = stores_to_patch(info, file, wanted);
     if stores.is_empty() {
         return 0;
     }
@@ -476,6 +482,143 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: impl Fn(u32) -> b
     patched
 }
 
+/// [`patch`] for the native macOS host: the image mapped at `base` is still writable (before
+/// `NativeImage::finalize`), so the sites are written in place; the trampolines go in memory of
+/// our own below the image, within reach of a rel32 jump, made executable once written.
+#[cfg(target_os = "macos")]
+pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: impl Fn(u32) -> bool) -> usize {
+    use victory_platform::mem::{self, Protect};
+    let stores = stores_to_patch(info, file, wanted);
+    if stores.is_empty() {
+        return 0;
+    }
+    const SIZE: usize = 1 << 20;
+    let mut pool = None;
+    for step in 1..2048u64 {
+        let Some(want) = base.checked_sub(step << 20) else {
+            break;
+        };
+        // SAFETY: fresh address space at a free spot only (a fixed mapping fails rather than
+        // replaces); ours for the run.
+        if let Ok(p) = unsafe { mem::alloc(Some(want as usize), SIZE, Protect::READ_WRITE) } {
+            pool = Some(p);
+            break;
+        }
+    }
+    let Some(pool) = pool else {
+        tracing::warn!("no memory near the image for masked store trampolines");
+        return 0;
+    };
+    let mut used = 0usize;
+    let mut patched = 0;
+    for (rva, store) in &stores {
+        let site = base + u64::from(*rva);
+        let at = pool as u64 + used as u64;
+        let (Some(code), Some(jump)) = (trampoline(store, site, at), jump(site, store.len, at)) else {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "masked store out of reach");
+            continue;
+        };
+        if used + code.len() > SIZE {
+            break;
+        }
+        // SAFETY: our pool has room for the code; the site is the title's code, writable until
+        // the image is finalized, and no title thread runs yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping(jump.as_ptr(), site as *mut u8, jump.len());
+            mem::flush_icache(site as *mut u8, jump.len());
+        }
+        used = (used + code.len() + 15) & !15;
+        patched += 1;
+    }
+    // SAFETY: our pool, written above.
+    unsafe {
+        let _ = mem::protect(pool, SIZE, Protect::READ_EXECUTE);
+        mem::flush_icache(pool, SIZE);
+    }
+    patched
+}
+
+/// The masked kinds only (`vpmaskmovd`, `vpmaskmovq`, `vmaskmovps`, `vmaskmovpd`), not the plain
+/// vector stores [`masked_stores`] also finds (those matter to fault tracking only).
+pub fn masked_only(found: &[MaskedStore]) -> impl Fn(u32) -> bool + use<> {
+    let rvas: std::collections::HashSet<u32> = found
+        .iter()
+        .filter(|m| {
+            matches!(m.kind, MaskedKind::Vpmaskmovd | MaskedKind::Vpmaskmovq | MaskedKind::Vmaskmovps | MaskedKind::Vmaskmovpd)
+        })
+        .map(|m| m.rva)
+        .collect();
+    move |rva| rvas.contains(&rva)
+}
+
+/// Whether this process runs under Rosetta.
+#[cfg(target_os = "macos")]
+pub fn translated() -> bool {
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, len: *mut usize, new: *const std::ffi::c_void, new_len: usize) -> i32;
+    }
+    let mut v: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: a valid name and an i32 out buffer of its size.
+    let r = unsafe { sysctlbyname(c"sysctl.proc_translated".as_ptr(), (&raw mut v).cast(), &mut len, std::ptr::null(), 0) };
+    r == 0 && v == 1
+}
+
+/// Whether masked stores here write back the lanes their mask leaves off, undoing another
+/// thread's writes to them: measured, a thread looping on `vpmaskmovd` that stores lane 0 while
+/// this one adds 1 to lane 1 200,000 times; any increment lost says so.
+///
+/// MetalVI measured Rosetta doing a masked store as a read-modify-write of the whole vector
+/// (macOS 15.7.9, M1 Max: 18.6 M of 20 M increments lost) and the title's 1,130 masked stores
+/// corrupting its allocator's free lists; on macOS 27.0.1 (M4) not one is lost. Real x86 CPUs
+/// never do it: false off Rosetta.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub fn masked_stores_drop_lanes() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+    if !translated() || !std::arch::is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    #[repr(C, align(32))]
+    struct Block([AtomicI32; 8]);
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_lane0(block: &Block) {
+        static MASK: [i32; 8] = [-1, 0, 0, 0, 0, 0, 0, 0];
+        static VALUE: [i32; 8] = [7; 8];
+        // SAFETY: AVX2 is there (checked by the caller); 32 bytes of `block`, lane 0 alone.
+        unsafe {
+            std::arch::asm!(
+                "vmovdqu {m}, ymmword ptr [{mask}]",
+                "vmovdqu {v}, ymmword ptr [{value}]",
+                "vpmaskmovd ymmword ptr [{dst}], {m}, {v}",
+                "vzeroupper",
+                dst = in(reg) block.0.as_ptr(),
+                mask = in(reg) MASK.as_ptr(),
+                value = in(reg) VALUE.as_ptr(),
+                m = out(ymm_reg) _,
+                v = out(ymm_reg) _,
+                options(nostack),
+            );
+        }
+    }
+    const ADDS: i32 = 200_000;
+    let block = Block(std::array::from_fn(|_| AtomicI32::new(0)));
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Relaxed) {
+                // SAFETY: AVX2 checked above.
+                unsafe { store_lane0(&block) };
+            }
+        });
+        for _ in 0..ADDS {
+            block.0[1].fetch_add(1, Relaxed);
+        }
+        stop.store(true, Relaxed);
+    });
+    block.0[1].load(Relaxed) != ADDS
+}
+
 /// Which RVAs `VICTORY_PATCH_MASKED` asks to patch: `all`, or a comma
 /// list of hex RVAs. Nothing when unset.
 pub fn wanted_from(value: Option<&str>) -> impl Fn(u32) -> bool + use<> {
@@ -541,6 +684,104 @@ mod patch_tests {
         assert!(w(0x1dac734) && w(0x10) && !w(0x11));
         assert!(wanted_from(Some("all"))(5));
         assert!(!wanted_from(None)(5));
+    }
+
+    /// The native host's [`patch`] end to end: code with each kind of store in an executable
+    /// section of a mapped image, patched, then run: it writes what the unpatched code writes.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[test]
+    fn the_native_patch_writes_what_each_store_did() {
+        use victory_platform::mem::{self, Protect};
+        // f(dst rcx, mask rdx, src r8): xor eax, eax; vmovdqu ymm1, [rdx]; vmovdqu ymm2, [r8];
+        // <store>; vzeroupper; ret.
+        let cases: [&[u8]; 7] = [
+            &[0xc4, 0xe2, 0x75, 0x8e, 0x11],
+            &[0xc4, 0xe2, 0xf5, 0x8e, 0x51, 0x08],
+            &[0xc4, 0xe2, 0x71, 0x2e, 0x54, 0x01, 0x04],
+            &[0xc4, 0xe3, 0x7d, 0x1d, 0x09, 0x00],
+            &[0xc4, 0xe3, 0x79, 0x1d, 0x49, 0x04, 0x03],
+            &[0xc4, 0xe3, 0x7d, 0x19, 0x49, 0x10, 0x01],
+            &[0xc4, 0xe3, 0x7d, 0x39, 0x09, 0x01],
+        ];
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for (k, store) in cases.into_iter().enumerate() {
+            let mut code = vec![0x31, 0xc0, 0xc5, 0xfe, 0x6f, 0x0a, 0xc4, 0xc1, 0x7e, 0x6f, 0x10];
+            code.extend_from_slice(store);
+            code.extend_from_slice(&[0xc5, 0xf8, 0x77, 0xc3]);
+            let info = ImageInfo {
+                machine: 0x8664,
+                characteristics: 0,
+                timestamp: 0,
+                subsystem: 0,
+                dll_characteristics: 0,
+                image_base: 0,
+                size_of_image: 0x10000,
+                entry_rva: 0x1000,
+                stack_reserve: 0,
+                stack_commit: 0,
+                sections: vec![victory_pe::SectionInfo {
+                    name: ".text".into(),
+                    rva: 0x1000,
+                    virtual_size: code.len() as u32,
+                    file_offset: 0,
+                    file_size: code.len() as u32,
+                    characteristics: EXECUTE,
+                }],
+                imports: Vec::new(),
+                delay_imports: Vec::new(),
+                exports: Vec::new(),
+                tls: None,
+                has_relocations: false,
+                has_exception_table: false,
+                has_load_config: false,
+                codeview: None,
+            };
+            let run = |patch_it: bool| -> [u32; 12] {
+                // SAFETY: our own image, written then run; released at the end.
+                unsafe {
+                    let base = mem::alloc(None, 0x10000, Protect::READ_WRITE_EXECUTE).unwrap();
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), base.add(0x1000), code.len());
+                    if patch_it {
+                        assert_eq!(patch(base as u64, &info, &code, |_| true), 1, "case {k} patched");
+                        assert_eq!(*base.add(0x1000 + 11), 0xe9, "case {k}: the site jumps");
+                    }
+                    let f: extern "win64" fn(*mut u32, *const u32, *const u32) = std::mem::transmute(base.add(0x1000));
+                    let mask: [u32; 8] = [0x8000_0000, 0, 0xffff_ffff, 0, 0, 0x8000_0000, 0x8000_0000, 1];
+                    let src: [u32; 8] = [11, 22, 33, 44, 55, 66, 77, 88];
+                    let mut dst = [7u32; 12];
+                    f(dst.as_mut_ptr(), mask.as_ptr(), src.as_ptr());
+                    let _ = mem::release(base, 0x10000);
+                    dst
+                }
+            };
+            let (plain, patched) = (run(false), run(true));
+            assert_eq!(plain, patched, "case {k}");
+            assert_ne!(plain, [7u32; 12], "case {k} wrote something");
+        }
+    }
+
+    /// `masked_only` picks the four masked kinds, not the plain vector stores.
+    #[test]
+    fn masked_only_leaves_the_plain_vector_stores() {
+        let found = [
+            MaskedStore { rva: 0x10, kind: MaskedKind::Vpmaskmovd, wide: true },
+            MaskedStore { rva: 0x20, kind: MaskedKind::Vmaskmovpd, wide: false },
+            MaskedStore { rva: 0x30, kind: MaskedKind::Vcvtps2ph, wide: true },
+            MaskedStore { rva: 0x40, kind: MaskedKind::Vextracti128, wide: true },
+        ];
+        let picks = masked_only(&found);
+        assert!(picks(0x10) && picks(0x20));
+        assert!(!picks(0x30) && !picks(0x40) && !picks(0x50));
+    }
+
+    /// The probe ends, and never reports dropped lanes off Rosetta (real x86 CPUs keep them).
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[test]
+    fn the_lane_probe_ends_and_is_false_off_rosetta() {
+        let drops = masked_stores_drop_lanes();
+        assert!(!drops || translated());
     }
 
     /// Real code with a masked store, run as written and then patched:

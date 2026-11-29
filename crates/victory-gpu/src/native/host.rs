@@ -182,6 +182,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<HashMap<usize, Res<Rc<B::Texture>>>>,
+    /// What each view entry (index, generation) names for the texture budget
+    /// ([`Self::resources_named`]), worked out once: a placed view's key hashes its description,
+    /// and every submission looked at every record of its tables. An entry's view does not change
+    /// while its generation does not, and a record is only looked up here while it is current.
+    named_memo: RefCell<HashMap<(u32, u32), Option<usize>>>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
     own: OwnBuffers<B::Buffer>,
@@ -726,6 +731,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             followed: Cell::new(0),
             maps: RefCell::default(),
             resources: RefCell::default(),
+            named_memo: RefCell::default(),
             own: RefCell::default(),
             resources_epoch: std::cell::Cell::new(0),
             resource_versions: RefCell::default(),
@@ -1568,9 +1574,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // changed since the last look if the looks get slow.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
-        if self.followed.replace(generation) == generation {
+        let last = self.followed.replace(generation);
+        if last == generation {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _follow = Timer::counted(Metric::FollowPages, Metric::FollowLooks);
+        // `VICTORY_FOLLOW_CHANGED=1`: only the views over title ranges whose mappings changed since
+        // the last look are looked at (each by a binary search), not every followed view (570,000
+        // to 650,000 in the world, about four looks a frame); every one when the pool table's log
+        // of changes no longer reaches back to the last look.
+        static CHANGED_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let changed_only = *CHANGED_ONLY.get_or_init(|| {
+            let on = std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() == Ok("1");
+            if on {
+                tracing::info!("VICTORY_FOLLOW_CHANGED: the views over title pages whose mappings changed are followed, not every one");
+            }
+            on
+        });
+        let changed = if changed_only { self.memory.changes_since(last) } else { None };
+        let mut checked = 0u64;
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
         // The 1st, 10th, 100th... look: the large views followed and their signatures now.
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1591,6 +1614,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .borrow()
                 .iter()
                 .filter_map(|(index, &(addr, len, was))| {
+                    if let Some(ranges) = &changed
+                        && !super::memory::meets(ranges, addr as usize, len as usize)
+                    {
+                        return None;
+                    }
+                    checked += 1;
                     let now = match Self::alias_range(addr, len) {
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
@@ -1616,6 +1645,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::FollowChecked, checked);
+        #[cfg(not(target_os = "macos"))]
+        let _ = checked;
     }
 
     /// What the host keeps besides texture copies, for `VICTORY_TRACE_MEMORY`: passes that read
@@ -3285,6 +3318,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The resources the records of the tables `lists`' draws and dispatches bind name now: the
     /// entries [`Self::remirror_tables`] mirrors when the lists are encoded, so a texture named
     /// there must be made before (the texture budget).
+    /// Records [`Self::resources_named`] looks up under one hold of the view table's lock.
+    const NAMED_BLOCK: usize = 1024;
+    /// Entries past which [`Self::named_memo`] starts again.
+    const NAMED_MEMO_LIMIT: usize = 1 << 20;
+
     pub(crate) fn resources_named<'a>(
         &self,
         lists: impl Iterator<Item = &'a NativeList<B>>,
@@ -3294,6 +3332,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     {
         use crate::descriptor::View;
         let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        if self.named_memo.borrow().len() > Self::NAMED_MEMO_LIMIT {
+            self.named_memo.borrow_mut().clear();
+        }
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -3311,17 +3352,47 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut records) {
                     continue;
                 }
-                for (i, record) in records.chunks(step).enumerate() {
-                    if record[..12] == [0; 12] {
-                        continue;
-                    }
-                    match crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
-                        Some(View::Shader(r, _) | View::Unordered(r, ..)) => named.insert(r),
-                        Some(View::Placed(_, res, d)) => {
-                            named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, &res))
+                // The records just read, looked up a block at a time under one hold of the view
+                // table's lock (a lock and a copy of the view per record waited on the views
+                // sweep and the title's threads recording views, under the title's lock).
+                // What an entry names comes from the memo once worked out; a placed view's key
+                // (a hash of its description) is worked out with the lock let go.
+                for block in records.chunks(step * Self::NAMED_BLOCK) {
+                    let mut placed = Vec::new();
+                    {
+                        let views = crate::descriptor::view_records();
+                        let mut memo = self.named_memo.borrow_mut();
+                        for record in block.chunks(step) {
+                            let record: [u8; 12] = record[..12].try_into().expect("a record");
+                            if record == [0; 12] {
+                                continue;
+                            }
+                            // A current record only: its entry still shows the view memoized for it.
+                            let Ok(view) = views.get(record) else { continue };
+                            let word = |n: usize| u32::from_le_bytes(record[n * 4..][..4].try_into().expect("a word"));
+                            let entry = (word(1), word(2));
+                            if let Some(&key) = memo.get(&entry) {
+                                named.extend(key);
+                                continue;
+                            }
+                            match view {
+                                View::Shader(r, _) | View::Unordered(r, ..) => {
+                                    memo.insert(entry, Some(*r));
+                                    named.insert(*r);
+                                }
+                                View::Placed(_, res, d) => placed.push((entry, u64::from(d[10]) | u64::from(d[11]) << 32, *res)),
+                                _ => {
+                                    memo.insert(entry, None);
+                                }
+                            }
                         }
-                        _ => continue,
-                    };
+                    }
+                    let mut memo = self.named_memo.borrow_mut();
+                    for (entry, address, res) in placed {
+                        let key = super::textures::placed_key(address, &res);
+                        memo.insert(entry, Some(key));
+                        named.insert(key);
+                    }
                 }
             }
         }
@@ -4899,11 +4970,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let t0 = timing.then(std::time::Instant::now);
         self.submissions.set(self.submissions.get() + 1);
         self.refresh_spans();
-        // Pools released since the last look are held from here (`forget_released`).
-        self.forget_released();
-        self.let_go_of_pools();
-        self.look_at_windows();
-        self.settle_runs();
+        {
+            // The pools' upkeep before the work: released pools, live windows and their runs.
+            #[cfg(target_os = "macos")]
+            let _upkeep = Timer::new(Metric::PoolUpkeep);
+            // Pools released since the last look are held from here (`forget_released`).
+            self.forget_released();
+            self.let_go_of_pools();
+            self.look_at_windows();
+            self.settle_runs();
+        }
         self.follow_title_pages();
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
@@ -5093,6 +5169,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         drop(prep);
+        // From here to the backend: twin copies, the passes put together, residency.
+        #[cfg(target_os = "macos")]
+        let assemble = Timer::new(Metric::Assemble);
 
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
@@ -5377,6 +5456,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
         let t_encode = t0.map(|_| std::time::Instant::now());
+        #[cfg(target_os = "macos")]
+        drop(assemble);
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
         let submitted = self.backend.submit_passes(

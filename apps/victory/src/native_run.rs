@@ -216,6 +216,39 @@ fn load_late(
     })
 }
 
+/// The title's AVX masked stores, found and, where asked, patched to plain stores of the lanes
+/// they select, while the image is still writable: `VICTORY_PATCH_MASKED=masked` (the four masked
+/// kinds), `all` (with the plain vector stores), hex RVAs, or `none`. Unset, they are patched
+/// only where masked stores write back the lanes their mask leaves off, undoing other threads'
+/// writes to them (`masked::masked_stores_drop_lanes`, measured at start: MetalVI saw Rosetta do
+/// it on macOS 15, with the title's allocator free lists corrupted; macOS 27 does not).
+fn patch_masked(image: &NativeImage, bytes: &[u8]) {
+    use victory_loader::masked;
+    let found = masked::masked_stores(image.info(), bytes);
+    println!("masked stores  {}", masked::summary(&found));
+    let base = image.base() as u64;
+    let patched = match std::env::var("VICTORY_PATCH_MASKED").ok().as_deref() {
+        Some("none" | "0") => None,
+        Some("masked") => Some(masked::patch(base, image.info(), bytes, masked::masked_only(&found))),
+        Some(rvas) => Some(masked::patch(base, image.info(), bytes, masked::wanted_from(Some(rvas)))),
+        None => {
+            #[cfg(target_arch = "x86_64")]
+            let drops = masked::masked_stores_drop_lanes();
+            #[cfg(not(target_arch = "x86_64"))]
+            let drops = false;
+            println!("masked stores  masked-off lanes {} other threads' writes here", if drops { "undo" } else { "keep" });
+            drops.then(|| masked::patch(base, image.info(), bytes, masked::masked_only(&found)))
+        }
+    };
+    match patched {
+        Some(n) => {
+            println!("masked stores  {n} patched to plain stores");
+            tracing::info!(patched = n, "masked stores patched to plain stores");
+        }
+        None => println!("masked stores  left as they are"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     exe: &Path,
@@ -237,6 +270,9 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
     let image = NativeImage::map(&bytes, None)?;
+    if execute {
+        patch_masked(&image, &bytes);
+    }
     drop(bytes);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
@@ -398,27 +434,31 @@ pub fn run(
         .map_err(|e| anyhow::anyhow!("no layer to present into: {e}"))?;
     let layer = layer.as_ptr();
     // Debugging aid: VICTORY_FRAME_DUMP=<seconds>,<file.ppm> saves the last frame presented and
-    // logs the frame count and the shader work refused so far, once.
-    if let Some((secs, path)) = std::env::var("VICTORY_FRAME_DUMP")
-        .ok()
-        .and_then(|v| {
-            v.split_once(',')
-                .map(|(s, p)| (s.parse::<u64>().ok(), p.to_owned()))
-        })
-        .and_then(|(s, p)| Some((s?, p)))
-    {
+    // logs the frame count and the shader work refused so far, once. Several times, `<s>:<s>:...`,
+    // save one frame each, as `<file>-<s>.ppm`.
+    if let Some((times, path)) = std::env::var("VICTORY_FRAME_DUMP").ok().and_then(|v| {
+        let (s, p) = v.split_once(',')?;
+        let times: Option<Vec<u64>> = s.split(':').map(|t| t.trim().parse::<u64>().ok()).collect();
+        Some((times?, p.to_owned()))
+    }) {
+        let several = times.len() > 1;
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-            tracing::warn!(
-                frames = victory_gpu::native::frames_presented(),
-                shaders = ?victory_gpu::native::shader_stats(),
-                "frame dump"
-            );
-            if let Some((w, h, bgra)) = victory_gpu::native::last_frame() {
-                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                out.extend(bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
-                let _ = std::fs::write(&path, out);
-                tracing::warn!(w, h, path, "frame saved");
+            let started = std::time::Instant::now();
+            for secs in times {
+                let at = std::time::Duration::from_secs(secs);
+                std::thread::sleep(at.saturating_sub(started.elapsed()));
+                tracing::warn!(
+                    frames = victory_gpu::native::frames_presented(),
+                    shaders = ?victory_gpu::native::shader_stats(),
+                    "frame dump"
+                );
+                let path = if several { frame_dump_path(&path, secs) } else { path.clone() };
+                if let Some((w, h, bgra)) = victory_gpu::native::last_frame() {
+                    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    out.extend(bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+                    let _ = std::fs::write(&path, out);
+                    tracing::warn!(w, h, path, "frame saved");
+                }
             }
         });
     }
@@ -516,5 +556,23 @@ mod tests {
             absent_title_dlls(&stubbed_from, &|d| !ours(d), &mapped),
             ["bink2scarlett.dll", "msvcp140.dll"]
         );
+    }
+}
+
+/// `VICTORY_FRAME_DUMP`'s file for the frame at `secs`, when it saves several: `-<secs>` before the
+/// extension.
+fn frame_dump_path(path: &str, secs: u64) -> String {
+    match path.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => format!("{stem}-{secs}.{ext}"),
+        _ => format!("{path}-{secs}"),
+    }
+}
+
+#[cfg(test)]
+mod frame_dump_tests {
+    #[test]
+    fn several_frames_go_to_files_named_by_their_time() {
+        assert_eq!(super::frame_dump_path("/tmp/a.ppm", 120), "/tmp/a-120.ppm");
+        assert_eq!(super::frame_dump_path("/tmp/dir.x/a", 5), "/tmp/dir.x/a-5");
     }
 }

@@ -443,3 +443,114 @@ fn a_wave32_group_of_one_wave_reads_its_first_lane_in_console_flow() {
     let got = l.values.as_ref().expect("a value test").run(32, &[], false);
     assert_eq!(got.output, vec![6; 32], "lane 5's id, plus the mask's bit");
 }
+
+/// A buffer descriptor's dword 3 left in a register the console compiler reuses for a lane mask:
+/// the mask is copied there in an EXEC region only (`s_mov_b32 s15, s17`), and after the join
+/// the register is read ANDed with that region's EXEC. In console flow the wave comes along the
+/// EXEC skip only with that EXEC empty, where the AND gives 0 whatever the register holds, so
+/// the dword (no host value: the format and type) is not needed (`console_unneeded`). The
+/// prologue's lighting programs (`2a87fe37ec7fc5ff`, `c22779675a2f025d` and kin) were refused
+/// "a buffer's dword 3 (format and type)" there. Read any other way, it stays refused.
+#[test]
+fn a_buffers_dword_3_read_only_anded_with_an_empty_exec_in_console_flow_translates() {
+    // `reader`: what reads the join (none: the mask's use reads it as it is); `relay`: the skip
+    // goes through a block that only moves another register on.
+    let body = |reader: Option<u32>, relay: bool| {
+        let mut body = SAVED_EXEC_JOINED_WITH_DATA.to_vec();
+        body.extend([
+            0xF408_0301,
+            0xFA00_0010, // s_load_dwordx4 s[12:15], s[2:3], 0x10 (a buffer's view)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8003_0400, // buffer_load_dword v4, v0, s[12:15], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD4C4_0011,
+            0x0002_0088, // v_cmp_gt_u32 s17, 8, v0 (lanes below 8)
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE92_3C6A, // s_and_saveexec_b32 s18, vcc_lo (lanes below 4)
+        ]);
+        if relay {
+            body.extend([
+                0xBF88_0002, // s_cbranch_execz RELAY
+                0xBE8F_0311, // s_mov_b32 s15, s17
+                0xBF82_0001, // s_branch JOIN
+                0xBE93_0380, // RELAY: s_mov_b32 s19, 0
+            ]);
+        } else {
+            body.extend([
+                0xBF88_0001, // s_cbranch_execz JOIN
+                0xBE8F_0311, // s_mov_b32 s15, s17
+            ]);
+        }
+        body.extend(reader); // JOIN: the read of the join with EXEC
+        body.extend([
+            0xBEFE_0312, // (JOIN:) s_mov_b32 exec_lo, s18
+            0xD501_0002,
+            0x003D_0280, // v_cndmask_b32 v2, 0, 1, s15
+            0x4A04_0504, // v_add_nc_u32 v2, v4, v2
+        ]);
+        body
+    };
+    let and = 0x870F_7E0F; // s_and_b32 s15, s15, exec_lo
+    let nand = 0x8C0F_7E0F; // s_nand_b32 s15, s15, exec_lo
+    for (reader, relay) in [(and, false), (and, true), (nand, false)] {
+        let l = lower_body32(&body(Some(reader), relay), 32).unwrap_or_else(|e| panic!("{reader:x} {relay}: {e}"));
+        assert!(l.console_flow);
+    }
+    // Read as a mask whatever EXEC holds, the dword is needed on that edge.
+    let err = lower_body32(&body(None, false), 32).err().expect("refused").to_string();
+    assert!(err.contains("a buffer's dword 3 (format and type)"), "{err}");
+}
+
+/// A buffer descriptor's dword 3 left in the register a loop's number takes (`s15`): a loop
+/// that ends before its first trip copies it to a VGPR (`v5`) for the lanes that leave without
+/// finding, and those lanes are first taken out of EXEC (`s_or` of EXEC into `s18`,
+/// `s_andn2` of EXEC by it) before anything reads that VGPR. No lane reads the dword
+/// (`dead_through_lanes`: the lane's bit of the joined `s18` is the one its edge brought, set),
+/// so the program translates per lane. The prologue's pixel programs (`f01d663d977e1ce7` and
+/// kin) were refused "a buffer's dword 3 (format and type)" there. Where those lanes read the
+/// VGPR, the dword stays refused.
+#[test]
+fn a_buffers_dword_3_a_zero_trip_loop_copies_for_lanes_it_takes_out_translates() {
+    let body = |taken_out: bool| {
+        vec![
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xF408_0301,
+            0xFA00_0010, // s_load_dwordx4 s[12:15], s[2:3], 0x10 (a buffer's view)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8003_0400, // buffer_load_dword v4, v0, s[12:15], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x8710_8101, // s_and_b32 s16, s1, 1 (the trip count: 0 or 1)
+            0xBE91_0380, // s_mov_b32 s17, 0 (the trip)
+            0xBE92_0380, // s_mov_b32 s18, 0 (the lanes that leave without finding)
+            0xBE95_037E, // s_mov_b32 s21, exec_lo
+            0xBE94_037E, // s_mov_b32 s20, exec_lo (the lanes still looking)
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xBF82_0002, // s_branch HEAD
+            0xBEFE_0314, // LATCH: s_mov_b32 exec_lo, s20
+            0x8011_8111, // s_add_u32 s17, s17, 1
+            0xBF09_1011, // HEAD: s_cmp_ge_u32 s17, s16
+            0xBF84_0003, // s_cbranch_scc0 BODY
+            0x8812_7E12, // s_or_b32 s18, s18, exec_lo
+            0x7E0A_020F, // v_mov_b32 v5, s15 (the dword 3 on a zero trip)
+            0xBF82_0006, // s_branch AFTER
+            0xBE8F_0311, // BODY: s_mov_b32 s15, s17 (the loop's number)
+            0x7D84_0011, // v_cmp_eq_u32 vcc_lo, s17, v0
+            0x877E_7E6A, // s_and_b32 exec_lo, vcc_lo, exec_lo (the lanes that find)
+            0x7E0A_020F, // v_mov_b32 v5, s15
+            0x8A14_7E14, // s_andn2_b32 s20, s20, exec_lo
+            0xBF85_FFF3, // s_cbranch_scc1 LATCH
+            0xBEFE_0315, // AFTER: s_mov_b32 exec_lo, s21
+            if taken_out { 0x8A7E_127E } else { 0xBF80_0000 }, // s_andn2_b32 exec_lo, exec_lo, s18
+            0xBF88_0001, // s_cbranch_execz END
+            0x4A04_0505, // v_add_nc_u32 v2, v5, v2
+            0xBEFE_0315, // END: s_mov_b32 exec_lo, s21
+            0x4A04_0504, // v_add_nc_u32 v2, v4, v2
+        ]
+    };
+    let l = lower_body32(&body(true), 32).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!l.console_flow);
+    let err = lower_body32(&body(false), 32).err().expect("refused").to_string();
+    assert!(err.contains("a buffer's dword 3 (format and type)"), "{err}");
+}

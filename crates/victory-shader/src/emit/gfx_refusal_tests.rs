@@ -1115,6 +1115,55 @@ fn an_image_descriptors_tail_dwords_read_as_data_translate() {
     assert!(shader.is_ok(), "{:?}", shader.err());
 }
 
+/// One load of two image descriptors (`s_load_dwordx16` of two views' eight dwords, the console
+/// compiler's form for two textures side by side in a table): each one's size fields are built
+/// from its own view, the second's too, which a program that sizes it used to read as "a dword
+/// outside the descriptor".
+#[test]
+fn a_load_of_two_image_descriptors_serves_the_second_ones_size_fields() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |read: u32| {
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+            0xF410_0602,
+            0xFA00_0020, // s_load_dwordx16 s[24:39], s[4:5], 0x20 (two views)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xF000_1F08,
+            0x0006_0200, // image_load v[2:5], v[0:1], s[24:31] dmask:0xf dim:2D unorm
+            0xF000_1F08,
+            0x0008_0600, // image_load v[6:9], v[0:1], s[32:39] dmask:0xf dim:2D unorm
+            read,        // v_mov_b32 v1, s<n>
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let resources = [
+            fspx_resource(3, 3, 0, 0, 4, 0),
+            fspx_resource(0, 3, 8, 0, 4, 0),
+            fspx_resource(0, 3, 16, 1, 4, 0),
+        ];
+        let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    // Dwords 1-3 of the first view (s25-s27) and of the second (s33-s35).
+    for read in [0x7E02_0219, 0x7E02_021B, 0x7E02_0221, 0x7E02_0222, 0x7E02_0223] {
+        let shader = translate_with(&program(read), Options::default());
+        assert!(shader.is_ok(), "{read:x}: {:?}", shader.err());
+    }
+    // Neither view's address (dword 0) is a size field of the load's second view.
+    let err = translate_with(&program(0x7E02_0220), Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. })
+            if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn refusal2_pixel_system_inputs_lower_when_declared() {
     // Reads v0..v6 = Position.xyzw, FrontFace, Ancillary, SampleCoverage

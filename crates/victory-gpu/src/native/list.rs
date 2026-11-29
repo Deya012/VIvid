@@ -1759,6 +1759,14 @@ impl<B: GraphicsBackend> NativeList<B> {
         set(&mut self.state.compute_root, slot, Root::View(address));
     }
 
+    /// The descriptor table set at compute root parameter `slot`: its heap and first entry.
+    pub fn compute_table(&self, slot: usize) -> Option<(Rc<NativeHeap<B>>, usize)> {
+        match self.state.compute_root.get(slot)? {
+            Some(Root::Table(heap, first)) => Some((heap.clone(), *first)),
+            _ => None,
+        }
+    }
+
     /// `SetComputeRootDescriptorTable`.
     pub fn set_compute_root_table(&mut self, slot: usize, heap: &Rc<NativeHeap<B>>, index: usize) {
         set(

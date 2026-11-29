@@ -1590,6 +1590,29 @@ fn covered_clear_exempts_views_the_title_keeps_placing_before_either_is_cleared(
     assert_eq!((f.title.covered_history.copied, f.title.covered_history.ping_pong), (1, 0));
 }
 
+/// What a submission's tables name is worked out once per view entry (`NativeHost::named_memo`),
+/// and a slot that shows another view names that one, not what the memo held for the old one.
+#[test]
+fn keep_named_follows_a_slot_that_shows_another_view() {
+    let mut f = CoveredCopies::new();
+    f.title.set_texture_budget(1);
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let list = CoveredCopies::list(&heap);
+    assert!(f.title.names_wanted());
+    let first = f.title.keep_named(std::iter::once(&list));
+    let second = f.title.keep_named(std::iter::once(&list));
+    assert!(first.contains(&old) && second.contains(&old), "{first:?} {second:?}");
+    let new = f.place(0x2000, 16);
+    let heap = f.show(new);
+    let list = CoveredCopies::list(&heap);
+    let third = f.title.keep_named(std::iter::once(&list));
+    assert!(third.contains(&new) && !third.contains(&old), "{third:?}");
+    for named in [first, second, third] {
+        f.title.let_named_go(named);
+    }
+}
+
 #[test]
 fn covered_clear_keeps_copies_named_by_submissions_in_flight() {
     let mut f = CoveredCopies::new();

@@ -81,12 +81,29 @@ struct Inner {
     released: Vec<usize>,
     /// Counts every change to pools and mappings ([`PoolTable::generation`]).
     generation: u64,
+    /// The last [`CHANGES`] changes: (generation, title address, bytes), for
+    /// [`PoolTable::changes_since`].
+    changes: std::collections::VecDeque<(u64, usize, usize)>,
+}
+
+/// Changes [`Inner::changes`] keeps: a few looks' worth in the world (~250 between two looks).
+const CHANGES: usize = 8192;
+
+impl Inner {
+    /// Counts a change of `[at, at + len)` (0 bytes: no mapping changed; `usize::MAX`: any).
+    fn changed(&mut self, at: usize, len: usize) {
+        self.generation += 1;
+        if self.changes.len() == CHANGES {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((self.generation, at, len));
+    }
 }
 
 impl Inner {
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
     fn cut(&mut self, at: usize, len: usize) {
-        self.generation += 1;
+        self.changed(at, len);
         let end = at + len;
         // Only the immediate predecessor can overlap the start of the cut.
         let mut preceding = self
@@ -251,6 +268,35 @@ impl PoolTable {
         Some(h.finish())
     }
 
+    /// The title ranges whose mappings changed after `generation`, merged and sorted as
+    /// `(start, end)`; `None` if the log no longer reaches back that far (look at everything).
+    pub fn changes_since(&self, generation: u64) -> Option<Vec<(usize, usize)>> {
+        let g = self.lock();
+        if generation >= g.generation {
+            return Some(Vec::new());
+        }
+        // Every generation has its entry: the log reaches back if it holds the one right after.
+        if g.changes.front().is_none_or(|c| c.0 > generation + 1) {
+            return None;
+        }
+        let mut ranges: Vec<(usize, usize)> = g
+            .changes
+            .iter()
+            .filter(|c| c.0 > generation && c.2 > 0)
+            .map(|&(_, at, len)| (at, at.saturating_add(len)))
+            .collect();
+        drop(g);
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Some(merged)
+    }
+
     /// A number that changes whenever a pool or a mapping does: what a table built from
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
@@ -370,14 +416,14 @@ impl PoolTable {
 impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
         let mut g = self.lock();
-        g.generation += 1;
+        g.changed(0, 0);
         g.pools.insert(pool.id, pool.clone());
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
         let mut g = self.lock();
-        g.generation += 1;
+        g.changed(0, usize::MAX);
         g.pools.remove(&pool.id);
         g.maps.retain(|_, m| m.pool != pool.id);
         g.released.push(pool.id);
@@ -406,9 +452,40 @@ impl PoolObserver for PoolTable {
     }
 }
 
+/// Whether `[addr, addr + len)` meets any of `ranges` (sorted, merged `(start, end)`).
+pub(super) fn meets(ranges: &[(usize, usize)], addr: usize, len: usize) -> bool {
+    let end = addr.saturating_add(len.max(1));
+    // The first range ending after `addr`: the only one that can start before `end` and meet it.
+    let i = ranges.partition_point(|&(_, e)| e <= addr);
+    ranges.get(i).is_some_and(|&(start, _)| start < end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_since_gives_the_ranges_changed_after_a_generation_merged() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        let start = t.generation();
+        t.mapped(0x1000, 0x1000, &p, 0);
+        t.mapped(0x2000, 0x1000, &p, 0x1000);
+        t.unmapped(0x8000, 0x1000);
+        assert_eq!(t.changes_since(start), Some(vec![(0x1000, 0x3000), (0x8000, 0x9000)]));
+        assert_eq!(t.changes_since(t.generation()), Some(vec![]));
+        let ranges = t.changes_since(start).unwrap();
+        assert!(meets(&ranges, 0x2800, 0x100) && meets(&ranges, 0x800, 0x1000) && meets(&ranges, 0x8fff, 1));
+        assert!(!meets(&ranges, 0x3000, 0x5000) && !meets(&ranges, 0, 0x1000) && !meets(&ranges, 0x9000, 0x10));
+        t.pool_released(&p);
+        assert_eq!(t.changes_since(start).unwrap().last(), Some(&(0, usize::MAX)), "a release changes everything");
+        // Past what the log keeps: everything is to be looked at.
+        for k in 0..CHANGES {
+            t.unmapped(0x10_0000 + k * 0x1000, 0x1000);
+        }
+        assert_eq!(t.changes_since(start), None);
+    }
 
     fn pool(id: usize) -> PoolInfo {
         PoolInfo {

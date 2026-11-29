@@ -572,8 +572,21 @@ fn note_swept(views: &Views, i: u32, generation: u32) {
 /// still naming one reads as stale (a null view, as for a released resource), and the entry is
 /// used again. Returns how many.
 fn sweep(views: &mut Views, named: &[bool], before: u32) -> usize {
+    sweep_range(views, named, before, 0..views.list.len())
+}
+
+/// Entries [`sweep_views`] looks at under one hold of the view table's lock. The title's threads
+/// record views under it and the host reads them under it (`views_of`, table scans), and one
+/// sweep of the world's ~800,000 entries held it for 74-397 ms every 10 s: the thread holding
+/// the title's lock (encoding, a submission) waited for it, and every title thread behind that.
+#[cfg(target_os = "macos")]
+const SWEEP_CHUNK: usize = 4096;
+
+/// [`sweep`] over the entries `range` only.
+#[cfg(any(target_os = "macos", test))]
+fn sweep_range(views: &mut Views, named: &[bool], before: u32, range: std::ops::Range<usize>) -> usize {
     let mut freed = 0;
-    for i in 0..views.list.len() {
+    for i in range.start..range.end.min(views.list.len()) {
         if named.get(i).copied().unwrap_or(true) || views.touched.get(i).is_none_or(|&t| t >= before) {
             continue;
         }
@@ -632,10 +645,16 @@ pub(crate) fn sweep_views() -> usize {
     let started = std::time::Instant::now();
     let named = named_entries(len);
     let before = seconds().saturating_sub(SWEEP_AFTER);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let freed = sweep(&mut views, &named, before);
-    let live = views.list.len() - views.free.len();
-    drop(views);
+    // A chunk at a time ([`SWEEP_CHUNK`]), letting the lock go between chunks. Entries made in
+    // between are past `named` (kept); one recorded again is touched lately (kept).
+    let (mut freed, mut live) = (0, 0);
+    for from in (0..len).step_by(SWEEP_CHUNK) {
+        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        freed += sweep_range(&mut views, &named, before, from..(from + SWEEP_CHUNK).min(len));
+        live = views.list.len() - views.free.len();
+        drop(views);
+        std::thread::yield_now();
+    }
     let total = SWEPT.fetch_add(freed as u64, std::sync::atomic::Ordering::Relaxed) + freed as u64;
     let marked = named.iter().filter(|&&n| n).count();
     tracing::info!(marked, freed, live, total, ms = started.elapsed().as_millis() as u64, "views no descriptor heap names freed");
@@ -1337,6 +1356,39 @@ pub(crate) mod tests {
         assert_eq!(views.index.get(&View::Constant(0x2_0000_0000, 256)), Some(&10_000));
         assert_eq!(views.index.get(&View::Sampler([3; 13])), Some(&10_001));
         assert_eq!(views.free.len(), 10_000);
+    }
+
+    /// A sweep a chunk at a time (as `sweep_views` holds the lock) frees what one sweep does.
+    #[test]
+    fn a_sweep_in_chunks_frees_what_one_sweep_does() {
+        use super::{View, Views, sweep, sweep_range};
+        let make = || {
+            let mut views = Views {
+                list: Vec::new(),
+                index: Default::default(),
+                by_resource: Default::default(),
+                free: Vec::new(),
+                touched: Vec::new(),
+                swept: Vec::new(),
+            };
+            for k in 0..10_000u64 {
+                let view = View::Constant(0x1_0000_0000 + k * 256, 256);
+                views.list.push((view.clone(), 1));
+                views.index.insert(view, k as u32);
+                views.touched.push(if k % 7 == 0 { 100 } else { 0 });
+            }
+            views
+        };
+        let named: Vec<bool> = (0..10_000).map(|k| k % 5 == 0).collect();
+        let mut whole = make();
+        let all = sweep(&mut whole, &named, 60);
+        let mut chunked = make();
+        let parts: usize = (0..10_000).step_by(1234).map(|from| sweep_range(&mut chunked, &named, 60, from..(from + 1234).min(10_000))).sum();
+        assert_eq!(parts, all);
+        assert_eq!(chunked.free, whole.free);
+        assert_eq!(chunked.index, whole.index);
+        assert_eq!(chunked.list.iter().map(|e| e.1).collect::<Vec<_>>(), whole.list.iter().map(|e| e.1).collect::<Vec<_>>());
+        assert!(all > 0 && all < 10_000, "some freed, some kept: {all}");
     }
 
     #[cfg(target_os = "macos")]

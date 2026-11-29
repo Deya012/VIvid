@@ -1792,7 +1792,7 @@ impl GraphicsBackend for Metal {
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || crate::pass_time::mode() != crate::pass_time::Mode::Off {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -2014,7 +2014,11 @@ impl GraphicsBackend for Metal {
                 std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
             });
             let completed_commit = committed.clone();
+            let timed = self.take_pass_samples();
             let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Some(p) = timed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    crate::pass_time::finish(p);
+                }
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 // SAFETY: Metal passes the command buffer that completed.
                 let done = unsafe { done.as_ref() };
@@ -2227,9 +2231,13 @@ impl Metal {
             std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
         });
         let completed_commit = committed.clone();
+        let timed = self.take_pass_samples();
         let failed = {
             let owed = std::sync::Arc::clone(&owed);
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Some(p) = timed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    crate::pass_time::finish(p);
+                }
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
@@ -3220,6 +3228,9 @@ impl Metal {
         if !ops.iter().any(nonzero) {
             return Ok(());
         }
+        if crate::pass_time::mode() != crate::pass_time::Mode::Off {
+            crate::pass_time::other_pass(&mut self.pass_pending.borrow_mut());
+        }
         let e = cb.blitCommandEncoder().ok_or("no blit encoder")?;
         if let Some((f, started)) = order
             && started.get()
@@ -3819,14 +3830,33 @@ impl Metal {
         if !dispatches.iter().any(runs) {
             return Ok(());
         }
-        let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        // `VICTORY_GPU_PASS_TIME`: the pass timed, or with `dispatch` each dispatch in its own
+        // encoder, chained by a fence.
+        let timing = crate::pass_time::mode();
+        let mut slot = None;
+        let mut e = self.compute_encoder(cb, timing, &mut slot)?;
         if let Some((f, started)) = order
             && started.get()
         {
             e.waitForFence(f);
         }
+        let chain = (timing == crate::pass_time::Mode::Dispatch).then(|| self.dev.newFence()).flatten();
+        let mut timed_last = None;
         let mut named = Vec::new();
         for d in dispatches.iter().filter(|d| runs(d)) {
+            if let (Some(chain), Some((key, detail))) = (&chain, timed_last.take()) {
+                e.updateFence(chain);
+                e.endEncoding();
+                if let Some(s) = slot.take() {
+                    crate::pass_time::note(&mut self.pass_pending.borrow_mut(), s, key, detail);
+                }
+                e = self.compute_encoder(cb, timing, &mut slot)?;
+                e.waitForFence(chain);
+                named.clear();
+            }
+            if chain.is_some() {
+                timed_last = Some(self.dispatch_key(d));
+            }
             // Every indirect record goes through the gate: the count buffer's limit, and the most
             // groups a record may ask for.
             let gated = match d.indirect {
@@ -3897,7 +3927,85 @@ impl Metal {
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.endEncoding();
+        if let Some(s) = slot {
+            let (key, detail) = match timed_last {
+                Some(last) => last,
+                None => self.compute_pass_key(dispatches.iter().filter(|d| runs(d))),
+            };
+            crate::pass_time::note(&mut self.pass_pending.borrow_mut(), s, key, detail);
+        }
         Ok(())
+    }
+
+    /// The timestamp samples of the command buffer about to commit, for its completion handler.
+    fn take_pass_samples(&self) -> std::sync::Mutex<Option<crate::pass_time::Pending>> {
+        let pending = std::mem::take(&mut *self.pass_pending.borrow_mut());
+        std::sync::Mutex::new((!pending.is_empty()).then_some(pending))
+    }
+
+    /// A compute encoder; with `VICTORY_GPU_PASS_TIME`, one whose start and end are timed (`slot`
+    /// says where the samples go).
+    fn compute_encoder(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        timing: crate::pass_time::Mode,
+        slot: &mut Option<crate::pass_time::Slot>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>, String> {
+        *slot = None;
+        if timing != crate::pass_time::Mode::Off {
+            crate::pass_time::other_pass(&mut self.pass_pending.borrow_mut());
+        }
+        if timing != crate::pass_time::Mode::Off
+            && let Some(s) = crate::pass_time::slot(&self.dev, &mut self.pass_pending.borrow_mut(), 2)
+        {
+            let desc = MTLComputePassDescriptor::computePassDescriptor();
+            // SAFETY: index 0 of Metal's attachment array exists; the indices are inside `s`.
+            unsafe {
+                let a = desc.sampleBufferAttachments().objectAtIndexedSubscript(0);
+                a.setSampleBuffer(Some(&s.buffer));
+                a.setStartOfEncoderSampleIndex(s.first);
+                a.setEndOfEncoderSampleIndex(s.first + 1);
+            }
+            let e = cb.computeCommandEncoderWithDescriptor(&desc).ok_or("no compute encoder")?;
+            *slot = Some(s);
+            return Ok(e);
+        }
+        Ok(cb.computeCommandEncoder().ok_or("no compute encoder")?)
+    }
+
+    /// `VICTORY_GPU_PASS_TIME=dispatch`: a dispatch ranks by its shader; its groups describe it.
+    fn dispatch_key(&self, d: &crate::backend::Dispatch<'_, Metal>) -> (String, String) {
+        let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+        let name = self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
+        let detail = match d.indirect {
+            Some(_) => format!("indirect, {:?} per group", d.threads_per_group),
+            None => format!("{:?} groups of {:?}", d.groups, d.threads_per_group),
+        };
+        (format!("compute {name}"), detail)
+    }
+
+    /// `VICTORY_GPU_PASS_TIME=1`: a compute pass ranks by its first shaders.
+    fn compute_pass_key<'a>(
+        &self,
+        dispatches: impl Iterator<Item = &'a crate::backend::Dispatch<'a, Metal>>,
+    ) -> (String, String) {
+        let names = self.pipe_names.borrow();
+        let mut seen: Vec<String> = Vec::new();
+        let mut n = 0;
+        for d in dispatches {
+            n += 1;
+            let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            let name = names.get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
+            if !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+        let more = seen.len().saturating_sub(3);
+        let mut key = format!("compute pass: {}", seen.iter().take(3).cloned().collect::<Vec<_>>().join(" + "));
+        if more > 0 {
+            key += &format!(" (+{more} more)");
+        }
+        (key, format!("{n} dispatches"))
     }
 
     fn encode_color_clear_rects(
@@ -4133,6 +4241,30 @@ impl Metal {
                     }
                     None => a.setLoadAction(MTLLoadAction::Load),
                 }
+            }
+        }
+        // `VICTORY_GPU_PASS_TIME`: the vertex and fragment stages' start and end, timed.
+        if crate::pass_time::mode() != crate::pass_time::Mode::Off {
+            let mut targets: Vec<usize> = rp.color.iter().map(|c| Retained::as_ptr(&c.texture.tex) as *const u8 as usize).collect();
+            targets.extend(rp.depth.iter().map(|d| Retained::as_ptr(&d.texture.tex) as *const u8 as usize));
+            let loading = rp.color.iter().all(|c| c.clear.is_none())
+                && rp.depth.iter().all(|d| d.clear.is_none() && d.clear_stencil.is_none());
+            let drawless = rp.draws.is_empty().then(|| self.render_pass_key(rp).0);
+            crate::pass_time::render_pass(&mut self.pass_pending.borrow_mut(), targets, loading, drawless);
+        }
+        // A pass without draws (a clear, a resolve) is not timed: its stages do not run.
+        let slot = (crate::pass_time::mode() != crate::pass_time::Mode::Off && !rp.draws.is_empty())
+            .then(|| crate::pass_time::slot(&self.dev, &mut self.pass_pending.borrow_mut(), 4))
+            .flatten();
+        if let Some(s) = &slot {
+            // SAFETY: index 0 of Metal's attachment array exists; the indices are inside `s`.
+            unsafe {
+                let a = desc.sampleBufferAttachments().objectAtIndexedSubscript(0);
+                a.setSampleBuffer(Some(&s.buffer));
+                a.setStartOfVertexSampleIndex(s.first);
+                a.setEndOfVertexSampleIndex(s.first + 1);
+                a.setStartOfFragmentSampleIndex(s.first + 2);
+                a.setEndOfFragmentSampleIndex(s.first + 3);
             }
         }
         let e = cb.renderCommandEncoderWithDescriptor(&desc).ok_or_else(|| {
@@ -4496,7 +4628,43 @@ impl Metal {
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.endEncoding();
+        if let Some(s) = slot {
+            let (key, detail) = self.render_pass_key(rp);
+            crate::pass_time::note(&mut self.pass_pending.borrow_mut(), s, key, detail);
+        }
         Ok(())
+    }
+
+    /// `VICTORY_GPU_PASS_TIME`: a render pass ranks by its target size and the pipelines that
+    /// draw most in it.
+    fn render_pass_key(&self, rp: &RenderPass<'_, Metal>) -> (String, String) {
+        let names = self.pipe_names.borrow();
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for d in &rp.draws {
+            let k = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
+            match seen.iter_mut().find(|(p, _)| *p == k) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((k, 1)),
+            }
+        }
+        seen.sort_by(|a, b| b.1.cmp(&a.1));
+        let target = rp
+            .color
+            .first()
+            .map(|c| &c.texture.tex)
+            .or(rp.depth.as_ref().map(|d| &d.texture.tex))
+            .map_or("no target".to_string(), |t| format!("{}x{} fmt {}", t.width(), t.height(), t.pixelFormat().0));
+        let name = |k: usize| names.get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
+        let mut key = format!(
+            "render {target} {}c{}: {}",
+            rp.color.len(),
+            if rp.depth.is_some() { "+d" } else { "" },
+            seen.iter().take(3).map(|(k, _)| name(*k)).collect::<Vec<_>>().join(" + ")
+        );
+        if seen.len() > 3 {
+            key += &format!(" (+{} more)", seen.len() - 3);
+        }
+        (key, format!("{} draws, {} pipelines", rp.draws.len(), seen.len()))
     }
 }
 

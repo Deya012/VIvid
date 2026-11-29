@@ -2148,6 +2148,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
                     tracing::warn!(error = %e, "dispatch");
                 }
+                super::ambient::after_dispatch(t, l);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
@@ -3188,7 +3189,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
 }
 
 /// The stages of title pipeline `pipeline` with their shader hashes (for traces).
-fn stage_hashes(pipeline: usize) -> Vec<String> {
+pub(crate) fn stage_hashes(pipeline: usize) -> Vec<String> {
     crate::pipeline::native_stages(pipeline as This)
         .map(|(stages, _)| stages.iter().map(|(s, sh)| format!("{s} {}", sh.hash)).collect())
         .unwrap_or_default()
@@ -3691,6 +3692,9 @@ pub(crate) fn execute_indirect(
                             if let Err(e) = r {
                                 tracing::warn!(error = %e, "indirect dispatch");
                             }
+                        }
+                        if max > 0 {
+                            super::ambient::after_dispatch(t, l);
                         }
                     }
                     p => {

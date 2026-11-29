@@ -36,10 +36,10 @@
 | 🕹️ **Prologue** | ✅ The prison yard, lit, with the player in control |
 | 🧠 **16 GB Macs** | ✅ 30-minute runs with no out-of-memory error; the game holds at about 12.3 GB |
 | 🐢 **Frame rate in the world** | 🟠 2 to 3 fps at 720p. The goal is 30 |
-| 🎨 **Picture** | 🟠 Polygon spikes on characters, floating or missing geometry, very dark characters |
+| 🎨 **Picture** | 🟠 Polygon spikes, very dark characters, and missing buildings and walls (cause found, see What's next) |
 | 🧩 **Shaders** | 🟠 About 240 are still refused in a 30-minute prologue run, and their work is skipped |
 | 🛡️ **Stability** | 🟠 One crash in three runs of 25 to 30 minutes, while the prologue streams its next cutscene |
-| ⚡ **arm64, no Rosetta** | 🛠️ The game's code recompiles to arm64; wiring it into this build is in progress |
+| ⚡ **arm64, no Rosetta** | 🛠️ The recompiled game reaches the world and held a 7-minute 1080p run with 37 % less time per frame than under Rosetta; not in the play script yet |
 
 ## 🔥 What this fork changed
 
@@ -70,6 +70,11 @@ This fork gathers the work of the public forks of [Native VIctory for macOS](htt
   - Translated shaders stay in the disk cache instead of memory (`VICTORY_PREWARM_TO_DISK`, about 0.9 GB less).
 - **Resolution.** 720p and other output sizes use the game's own upscaler, as FidelityFX's console build only takes 1080p. `VICTORY_RENDER_SCALE` now sizes the game's render targets too.
 - **A shader cache that lasts.** Its key only changes with the translator and the entry format, and `victory translate --cache` warms it on every core.
+- **Less CPU per frame.** The descriptor views table no longer serializes every lookup, repeated graphics-state work is memoized, and `VICTORY_FOLLOW_CHANGED=1` follows only the views the game's recent page-table changes meet: in 720p runs, the median time per frame went from about 660 ms to between 430 and 480 ms.
+- **Textures checked faster.** Texture change detection uses a 128-bit non-cryptographic hash instead of BLAKE3 (about 2.4 times cheaper per byte in the game; `VICTORY_TEXTURE_HASH=blake3` goes back).
+- **The yard's lighting.** Descriptor dwords the host has no value for, where nothing reads them, no longer refuse their shader: the prison yard's lighting shaders translate.
+- **Timing tools.** `VICTORY_TRACE_FRAME_TIME` and `VICTORY_GPU_PASS_TIME` say where each frame's CPU and GPU time goes, pass by pass.
+- **A launcher app.** [VIctory Launcher](apps/launcher-macos/README.md), a native macOS app: choose your game folder, pick a preset, press Play.
 
 </details>
 
@@ -115,7 +120,9 @@ The setup script checks Rosetta, the Xcode command line tools, rustup and the Me
 tools/macos/play-16gb.sh "/path/to/your/game folder"
 ```
 
-That is `tools/macos/run-native.sh` with the settings that hold on a 16 GB Mac, at 720p. Add `--1080p` before the folder for 1080p (it holds too, a little slower). Close other heavy apps first: the game needs about 12 GB. It takes about a minute to reach the world, and the script presses Enter for you for the first 80 seconds to get past the start screen.
+That is `tools/macos/run-native.sh` with the settings that hold on a 16 GB Mac, at 720p. Add `--1080p` before the folder for 1080p (it holds too, but much slower for now: see What's next). To see the buildings and walls that are otherwise missing, start it with `VICTORY_POOL_WINDOWS_LOOK=1` in front (experimental: about twice as long to reach the world, and about 2 GB more memory). Close other heavy apps first: the game needs about 12 GB. It takes about a minute to reach the world, and the script presses Enter for you for the first 80 seconds to get past the start screen.
+
+**Or without a terminal:** build the [VIctory Launcher](apps/launcher-macos/README.md) app (`apps/launcher-macos/build-app.sh`), choose your game folder, pick a preset and press Play.
 
 **3. Faster next time (optional)**
 
@@ -144,8 +151,14 @@ Each run's full log is under `runs/`. `tools/macos/tester-report.sh` makes a cop
 
 ## 🗺️ What's next
 
-1. **The picture**: the 240 shaders still refused (most are lane masks read across a divergent join), the spikes on characters, the missing walls and the dark lighting.
-2. **Frame rate**: where each frame's time goes on the CPU and the GPU, and the arm64 build without Rosetta.
+1. **The picture**:
+   - **Missing buildings and walls.** Their cause is found: with `VICTORY_POOL_WINDOWS_LOOK=0`, data the game reads by address in memory slices no GPU work named reads as zeros, so most of the scenery's draws ask for no work at all. The fix in progress makes live only the slices that constants and indirect arguments point to.
+   - **Refused shaders.** A fix in progress for lane masks read across a divergent join translates 7 more, and the others now reach their next blocker.
+   - **Other defects.** The spikes, the floor still missing and the dark lighting.
+2. **Frame rate**:
+   - **1080p.** The GPU spends about 650 ms per frame in AMD FidelityFX, the game's console upscaler that it picks at 1080p. With the game's own upscaler (`VICTORY_UPSCALER=6`) the GPU time drops to the 720p level, about 130 ms per frame; the picture still has to be checked.
+   - **CPU.** Texture sync and the work under the title lock come next.
+   - **arm64.** The arm64 build at 720p comes after.
 3. **Stability**: the rare crash while the prologue streams its next cutscene. If you hit it, keep the run's log: the play script already records what is needed to find the cause.
 
 The deep detail, with every diagnostic switch, is in [docs/native-host.md](docs/native-host.md). The original project's list of known problems is in [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -171,7 +184,7 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md). One rule above all: [nothing from
 
 ## 🇫🇷 En bref
 
-GTA VI (la version Xbox Series) tourne **en natif sur Mac**, sans Wine : le code de la console tourne dans notre propre programme et le rendu passe directement par Metal. Sur un Mac de 16 Go, le **prologue est jouable** : la cour de la prison, éclairée, avec la main sur le personnage, pendant 30 minutes sans manquer de mémoire. Ça tourne encore lentement (2 à 3 images par seconde) et l'image a des défauts, ce qui est le prochain chantier. Pour jouer : `tools/macos/native-setup.sh`, puis `tools/macos/play-16gb.sh "/chemin/vers/le dossier du jeu"`. Aucun fichier du jeu n'est fourni : il faut ta propre copie.
+GTA VI (la version Xbox Series) tourne **en natif sur Mac**, sans Wine : le code de la console tourne dans notre propre programme et le rendu passe directement par Metal. Sur un Mac de 16 Go, le **prologue est jouable** : la cour de la prison, éclairée, avec la main sur le personnage, pendant 30 minutes sans manquer de mémoire. Ça tourne encore lentement (2 à 3 images par seconde) et l'image a des défauts, ce qui est le prochain chantier. Pour jouer : `tools/macos/native-setup.sh`, puis `tools/macos/play-16gb.sh "/chemin/vers/le dossier du jeu"`, ou l'app [VIctory Launcher](apps/launcher-macos/README.md) sans terminal. Les bâtiments et les murs qui manquent reviennent avec `VICTORY_POOL_WINDOWS_LOOK=1` devant la commande (expérimental : chargement environ deux fois plus long et environ 2 Go de plus). Aucun fichier du jeu n'est fourni : il faut ta propre copie.
 
 ## ⚖️ Legal
 

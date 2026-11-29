@@ -20,8 +20,13 @@ if [[ "${1:-}" == "--1080p" ]]; then
 fi
 [[ $# -eq 1 ]] || { sed -n 2,13p "$0"; exit 2; }
 
-# Only the 16 MiB slices of title memory the GPU uses are wired for it.
-export VICTORY_POOL_WINDOWS=1 VICTORY_POOL_WINDOWS_LOOK=0 VICTORY_POOL_WINDOW_MIB=16
+# Only the 16 MiB slices of title memory the GPU uses are wired for it. Known side effect: data
+# the game reads by address in slices no GPU work named reads as zeros, which is why buildings and
+# walls are missing. VICTORY_POOL_WINDOWS_LOOK=1 brings them back (experimental: about twice as
+# long to reach the world and about 2 GB more memory; a proper fix is in progress).
+export VICTORY_POOL_WINDOWS=1 VICTORY_POOL_WINDOWS_LOOK="${VICTORY_POOL_WINDOWS_LOOK:-0}" VICTORY_POOL_WINDOW_MIB=16
+# Each frame follows only the descriptor views the game's recent page-table changes meet.
+export VICTORY_FOLLOW_CHANGED=1
 # Texture memory: residency by heap sets, top mip levels dropped, sides capped at 1024.
 export VICTORY_METAL_RESIDENCY_SETS=heap VICTORY_METAL_TEXTURE_BUDGET_MB=4348
 export VICTORY_TEXTURE_DROP_TOP_MIP=3 VICTORY_TEXTURE_MAX_SIDE=1024

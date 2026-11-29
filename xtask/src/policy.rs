@@ -15,7 +15,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "c",
-    "def",
+    "def", "swift",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -282,6 +282,8 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        let swift = check("apps/launcher-macos/Package.swift", b"// swift-tools-version:5.10\n");
+        assert!(swift.is_empty());
     }
 
     #[test]

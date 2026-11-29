@@ -117,6 +117,11 @@ metrics! {
     MirrorBatches => ("mirror_batches", Count),
     DeviceMirrors => ("device_mirrors", Count),
     DeviceMirror => ("device_mirror", Ms),
+    FollowPages => ("follow_pages", Ms),
+    FollowLooks => ("follow_looks", Count),
+    FollowChecked => ("follow_checked", Count),
+    PoolUpkeep => ("pool_upkeep", Ms),
+    Assemble => ("assemble", Ms),
     Realize => ("realize", Ms),
     Remirror => ("remirror", Ms),
     Remirrors => ("remirrors", Count),
@@ -140,6 +145,9 @@ metrics! {
     CbsDone => ("cbs_done", Count),
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
+    CbSched => ("cb_sched", Ms),
+    CbQueue => ("cb_queue", Ms),
+    CbTail => ("cb_tail", Ms),
     Present => ("present", Ms),
     Drawable => ("drawable", Ms),
     FenceWait => ("fence_wait", Ms),
@@ -302,6 +310,19 @@ pub fn completed(
     kernel_end: f64,
 ) {
     TOTAL.add(Metric::CbsDone, 1);
+    // Where the latency goes, on the host clock Metal's times are in: commit to the kernel's
+    // scheduling (`cb_sched`), scheduled to the GPU starting it (`cb_queue`: waits on events and
+    // earlier work), the GPU's end to this handler (`cb_tail`).
+    let now = host_seconds();
+    let commit = now - latency.as_secs_f64();
+    let part = |metric: Metric, from: f64, to: f64| {
+        if from > 0.0 && to >= from && from.is_finite() && to.is_finite() {
+            TOTAL.add(metric, ((to - from) * 1e9) as u64);
+        }
+    };
+    part(Metric::CbSched, commit, kernel_start);
+    part(Metric::CbQueue, kernel_start, gpu_start);
+    part(Metric::CbTail, gpu_end, now);
     let latency = nanos(latency);
     TOTAL.add(Metric::CbLatency, latency);
     TOTAL.max(Metric::CbLatencyMax, latency);
@@ -315,6 +336,19 @@ pub fn completed(
     if valid(kernel_start, kernel_end) {
         TOTAL.add(Metric::Kernel, ((kernel_end - kernel_start) * 1e9) as u64);
     }
+}
+
+/// Seconds on the host clock of Metal's command buffer times (`CACurrentMediaTime`).
+fn host_seconds() -> f64 {
+    static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let scale = *SCALE.get_or_init(|| {
+        let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
+        // SAFETY: fills a plain struct.
+        unsafe { libc::mach_timebase_info(&mut info) };
+        info.numer as f64 / info.denom.max(1) as f64 / 1e9
+    });
+    // SAFETY: a plain clock read.
+    (unsafe { libc::mach_absolute_time() }) as f64 * scale
 }
 
 /// One line at the end of every glue::present, after its TITLE guard and present timer drop.

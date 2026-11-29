@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
@@ -471,7 +471,21 @@ struct ThreadState {
     exit_code: u32,
 }
 
-static HANDLES: LazyLock<Mutex<HashMap<usize, Object>>> = LazyLock::new(Default::default);
+/// The title's handles. Read-locked by the lookups every wait, `SetEvent` and
+/// `ReleaseSemaphore` makes (millions in the world, from a dozen title threads
+/// at once: with a mutex they queued for each other), write-locked only when
+/// a handle is made or closed.
+static HANDLES: LazyLock<RwLock<HashMap<usize, Object>>> = LazyLock::new(Default::default);
+
+/// [`HANDLES`] for a lookup.
+fn handles() -> RwLockReadGuard<'static, HashMap<usize, Object>> {
+    HANDLES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`HANDLES`] to make or close a handle.
+fn handles_mut() -> RwLockWriteGuard<'static, HashMap<usize, Object>> {
+    HANDLES.write().unwrap_or_else(|e| e.into_inner())
+}
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn new_handle(object: Object) -> *mut c_void {
@@ -500,7 +514,7 @@ fn new_handle(object: Object) -> *mut c_void {
         }
         tracing::warn!("handle {handle:#x} ({kind}) made at image+ {chain:x?}");
     }
-    lock(&HANDLES).insert(handle, object);
+    handles_mut().insert(handle, object);
     handle as *mut c_void
 }
 
@@ -520,7 +534,7 @@ pub extern "system" fn CreateEventW(
 }
 
 fn event_of(handle: *mut c_void) -> Option<Arc<Event>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    match handles().get(&(handle as usize)) {
         Some(Object::Event(e)) => Some(e.clone()),
         _ => None,
     }
@@ -576,7 +590,7 @@ pub extern "system" fn ReleaseSemaphore(
     previous: *mut i32,
 ) -> i32 {
     watched(handle as usize, "release", count as u32);
-    let semaphore = match lock(&HANDLES).get(&(handle as usize)) {
+    let semaphore = match handles().get(&(handle as usize)) {
         Some(Object::Semaphore(s)) => Some(s.clone()),
         _ => None,
     };
@@ -617,7 +631,7 @@ pub(crate) enum Waitable {
 
 impl Waitable {
     fn of(handle: *mut c_void) -> Option<Waitable> {
-        match lock(&HANDLES).get(&(handle as usize)) {
+        match handles().get(&(handle as usize)) {
             Some(Object::Event(e)) => Some(Waitable::Event(e.clone())),
             Some(Object::Thread(t)) => Some(Waitable::Event(t.done.clone())),
             Some(Object::Semaphore(s)) => Some(Waitable::Semaphore(s.clone())),
@@ -752,7 +766,7 @@ pub extern "system" fn WaitForMultipleObjectsEx(
 }
 
 pub extern "system" fn CloseHandle(handle: *mut c_void) -> i32 {
-    if lock(&HANDLES).remove(&(handle as usize)).is_none() {
+    if handles_mut().remove(&(handle as usize)).is_none() {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -836,7 +850,7 @@ pub extern "system" fn CreateThread(
 }
 
 fn thread_of(handle: *mut c_void) -> Option<Arc<ThreadObject>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    match handles().get(&(handle as usize)) {
         Some(Object::Thread(t)) => Some(t.clone()),
         _ => None,
     }

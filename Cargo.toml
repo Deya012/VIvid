@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+# Fixtures are standalone crates built on demand by integration tests. The launcher is a Swift
+# package (apps/launcher-macos), not a crate.
+exclude = ["tests/fixtures", "apps/launcher-macos"]
 
 [workspace.package]
 version = "0.1.0"

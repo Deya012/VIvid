@@ -53,6 +53,8 @@ pub struct Metal {
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// `VICTORY_GPU_PASS_TIME`: the timestamp samples of the command buffer being encoded.
+    pub(crate) pass_pending: std::cell::RefCell<crate::pass_time::Pending>,
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
@@ -513,6 +515,7 @@ impl Metal {
             request_residency: std::env::var("VICTORY_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
             committed: Default::default(),
             pipe_names: Default::default(),
+            pass_pending: Default::default(),
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
@@ -926,7 +929,7 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || crate::pass_time::mode() != crate::pass_time::Mode::Off {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }

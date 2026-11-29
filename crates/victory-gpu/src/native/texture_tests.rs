@@ -2275,6 +2275,49 @@ fn depth_stencil_rows_go_in_and_out_as_the_depth_plane() {
     }
 }
 
+/// The ambient stand-in (`native::ambient`): after a dispatch whose table at root parameter 1 has,
+/// at entry 22, an unordered view of an R32_UINT texture the title also views as R9G9B9E5 (the
+/// screen probes' resolve), the constant light is in every texel of the view's level, once the
+/// list has run.
+#[test]
+fn the_ambient_stand_in_fills_the_probes_resolve_image() {
+    let Some(pool) = pool(9301, 4) else { return };
+    // Flags 4: unordered access. DXGI 42: R32_UINT; 67: R9G9B9E5.
+    let object = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 42, Swizzle::SW_64KB_S.0, 4);
+    let info = crate::resource::texture_info(object).unwrap();
+    with_title(|t| {
+        t.texture_created(object as usize, info);
+        assert!(t.realize(object as usize));
+    });
+    let heap = crate::descriptor::test_heap(false, 32);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    // The R9G9B9E5 view that marks the texture, in entry 0.
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 67, Swizzle::SW_64KB_S.0, 4);
+    let words = crate::resource::texture_desc(res).unwrap();
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[5]) = (67, 4, 1);
+    (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, start);
+    // The resolve's image: a 2D unordered view of mip 0, in entry 22 (dword 176 of the table).
+    crate::descriptor::create_uav(std::ptr::null(), object, std::ptr::null(), &[42u32, 4, 0, 0, 0, 0, 0, 0, 0, 0], start + 22 * 32);
+    with_title(|t| {
+        t.host.heap(HeapKind::Resource, start, 32).unwrap();
+    });
+    let list = crate::list::test_list(false, std::ptr::null());
+    glue::root_table(list, true, 1, start);
+    glue::with_list(list, |t, l| crate::native::ambient::write(t, l, 0.3));
+    run_title_list(list);
+    let want = crate::native::ambient::pack_rgb9e5(crate::native::ambient::TINT.map(|c| c * 0.3));
+    with_title(|t| {
+        let tex = t.texture_of(object as usize).unwrap();
+        let mut out = vec![0u8; 32 * 32 * 4];
+        t.host.backend.read_texture(&tex, 0, 0, &mut out, 32 * 4, 0);
+        let texels: Vec<u32> = out.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert!(texels.iter().all(|&v| v == want), "every texel the constant {want:#x}: {:x?}", &texels[..4]);
+    });
+    glue::resource_released(object);
+}
+
 /// A placed R9G9B9E5 view laid out exactly as a live R32_UINT object at its address (a texture
 /// compute writes as integers and the title samples as floats) names the object's host texture;
 /// one that differs in size gets its own, as before; the shared one goes with the object.
