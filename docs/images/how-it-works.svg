@@ -12,8 +12,8 @@
 <rect x="336" y="236" width="4" height="90" rx="2" fill="#ffb36b"/>
 <text x="358" y="250" font-size="12" font-weight="700" letter-spacing="1.4" fill="#ffb36b">GAME CODE</text>
 <text x="358" y="278" font-size="20" font-weight="700" fill="#fff">Original machine code</text>
-<text x="358" y="303" font-size="14" fill="#c9bfe0">Rosetta 2 (published build)</text>
-<text x="358" y="323" font-size="14" fill="#c9bfe0">Native arm64 (in progress)</text>
+<text x="358" y="303" font-size="14" fill="#c9bfe0">Native arm64 (main path)</text>
+<text x="358" y="323" font-size="14" fill="#c9bfe0">Rosetta 2 (unmaintained)</text>
 <rect x="656" y="44" width="270" height="126" rx="16" fill="#211638" stroke="#7fe3f5" stroke-opacity=".55" stroke-width="1.5"/>
 <rect x="656" y="62" width="4" height="90" rx="2" fill="#7fe3f5"/>
 <text x="678" y="76" font-size="12" font-weight="700" letter-spacing="1.4" fill="#7fe3f5">RUST RUNTIME</text>

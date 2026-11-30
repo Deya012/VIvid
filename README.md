@@ -36,12 +36,14 @@
 
 > [!NOTE]
 > **This project is active, not abandoned.** I am working on it right now, and fixes land here as they are checked.
+>
+> **The Rosetta path is no longer maintained as of 30 November 2026.** Native arm64 is now the main path, and it will be published here once it is correct. Until then, the build you can run is the Rosetta one, as is.
 
 ## 🧭 Its own path
 
 This started as a fork, and its credits stay. From here it goes **its own way, apart from the other macOS projects**, with its own priorities:
 
-1. **Native arm64 as the main version.** No Wine, no CrossOver, and no Rosetta in the end. The published build still runs the game's code under Rosetta; the arm64 build reaches the world in our tests and becomes the main version once it is proven stable and correct. Rosetta stays as the fallback until then.
+1. **Native arm64 is the main, maintained path.** As of **30 November 2026, the Rosetta path is no longer maintained**: running the game through a translation layer is less optimised than native arm64 code, so all work now goes to arm64. The arm64 build is not published yet: it reaches the world in our tests, and its memory ordering is being made correct first. Until it lands, the build here still runs through Rosetta, as it is.
 2. **Solid foundations before features.** Correctness first, memory second, speed third. A fix comes with a test, and an optimisation stays only if its measured gain is worth its code.
 3. **Light on an ordinary Mac.** A 16 GB Mac is the target, not the minimum to survive.
 4. **Honest numbers.** What is not measured or not confirmed is written as such, and wrong figures get corrected here.
@@ -60,7 +62,8 @@ This started as a fork, and its credits stay. From here it goes **its own way, a
 | 🎨 **Picture** | 🟠 Polygon spikes, very dark characters, and missing buildings and walls (a hypothesis is under test, see What's next) |
 | 🧩 **Shaders** | 🟠 About 240 are still refused in a 30-minute prologue run, and their work is skipped |
 | 🛡️ **Stability** | 🟠 One crash in three runs of 25 to 30 minutes, while the prologue streams its next cutscene |
-| ⚡ **arm64, no Rosetta** | 🛠️ The recompiled game reaches the world and held a 7-minute 1080p run. In one indicative comparison over the same 200 seconds of world, its median time per frame was 22 % lower than under Rosetta, but its slowest frames (p90) took nearly twice as long, and it reached the world 34 s later; not in the play script yet |
+| ⚡ **arm64, no Rosetta** | 🛠️ **Main path.** The recompiled game reaches the world and held a 7-minute 1080p run. In one indicative comparison over the same 200 seconds of world, its median time per frame was 22 % lower than under Rosetta, but its slowest frames (p90) took nearly twice as long, and it reached the world 34 s later; not published yet |
+| 🧊 **Rosetta** | ⛔ No longer maintained as of 30 November 2026; still the only build published until arm64 lands |
 
 ## 🔥 What this fork changed
 
@@ -111,7 +114,7 @@ The other way to run the game on a Mac stacks it on Wine, a Windows Direct3D 12 
 | --- | --- |
 | **Graphics** | The console's D3D12.X calls go straight to Apple **Metal**; no MoltenVK, no D3DMetal |
 | **Runtime** | **Rust**: the Windows and Xbox system calls, files, threads, audio and input are reimplemented for macOS |
-| **Game code** | The game's own machine code: under Rosetta 2 in the published build, recompiled to **arm64** in the version being prepared |
+| **Game code** | The game's own machine code: recompiled to native **arm64** (main path, not published yet); Rosetta 2 in the published build (no longer maintained) |
 | **Shaders** | Console GFX10 shaders translated to DXIL, then to Metal by Apple's Metal Shader Converter |
 
 <a id="play-it"></a>
@@ -181,7 +184,7 @@ Each run's full log is under `runs/`. `tools/macos/tester-report.sh` makes a cop
 2. **Frame rate**:
    - **1080p.** The GPU spends about 650 ms per frame in AMD FidelityFX, the game's console upscaler that it picks at 1080p. With the game's own upscaler (`VICTORY_UPSCALER=6`) the GPU time dropped to about 130 ms in one pair of short runs, but the one picture captured was all white, so it is not validated.
    - **CPU.** Texture sync and the work under the title lock come next.
-   - **arm64.** The arm64 build at 720p comes after.
+   - **arm64.** The main path from now on: correct memory ordering first, then long stable runs at 720p.
 3. **Stability**: the rare crash while the prologue streams its next cutscene. If you hit it, keep the run's log: the play script already records what is needed to find the cause.
 
 The deep detail, with every diagnostic switch, is in [docs/native-host.md](docs/native-host.md). The original project's list of known problems is in [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -200,7 +203,7 @@ It is an unofficial compatibility runtime: the game's own code runs in a native 
 No. It uses Apple's Metal Shader Converter to convert shaders.
 
 **Does it need Rosetta?**
-The published build does. A native arm64 build exists in our tests and becomes the main version once it is proven stable and correct.
+The build published today does, but that path is no longer maintained as of 30 November 2026. Native arm64 is the main path now and will be published once it is correct.
 
 **Which Macs?**
 Apple Silicon with macOS 15 or newer and 16 GB of memory or more. It has been tested on an M4 with 16 GB; reports from other Macs are welcome.
