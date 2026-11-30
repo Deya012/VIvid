@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <img alt="Actively developed" src="https://img.shields.io/badge/status-actively%20developed-2ea44f">
   <img alt="Prologue playable" src="https://img.shields.io/badge/prologue-playable-2ea44f">
   <img alt="2 to 3 fps in the world" src="https://img.shields.io/badge/world-2--3%20fps-orange">
   <img alt="30 minutes on a 16 GB Mac with no out-of-memory error" src="https://img.shields.io/badge/16%20GB%20Mac-30%20min%2C%20no%20OOM-blueviolet">
@@ -24,6 +25,18 @@
 
 > [!IMPORTANT]
 > **No game files here, ever.** Bring your own legally obtained copy of the game. This is an unofficial research project, not affiliated with Rockstar Games, Take-Two Interactive, Microsoft or Apple.
+
+> [!NOTE]
+> **This project is active, not abandoned.** I am working on it right now, and fixes land here as they are checked.
+
+## 🧭 Its own path
+
+This started as a fork, and its credits stay. From here it goes **its own way, apart from the other macOS projects**, with its own priorities:
+
+1. **Native arm64 as the main version.** No Wine, no CrossOver, and no Rosetta in the end. The published build still runs the game's code under Rosetta; the arm64 build reaches the world in our tests and becomes the main version once it is proven stable and correct. Rosetta stays as the fallback until then.
+2. **Solid foundations before features.** Correctness first, memory second, speed third. A fix comes with a test, and an optimisation stays only if its measured gain is worth its code.
+3. **Light on an ordinary Mac.** A 16 GB Mac is the target, not the minimum to survive.
+4. **Honest numbers.** What is not measured or not confirmed is written as such, and wrong figures get corrected here.
 
 ---
 
@@ -184,7 +197,7 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md). One rule above all: [nothing from
 
 ## 🇫🇷 En bref
 
-GTA VI (la version Xbox Series) tourne **en natif sur Mac**, sans Wine : le code de la console tourne dans notre propre programme et le rendu passe directement par Metal. Sur un Mac de 16 Go, le **prologue est jouable** : la cour de la prison, éclairée, avec la main sur le personnage, pendant 30 minutes sans manquer de mémoire. Ça tourne encore lentement (2 à 3 images par seconde) et l'image a des défauts, ce qui est le prochain chantier. Pour jouer : `tools/macos/native-setup.sh`, puis `tools/macos/play-16gb.sh "/chemin/vers/le dossier du jeu"`, ou l'app [VIctory Launcher](apps/launcher-macos/README.md) sans terminal. Pour les bâtiments et les murs qui manquent, `VICTORY_POOL_WINDOWS_LOOK=1` devant la commande est un essai, pas encore confirmé. Aucun fichier du jeu n'est fourni : il faut ta propre copie.
+**Le projet est actif, il n'est pas abandonné**, et il suit désormais sa propre voie, à part des autres projets macOS : l'arm64 natif comme version principale à terme, et des bases solides et légères avant tout (la version publiée passe encore par Rosetta). GTA VI (la version Xbox Series) tourne **en natif sur Mac**, sans Wine : le code de la console tourne dans notre propre programme et le rendu passe directement par Metal. Sur un Mac de 16 Go, le **prologue est jouable** : la cour de la prison, éclairée, avec la main sur le personnage, pendant 30 minutes sans manquer de mémoire. Ça tourne encore lentement (2 à 3 images par seconde) et l'image a des défauts, ce qui est le prochain chantier. Pour jouer : `tools/macos/native-setup.sh`, puis `tools/macos/play-16gb.sh "/chemin/vers/le dossier du jeu"`, ou l'app [VIctory Launcher](apps/launcher-macos/README.md) sans terminal. Pour les bâtiments et les murs qui manquent, `VICTORY_POOL_WINDOWS_LOOK=1` devant la commande est un essai, pas encore confirmé. Aucun fichier du jeu n'est fourni : il faut ta propre copie.
 
 ## ⚖️ Legal
 
