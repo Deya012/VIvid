@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="GTA VI on macOS: native Metal on Apple Silicon">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="GTA 6 Native macOS: native Metal on Apple Silicon">
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#140b2e"/>
@@ -33,7 +33,7 @@
     <path d="M1120 200 C1112 178 1094 166 1078 166 C1098 174 1110 186 1116 204 Z"/>
     <path d="M1120 200 C1136 174 1156 166 1172 168 C1152 176 1138 188 1124 206 Z"/>
   </g>
-  <text x="64" y="150" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="84" font-weight="800" fill="url(#title)" letter-spacing="-1">GTA VI on macOS</text>
-  <text x="68" y="206" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="30" font-weight="600" fill="#f4e9ff">Native · Metal · Apple Silicon · 16 GB Macs</text>
+  <text x="64" y="150" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="84" font-weight="800" fill="url(#title)" letter-spacing="-1">GTA 6 Native macOS</text>
+  <text x="68" y="206" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="30" font-weight="600" fill="#f4e9ff">Metal · Rust · Apple Silicon · 16 GB Macs</text>
   <text x="68" y="252" font-family="SF Mono, Menlo, Consolas, monospace" font-size="20" fill="#d9c7ff" opacity="0.9">no Wine · no CrossOver · the console's code in our own process</text>
 </svg>

@@ -1,16 +1,20 @@
 <p align="center">
-  <img src="docs/images/gta6-macos-banner.svg" alt="GTA VI on macOS: native, Metal, Apple Silicon, 16 GB Macs" width="100%">
+  <img src="docs/images/gta6-macos-banner.svg" alt="GTA 6 (GTA VI) running natively on macOS with Metal and Rust, on Apple Silicon Macs" width="100%">
 </p>
 
+<h1 align="center">GTA 6 Native macOS: Metal + Rust</h1>
+
 <p align="center">
-  <b>GTA VI's Xbox Series build, running natively on a Mac.</b><br>
+  <b>GTA VI (GTA 6)'s Xbox Series build, running natively on a Mac with Metal and Rust.</b><br>
   The console's own x86-64 code runs in our process, its system calls are rewritten in Rust for macOS,<br>
   and its GPU work, shaders included, goes straight to Metal.
 </p>
 
 <p align="center">
   <img alt="Actively developed" src="https://img.shields.io/badge/status-actively%20developed-2ea44f">
-  <img alt="Prologue playable" src="https://img.shields.io/badge/prologue-playable-2ea44f">
+  <img alt="Native Metal" src="https://img.shields.io/badge/graphics-native%20Metal-black">
+  <img alt="Runtime written in Rust" src="https://img.shields.io/badge/runtime-Rust-b7410e">
+  <img alt="The prologue loads and the player has control" src="https://img.shields.io/badge/prologue-in%20game%2C%20with%20control-2ea44f">
   <img alt="2 to 3 fps in the world" src="https://img.shields.io/badge/world-2--3%20fps-orange">
   <img alt="30 minutes on a 16 GB Mac with no out-of-memory error" src="https://img.shields.io/badge/16%20GB%20Mac-30%20min%2C%20no%20OOM-blueviolet">
   <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
@@ -19,12 +23,16 @@
 </p>
 
 <p align="center">
-  <img src="https://github.com/Deya012/gta6-macos-metal/releases/download/v0.1.0/prison-yard-1080p.png" alt="The prologue's prison yard at sunset, rendered natively on Metal on a 16 GB M4, with the game's prompt: Approach a cellmate to interact with them." width="90%"><br>
+  <img src="https://github.com/Deya012/gta6-native-macos-metal-rust/releases/download/v0.1.0/prison-yard-1080p.png" alt="The prologue's prison yard at sunset, rendered natively on Metal on a 16 GB M4, with the game's prompt: Approach a cellmate to interact with them." width="90%"><br>
   <sub>The prologue's prison yard, nine minutes in, on an M4 with 16 GB. The player has control; the spikes and the dark figures are the defects still being fixed.</sub>
 </p>
 
 > [!IMPORTANT]
 > **No game files here, ever.** Bring your own legally obtained copy of the game. This is an unofficial research project, not affiliated with Rockstar Games, Take-Two Interactive, Microsoft or Apple.
+
+<p align="center">
+  <a href="#play-it">Play it</a> · <a href="#faq">FAQ</a> · <a href="#help-wanted">Help wanted</a> · <a href="#en-bref">Français</a>
+</p>
 
 > [!NOTE]
 > **This project is active, not abandoned.** I am working on it right now, and fixes land here as they are checked.
@@ -104,7 +112,16 @@ flowchart LR
     H --> O["macOS<br/>files, threads, audio, input"]
 ```
 
-The other way to run the game on a Mac stacks it on Wine, a Windows Direct3D 12 layer and Apple's D3DMetal. Here those layers are gone: fewer places for things to break, and much better speed.
+The other way to run the game on a Mac stacks it on Wine, a Windows Direct3D 12 layer and Apple's D3DMetal. Here those layers are gone, so there are fewer places for things to break.
+
+| | |
+| --- | --- |
+| **Graphics** | The console's D3D12.X calls go straight to Apple **Metal**; no MoltenVK, no D3DMetal |
+| **Runtime** | **Rust**: the Windows and Xbox system calls, files, threads, audio and input are reimplemented for macOS |
+| **Game code** | The game's own machine code: under Rosetta 2 in the published build, recompiled to **arm64** in the version being prepared |
+| **Shaders** | Console GFX10 shaders translated to DXIL, then to Metal by Apple's Metal Shader Converter |
+
+<a id="play-it"></a>
 
 ## 🎮 Play it
 
@@ -118,11 +135,11 @@ The other way to run the game on a Mac stacks it on Wine, a Windows Direct3D 12 
 **1. Get it and build it**
 
 ```bash
-git clone https://github.com/Deya012/gta6-macos-metal.git
+git clone https://github.com/Deya012/gta6-native-macos-metal-rust.git
 ```
 
 ```bash
-cd gta6-macos-metal && tools/macos/native-setup.sh
+cd gta6-native-macos-metal-rust && tools/macos/native-setup.sh
 ```
 
 The setup script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, says exactly what to install if something is missing, then builds the game's host.
@@ -176,6 +193,33 @@ Each run's full log is under `runs/`. `tools/macos/tester-report.sh` makes a cop
 
 The deep detail, with every diagnostic switch, is in [docs/native-host.md](docs/native-host.md). The original project's list of known problems is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
+<a id="faq"></a>
+
+## ❓ FAQ
+
+**Can you play GTA 6 on a Mac?**
+Not properly yet. This project boots the Xbox Series version on an Apple Silicon Mac, with menus, sound and controllers, and reaches the prologue with the player in control, at 2 to 3 frames per second and with visible picture defects.
+
+**Is it an emulator, a port or a compatibility layer?**
+It is an unofficial compatibility runtime: the game's own code runs in a native macOS process, and its system and graphics calls are reimplemented in Rust and Metal. It is not an official port, and the game itself is not rewritten.
+
+**Does it use Wine, CrossOver, Whisky or the Game Porting Toolkit?**
+No. It uses Apple's Metal Shader Converter to convert shaders.
+
+**Does it need Rosetta?**
+The published build does. A native arm64 build exists in our tests and becomes the main version once it is proven stable and correct.
+
+**Which Macs?**
+Apple Silicon with macOS 15 or newer and 16 GB of memory or more. It has been tested on an M4 with 16 GB; reports from other Macs are welcome.
+
+**Is there a PC version to run instead?**
+No PC version of GTA 6 with a release date had been announced when this was written (November 2026).
+
+**Where do I download the game?**
+Not here. You need your own legally obtained copy.
+
+<a id="help-wanted"></a>
+
 ## 🤝 Help wanted
 
 - **Testers**: run it on your Mac and open an issue with your log. Every Mac helps, from M1 to M5 and from 16 GB up.
@@ -195,9 +239,11 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md). One rule above all: [nothing from
 | [docs/ROADMAP.md](docs/ROADMAP.md) | The original project's open problems |
 | [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be committed |
 
+<a id="en-bref"></a>
+
 ## 🇫🇷 En bref
 
-**Le projet est actif, il n'est pas abandonné**, et il suit désormais sa propre voie, à part des autres projets macOS : l'arm64 natif comme version principale à terme, et des bases solides et légères avant tout (la version publiée passe encore par Rosetta). GTA VI (la version Xbox Series) tourne **en natif sur Mac**, sans Wine : le code de la console tourne dans notre propre programme et le rendu passe directement par Metal. Sur un Mac de 16 Go, le **prologue est jouable** : la cour de la prison, éclairée, avec la main sur le personnage, pendant 30 minutes sans manquer de mémoire. Ça tourne encore lentement (2 à 3 images par seconde) et l'image a des défauts, ce qui est le prochain chantier. Pour jouer : `tools/macos/native-setup.sh`, puis `tools/macos/play-16gb.sh "/chemin/vers/le dossier du jeu"`, ou l'app [VIctory Launcher](apps/launcher-macos/README.md) sans terminal. Pour les bâtiments et les murs qui manquent, `VICTORY_POOL_WINDOWS_LOOK=1` devant la commande est un essai, pas encore confirmé. Aucun fichier du jeu n'est fourni : il faut ta propre copie.
+**Le projet est actif, il n'est pas abandonné**, et il suit désormais sa propre voie, à part des autres projets macOS : l'arm64 natif comme version principale à terme, et des bases solides et légères avant tout (la version publiée passe encore par Rosetta). GTA 6 / GTA VI (la version Xbox Series) tourne **en natif sur Mac, avec Metal et Rust**, sans Wine : le code de la console tourne dans notre propre programme et le rendu passe directement par Metal. Sur un Mac de 16 Go, le **prologue se lance et se contrôle** : la cour de la prison, éclairée, avec la main sur le personnage, pendant 30 minutes sans manquer de mémoire. Ça tourne encore lentement (2 à 3 images par seconde) et l'image a des défauts, ce qui est le prochain chantier. Pour jouer : `tools/macos/native-setup.sh`, puis `tools/macos/play-16gb.sh "/chemin/vers/le dossier du jeu"`, ou l'app [VIctory Launcher](apps/launcher-macos/README.md) sans terminal. Pour les bâtiments et les murs qui manquent, `VICTORY_POOL_WINDOWS_LOOK=1` devant la commande est un essai, pas encore confirmé. Aucun fichier du jeu n'est fourni : il faut ta propre copie.
 
 ## ⚖️ Legal
 
