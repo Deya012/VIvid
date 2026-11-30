@@ -31,7 +31,7 @@
 > **No game files here, ever.** Bring your own legally obtained copy of the game. This is an unofficial research project, not affiliated with Rockstar Games, Take-Two Interactive, Microsoft or Apple.
 
 <p align="center">
-  <a href="#play-it">Play it</a> · <a href="#faq">FAQ</a> · <a href="#help-wanted">Help wanted</a> · <a href="#en-bref">Français</a>
+  <a href="#play-it">Play it</a> · <a href="#faq">FAQ</a> · <a href="#help-wanted">Help wanted</a>
 </p>
 
 > [!NOTE]
@@ -101,16 +101,9 @@ This fork gathers the work of the public forks of [Native VIctory for macOS](htt
 
 ## 🧱 How it works
 
-```mermaid
-flowchart LR
-    G["GTA VI, Xbox Series build<br/>(your own copy)"] --> R["x86-64 code<br/>Rosetta 2, or recompiled to arm64"]
-    R --> H["victory-hle<br/>Windows and Xbox system calls in Rust"]
-    R --> D["victory-gpu<br/>the console's D3D12.X on Metal"]
-    D --> S["Shaders<br/>GFX10 → DXIL → Metal Shader Converter"]
-    D --> M["Metal"]
-    S --> M
-    H --> O["macOS<br/>files, threads, audio, input"]
-```
+<p align="center">
+  <img src="docs/images/how-it-works.svg" alt="How it works: the game's own code, from your copy, calls a Rust runtime that uses macOS and a graphics layer that uses Metal; console shaders are translated to Metal." width="100%">
+</p>
 
 The other way to run the game on a Mac stacks it on Wine, a Windows Direct3D 12 layer and Apple's D3DMetal. Here those layers are gone, so there are fewer places for things to break.
 
@@ -238,12 +231,6 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md). One rule above all: [nothing from
 | [docs/architecture.md](docs/architecture.md) | VIctory's overall design |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | The original project's open problems |
 | [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be committed |
-
-<a id="en-bref"></a>
-
-## 🇫🇷 En bref
-
-**Le projet est actif, il n'est pas abandonné**, et il suit désormais sa propre voie, à part des autres projets macOS : l'arm64 natif comme version principale à terme, et des bases solides et légères avant tout (la version publiée passe encore par Rosetta). GTA 6 / GTA VI (la version Xbox Series) tourne **en natif sur Mac, avec Metal et Rust**, sans Wine : le code de la console tourne dans notre propre programme et le rendu passe directement par Metal. Sur un Mac de 16 Go, le **prologue se lance et se contrôle** : la cour de la prison, éclairée, avec la main sur le personnage, pendant 30 minutes sans manquer de mémoire. Ça tourne encore lentement (2 à 3 images par seconde) et l'image a des défauts, ce qui est le prochain chantier. Pour jouer : `tools/macos/native-setup.sh`, puis `tools/macos/play-16gb.sh "/chemin/vers/le dossier du jeu"`, ou l'app [VIctory Launcher](apps/launcher-macos/README.md) sans terminal. Pour les bâtiments et les murs qui manquent, `VICTORY_POOL_WINDOWS_LOOK=1` devant la commande est un essai, pas encore confirmé. Aucun fichier du jeu n'est fourni : il faut ta propre copie.
 
 ## ⚖️ Legal
 
