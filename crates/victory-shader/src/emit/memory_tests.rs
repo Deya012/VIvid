@@ -1873,41 +1873,6 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         vgprs: 8,
         layout: vec![RootParam {
             root: RootType::ResourceHeap,
-/// A size query of the view at a descriptor index (#407): the program scales the index to whole
-/// descriptors, loads the four dwords of the entry and keeps only the size fields of dwords 1-3,
-/// guarded by the null test of dword 1. A buffer's table dword 1 is 0, so the translator serves
-/// 0 for it whenever the entry's dword 3 says it is no texture (a null entry, a buffer): such an
-/// entry reads as 0 and the program takes its null branch instead of a size of 0. Bit 0 of an
-/// image's dword 1 says nothing but the marker.
-#[test]
-fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
-    let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
-    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
-    w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
-    w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
-    w.extend([0x8003_FDFF, 0x0000_0000]); // s_add_u32 s3, scc, 0
-    w.extend(s_load(2, 16, 2, 0)); // s[16:19]: dwords 0-3 of the entry
-    w.push(S_WAITCNT_ALL);
-    w.extend([0xBF00_8011]); // s_cmp_eq_i32 s17, 0 (a null entry)
-    w.extend([0x8514_8011]); // s_cselect_b32 s20, 0, s17
-    w.push(v_mov_b32(1, 20));
-    w.extend(buffer_store_dword(1, 8, 0));
-    w.push(v_mov_b32(1, 18));
-    w.extend(buffer_store_dword(1, 8, 4));
-    w.push(v_mov_b32(1, 19));
-    w.extend(buffer_store_dword(1, 8, 8));
-    w.push(S_ENDPGM);
-    let layout = vec![
-        RootParam {
-            root: RootType::Constants,
-            table_offset_dwords: 0,
-            sgprs: 1,
-            base_register: 0,
-            user_data: 0,
-            slot: 0,
-        },
-        RootParam {
-            root: RootType::Table,
             table_offset_dwords: 0,
             sgprs: 1,
             base_register: 0,
@@ -2653,43 +2618,6 @@ fn wave_coalesced_marks_equal_per_lane_marks_on_the_gpu() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let bitmap_words = 80usize;
-            slot: 1,
-        },
-    ];
-    let used = vec![
-        UsedResource {
-            kind: ResourceType::Uav,
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
-            user_data: 4,
-            slot: 1,
-        },
-        UsedResource {
-            kind: ResourceType::Srv,
-            root: RootType::Table,
-            table_offset_dwords: 32,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
-            user_data: 4,
-            slot: 1,
-        },
-    ];
-    let (shader, _memory) = lowered(&w, 4, layout, used);
-    assert!(shader.view_addresses);
-    // Heap index 1 holds a 64x32 image, index 2 a null entry, index 3 a buffer (address only).
-    let texel = [[0.0f32; 4]];
-    let mut view_addresses = vec![0u32; 8 * 4];
-    view_addresses[8..16].copy_from_slice(&[
-        0xAAAA_1111, 0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0, 0, 0, 0,
-    ]);
-    view_addresses[24..32].copy_from_slice(&[0x1234_5678, 0, 0, 0, 0, 0, 0, 0]);
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
@@ -2852,17 +2780,6 @@ fn wave_coalesced_marks_preserve_active_lane_when_lane0_inactive_in_branch_and_l
             assert!(l.view_marks && l.wave_ops);
             let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
             let ud = vec![0u32; shader.user_data_dwords() as usize];
-        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
-        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
-        for u in &shader.user_data {
-            ud[u.index as usize] = 0;
-        }
-        for (index, want) in [
-            (1, [0xC000_0001, 0x0007_C00F, 0x9000_0FAC]),
-            (2, [0, 0, 0]),
-            (3, [0, 0, 0]),
-        ] {
-            ud[0] = index;
             let out = host
                 .dispatch(
                     &root,
@@ -2880,11 +2797,6 @@ fn wave_coalesced_marks_preserve_active_lane_when_lane0_inactive_in_branch_and_l
                             (2, Root::Uav(8)),
                         ],
                         views: &[View::RawUav(64)],
-                            (0, Root::Constants(ud.clone())),
-                            (1, Root::View { srv: true, data: vec![0; 12] }),
-                            (2, Root::View { srv: true, data: view_addresses.clone() }),
-                        ],
-                        views: &[View::RawUav(9), View::Texture(64, 32, &texel), View::NullPair],
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
@@ -3717,6 +3629,120 @@ fn wave_coalesced_memory_bit_marks_equal_per_lane_on_the_gpu() {
             let perl_bits = run(&perl_shader, &perl_root, &perl_pso);
             assert_eq!(coal_bits, perl_bits, "{label} ({name}): parity mismatch");
             assert_eq!(marked_bits(&coal_bits), *want, "{label} ({name}): expected bits");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A size query of the view at a descriptor index (#407): the program scales the index to whole
+/// descriptors, loads the four dwords of the entry and keeps only the size fields of dwords 1-3,
+/// guarded by the null test of dword 1. A buffer's table dword 1 is 0, so the translator serves
+/// 0 for it whenever the entry's dword 3 says it is no texture (a null entry, a buffer): such an
+/// entry reads as 0 and the program takes its null branch instead of a size of 0. Bit 0 of an
+/// image's dword 1 says nothing but the marker.
+#[test]
+fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
+    let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
+    w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
+    w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
+    w.extend([0x8003_FDFF, 0x0000_0000]); // s_add_u32 s3, scc, 0
+    w.extend(s_load(2, 16, 2, 0)); // s[16:19]: dwords 0-3 of the entry
+    w.push(S_WAITCNT_ALL);
+    w.extend([0xBF00_8011]); // s_cmp_eq_i32 s17, 0 (a null entry)
+    w.extend([0x8514_8011]); // s_cselect_b32 s20, 0, s17
+    w.push(v_mov_b32(1, 20));
+    w.extend(buffer_store_dword(1, 8, 0));
+    w.push(v_mov_b32(1, 18));
+    w.extend(buffer_store_dword(1, 8, 4));
+    w.push(v_mov_b32(1, 19));
+    w.extend(buffer_store_dword(1, 8, 8));
+    w.push(S_ENDPGM);
+    let layout = vec![
+        RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        },
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 1,
+        },
+    ];
+    let used = vec![
+        UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        },
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 32,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        },
+    ];
+    let (shader, _memory) = lowered(&w, 4, layout, used);
+    assert!(shader.view_addresses);
+    // Heap index 1 holds a 64x32 image, index 2 a null entry, index 3 a buffer (address only).
+    let texel = [[0.0f32; 4]];
+    let mut view_addresses = vec![0u32; 8 * 4];
+    view_addresses[8..16].copy_from_slice(&[
+        0xAAAA_1111, 0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0, 0, 0, 0,
+    ]);
+    view_addresses[24..32].copy_from_slice(&[0x1234_5678, 0, 0, 0, 0, 0, 0, 0]);
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = 0;
+        }
+        for (index, want) in [
+            (1, [0xC000_0001, 0x0007_C00F, 0x9000_0FAC]),
+            (2, [0, 0, 0]),
+            (3, [0, 0, 0]),
+        ] {
+            ud[0] = index;
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (1, Root::View { srv: true, data: vec![0; 12] }),
+                            (2, Root::View { srv: true, data: view_addresses.clone() }),
+                        ],
+                        views: &[View::RawUav(9), View::Texture(64, 32, &texel), View::NullPair],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(out[0][..3], want, "{label}: index {index}");
         }
