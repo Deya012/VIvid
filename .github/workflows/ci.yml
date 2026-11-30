@@ -59,10 +59,14 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast
       # A test that loses the one WARP device fails every GPU test after it. Once the tests have
-      # failed (the job stays red), run the suspect alone, and the rest without it.
-      - name: The suspected device loss, alone
+      # failed (the job stays red), run each suspect in its own process, then the rest without them.
+      - name: The suspected device losses, each alone
         if: ${{ failure() }}
-        run: cargo test -p victory-shader --lib --locked early_depth_stencil_skips_occluded_read_mark_pixel_shaders -- --test-threads=1
-      - name: The shader tests without it
+        shell: bash
+        run: |
+          for t in early_depth_stencil_skips_occluded_read_mark_pixel_shaders heap_direct_texture_reads_mark_their_heap_index writes_through_views_mark_their_pages; do
+            cargo test -p victory-shader --lib --locked "$t" -- --test-threads=1 --nocapture || true
+          done
+      - name: The shader tests without them
         if: ${{ failure() }}
-        run: cargo test -p victory-shader --lib --locked -- --skip early_depth_stencil_skips_occluded_read_mark_pixel_shaders
+        run: cargo test -p victory-shader --lib --locked --no-fail-fast -- --skip early_depth_stencil_skips_occluded_read_mark_pixel_shaders --skip heap_direct_texture_reads_mark_their_heap_index
