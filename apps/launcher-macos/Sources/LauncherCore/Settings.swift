@@ -12,6 +12,8 @@ public struct LauncherSettings: Codable, Equatable, Sendable {
     /// A file present while the game runs (inside the lock), for other tools to pause on; empty
     /// for none.
     public var busyMarker: String = ""
+    /// The folder of the recompiled title (arm64); empty for none. Only checked, not run yet.
+    public var arm64Folder: String = ""
 
     public init() {}
 
@@ -24,6 +26,7 @@ public struct LauncherSettings: Codable, Equatable, Sendable {
         overrides = (try? c.decodeIfPresent(Overrides.self, forKey: .overrides)) ?? Overrides()
         lockFile = try c.decodeIfPresent(String.self, forKey: .lockFile) ?? ""
         busyMarker = try c.decodeIfPresent(String.self, forKey: .busyMarker) ?? ""
+        arm64Folder = try c.decodeIfPresent(String.self, forKey: .arm64Folder) ?? ""
     }
 
     public static let defaultsKey = "VIctoryLauncher.settings.v1"

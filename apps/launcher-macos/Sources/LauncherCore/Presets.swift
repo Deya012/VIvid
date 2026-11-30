@@ -97,7 +97,7 @@ public struct Overrides: Codable, Equatable, Sendable {
 /// One variable passed to the run, and where its value comes from.
 public struct EnvEntry: Equatable, Sendable, Identifiable {
     public enum Source: String, Sendable {
-        case base, preset, override
+        case base, preset, override, engine
     }
 
     public var key: String

@@ -17,8 +17,8 @@ command -v swift >/dev/null || { echo "swift not found: run  xcode-select --inst
 
 cd "$here"
 echo "Building ($config)…"
-swift build -c "$config" --product VIctoryLauncher
-swift build -c "$config" --product make-icon
+swift build ${JOBS:+-j "$JOBS"} -c "$config" --product VIctoryLauncher
+swift build ${JOBS:+-j "$JOBS"} -c "$config" --product make-icon
 bin="$(swift build -c "$config" --show-bin-path)"
 
 out="$here/build"

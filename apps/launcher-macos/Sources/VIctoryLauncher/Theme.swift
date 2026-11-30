@@ -1,3 +1,4 @@
+import LauncherArt
 import SwiftUI
 
 /// Colours, surfaces and controls of the launcher's dark theme.
@@ -32,105 +33,143 @@ enum Theme {
     static let danger = LinearGradient(colors: [hex(0xF43F5E), hex(0xB91C1C)], startPoint: .leading, endPoint: .trailing)
 }
 
-// MARK: - Backdrop
+// MARK: - Scene
 
-/// The window's background: a slow aurora over a perspective floor, drawn with paths.
-/// It holds still while a game or a build runs, and while the window is in the background.
+/// The window's background: a sun setting over the sea, drawn with paths. It holds still while a
+/// game or a build runs, and while the window is in the background.
 struct Backdrop: View {
     var paused: Bool
+    /// Behind a page of text: the scene recedes.
+    var dimmed: Bool
     @Environment(\.controlActiveState) private var activeState
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused || activeState == .inactive)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 20, paused: paused || activeState == .inactive)) { timeline in
             Canvas { context, size in
                 Self.draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
             }
         }
+        .overlay(Theme.ink.opacity(dimmed ? 0.975 : 0))
         .ignoresSafeArea()
     }
 
     static func draw(in context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
-        let rect = CGRect(origin: .zero, size: size)
-        let w = size.width, h = size.height
-        context.fill(Path(rect), with: .linearGradient(
-            Gradient(colors: [Theme.night, Theme.ink]), startPoint: .zero, endPoint: CGPoint(x: 0, y: h)))
-
-        // Aurora: three soft lights drifting slowly.
-        let t = time * 0.045
-        let lights: [(Color, CGPoint, CGFloat)] = [
-            (Theme.pink.opacity(0.22), CGPoint(x: w * (0.30 + 0.10 * sin(t)), y: h * (0.18 + 0.06 * cos(t * 1.3))), w * 0.55),
-            (Theme.violet.opacity(0.24), CGPoint(x: w * (0.74 + 0.08 * cos(t * 0.8)), y: h * (0.12 + 0.05 * sin(t * 1.1))), w * 0.50),
-            (Theme.orange.opacity(0.16), CGPoint(x: w * (0.52 + 0.12 * sin(t * 0.6 + 2)), y: h * 0.52), w * 0.42),
-        ]
-        for (color, center, radius) in lights {
-            context.fill(Path(rect), with: .radialGradient(
-                Gradient(colors: [color, color.opacity(0)]), center: center, startRadius: 0, endRadius: radius))
+        let w = size.width, h = size.height, horizon = (h * 0.47).rounded()
+        func vertical(_ rect: CGRect, _ stops: [Gradient.Stop]) {
+            context.fill(Path(rect), with: .linearGradient(Gradient(stops: stops),
+                startPoint: CGPoint(x: 0, y: rect.minY), endPoint: CGPoint(x: 0, y: rect.maxY)))
         }
-
-        // A perspective floor under a glowing horizon.
-        let horizon = h * 0.62
-        let vanishing = CGPoint(x: w * 0.5, y: horizon)
-        var floor = context
-        floor.clip(to: Path(CGRect(x: 0, y: horizon, width: w, height: h - horizon)))
-        let rows = 14
-        let phase = (time * 0.06).truncatingRemainder(dividingBy: 1)
-        for i in 0..<rows {
-            let depth = (Double(i) + phase) / Double(rows)
-            let y = horizon + (h - horizon) * depth * depth
-            var line = Path()
-            line.move(to: CGPoint(x: 0, y: y))
-            line.addLine(to: CGPoint(x: w, y: y))
-            floor.stroke(line, with: .color(Theme.pink.opacity(0.03 + 0.11 * depth)), lineWidth: 1)
+        // Sky.
+        vertical(CGRect(x: 0, y: 0, width: w, height: horizon), [
+            .init(color: Theme.hex(0x140A2B), location: 0), .init(color: Theme.hex(0x3A1466), location: 0.38),
+            .init(color: Theme.hex(0x8E2280), location: 0.70), .init(color: Theme.hex(0xE8487A), location: 0.90),
+            .init(color: Theme.hex(0xFF8A52), location: 1),
+        ])
+        // Stars, fixed, in the dark of the sky.
+        for k in 0..<60 {
+            let x = CGFloat((k * 7919) % 1000) / 1000 * w, y = CGFloat((k * 4733) % 1000) / 1000 * horizon * 0.5
+            let a = 0.15 + 0.35 * abs(sin(time * 0.5 + Double(k)))
+            context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: 1.5, height: 1.5)), with: .color(.white.opacity(a)))
         }
-        for i in -12...12 {
-            var line = Path()
-            line.move(to: vanishing)
-            line.addLine(to: CGPoint(x: w * 0.5 + CGFloat(i) * w * 0.16, y: h))
-            floor.stroke(line, with: .linearGradient(
-                Gradient(colors: [Theme.violet.opacity(0), Theme.magenta.opacity(0.14)]),
-                startPoint: vanishing, endPoint: CGPoint(x: vanishing.x, y: h)), lineWidth: 1)
+        // Sun: its lower part cut by bands that widen towards the sea.
+        let r = min(h * 0.235, w * 0.17), sun = CGPoint(x: w * 0.745, y: horizon - r * 0.46)
+        context.fill(Path(CGRect(x: 0, y: 0, width: w, height: horizon)), with: .radialGradient(
+            Gradient(colors: [Theme.hex(0xFF9A5A, 0.55), Theme.hex(0xFF3F8E, 0)]), center: sun, startRadius: r * 0.7, endRadius: r * 2.6))
+        var disc = context
+        disc.clip(to: Path(CGRect(x: 0, y: 0, width: w, height: horizon)))
+        var bands = Path()
+        var y = sun.y - r
+        bands.addRect(CGRect(x: sun.x - r, y: y, width: 2 * r, height: r * 0.98))
+        y += r * 0.98
+        for k in 0..<7 {
+            let gap = r * (0.018 + 0.012 * CGFloat(k))
+            bands.addRect(CGRect(x: sun.x - r, y: y + gap, width: 2 * r, height: r * 0.115))
+            y += gap + r * 0.115
         }
-        context.fill(Path(CGRect(x: 0, y: horizon - 40, width: w, height: 80)), with: .linearGradient(
-            Gradient(colors: [Theme.orange.opacity(0), Theme.pink.opacity(0.14), Theme.violet.opacity(0)]),
-            startPoint: CGPoint(x: 0, y: horizon - 40), endPoint: CGPoint(x: 0, y: horizon + 40)))
-        var horizonLine = Path()
-        horizonLine.move(to: CGPoint(x: 0, y: horizon))
-        horizonLine.addLine(to: CGPoint(x: w, y: horizon))
-        context.stroke(horizonLine, with: .linearGradient(
-            Gradient(colors: [Theme.orange.opacity(0), Theme.orange.opacity(0.5), Theme.pink.opacity(0.55), Theme.violet.opacity(0.5), Theme.violet.opacity(0)]),
-            startPoint: CGPoint(x: 0, y: horizon), endPoint: CGPoint(x: w, y: horizon)), lineWidth: 1)
+        disc.clip(to: bands)
+        disc.fill(Path(ellipseIn: CGRect(x: sun.x - r, y: sun.y - r, width: 2 * r, height: 2 * r)), with: .linearGradient(
+            Gradient(colors: [Theme.hex(0xFFE08A), Theme.hex(0xFF9A4D), Theme.hex(0xFF4D86)]),
+            startPoint: CGPoint(x: sun.x, y: sun.y - r), endPoint: CGPoint(x: sun.x, y: sun.y + r * 0.6)))
+        // Sea, and the sun's path on it.
+        vertical(CGRect(x: 0, y: horizon, width: w, height: h - horizon), [
+            .init(color: Theme.hex(0x7A2272), location: 0), .init(color: Theme.hex(0x2A1150), location: 0.32),
+            .init(color: Theme.ink, location: 0.85), .init(color: Theme.ink, location: 1),
+        ])
+        for k in 0..<26 {
+            let d = CGFloat(k) / 26, yy = horizon + 4 + (h - horizon) * 0.34 * d * d
+            let half = r * (0.92 - 0.35 * d) * (0.55 + 0.45 * abs(sin(time * 0.6 + Double(k) * 1.7)))
+            let shift = CGFloat(sin(time * 0.35 + Double(k) * 2.3)) * 14 * d
+            context.fill(Path(roundedRect: CGRect(x: sun.x - half + shift, y: yy, width: 2 * half, height: 1.5 + 3 * d), cornerRadius: 2),
+                         with: .color(Theme.hex(0xFF8A6A, 0.50 * (1 - d))))
+        }
+        context.fill(Path(CGRect(x: 0, y: horizon - 1, width: w, height: 1.5)), with: .color(Theme.hex(0xFFC28A, 0.55)))
+        // The side the text is on stays dark.
+        context.fill(Path(CGRect(x: 0, y: 0, width: w, height: h)), with: .linearGradient(
+            Gradient(stops: [.init(color: Theme.ink.opacity(0.78), location: 0), .init(color: Theme.ink.opacity(0.50), location: 0.26),
+                             .init(color: Theme.ink.opacity(0), location: 0.50)]),
+            startPoint: .zero, endPoint: CGPoint(x: w, y: 0)))
+    }
+}
 
-        // Vignette.
-        context.fill(Path(rect), with: .radialGradient(
-            Gradient(colors: [.clear, Theme.ink.opacity(0.65)]), center: CGPoint(x: w / 2, y: h * 0.45),
-            startRadius: min(w, h) * 0.35, endRadius: max(w, h) * 0.85))
+// MARK: - Mark
+
+private struct Mark: Shape {
+    func path(in rect: CGRect) -> Path { Path(LauncherMark.path(in: rect)) }
+}
+
+/// The launcher's tile, drawn to the edge of its frame at any size.
+struct LogoTile: View {
+    var size: CGFloat
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.235, style: .continuous)
+            .fill(LinearGradient(stops: [
+                .init(color: Theme.hex(0x6D28D9), location: 0), .init(color: Theme.hex(0xE0338F), location: 0.45),
+                .init(color: Theme.hex(0xFF6B4A), location: 0.78), .init(color: Theme.hex(0xFFB34D), location: 1),
+            ], startPoint: .top, endPoint: .bottom))
+            .overlay {
+                Mark()
+                    .fill(.white)
+                    .frame(width: size * 0.60, height: size * 0.60 * LauncherMark.aspect)
+                    .offset(y: size * 0.024)
+            }
+            .frame(width: size, height: size)
+    }
+}
+
+/// A symbol in a square box: every one the same size and centred, whatever its own shape.
+struct Glyph: View {
+    let symbol: String
+    var box: CGFloat
+
+    var body: some View {
+        Image(systemName: symbol)
+            .resizable()
+            .scaledToFit()
+            .fontWeight(.semibold)
+            .frame(width: box, height: box)
     }
 }
 
 // MARK: - Surfaces
 
+/// A solid panel: readable over the scene, no glow. The selected one is outlined.
 struct GlassModifier: ViewModifier {
-    var radius: CGFloat = 18
+    var radius: CGFloat = 14
     var highlighted = false
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
-            .background(shape.fill(.ultraThinMaterial).opacity(0.55))
-            .background(shape.fill(Color.white.opacity(highlighted ? 0.07 : 0.035)))
-            .overlay(shape.strokeBorder(
-                highlighted
-                    ? AnyShapeStyle(Theme.accent)
-                    : AnyShapeStyle(LinearGradient(colors: [Color.white.opacity(0.16), Color.white.opacity(0.04)],
-                                                   startPoint: .top, endPoint: .bottom)),
-                lineWidth: highlighted ? 1.5 : 1))
+            .background(shape.fill(Theme.hex(highlighted ? 0x2A1640 : 0x150D24, highlighted ? 0.94 : 0.88)))
+            .overlay(shape.strokeBorder(highlighted ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.white.opacity(0.09)),
+                                        lineWidth: highlighted ? 2 : 1))
             .clipShape(shape)
-            .shadow(color: highlighted ? Theme.glow.opacity(0.28) : .black.opacity(0.25), radius: highlighted ? 18 : 10, y: 6)
     }
 }
 
 extension View {
-    func glass(radius: CGFloat = 18, highlighted: Bool = false) -> some View {
+    func glass(radius: CGFloat = 14, highlighted: Bool = false) -> some View {
         modifier(GlassModifier(radius: radius, highlighted: highlighted))
     }
 }
@@ -228,20 +267,19 @@ struct PageHeader: View {
     }
 }
 
-/// A round badge with a symbol, lit with the accent or a status colour.
+/// A symbol on a tinted rounded square.
 struct SymbolBadge: View {
     let symbol: String
     var color: Color?
     var size: CGFloat = 36
 
     var body: some View {
-        ZStack {
-            Circle().fill(color.map { AnyShapeStyle($0.opacity(0.16)) } ?? AnyShapeStyle(Theme.accent.opacity(0.18)))
-            Circle().strokeBorder(color.map { AnyShapeStyle($0.opacity(0.35)) } ?? AnyShapeStyle(Theme.accent.opacity(0.5)), lineWidth: 1)
-            Image(systemName: symbol)
-                .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(Theme.accent))
-        }
-        .frame(width: size, height: size)
+        RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            .fill(color.map { AnyShapeStyle($0.opacity(0.16)) } ?? AnyShapeStyle(Theme.accent.opacity(0.22)))
+            .overlay {
+                Glyph(symbol: symbol, box: size * 0.48)
+                    .foregroundStyle(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(Theme.accent))
+            }
+            .frame(width: size, height: size)
     }
 }

@@ -18,10 +18,10 @@ private struct PageScaffold<Content: View, Accessory: View>: View {
                 }
                 content
             }
-            .padding(.horizontal, 36)
-            .padding(.top, 44)
+            .padding(.horizontal, 40)
+            .padding(.top, 52)
             .padding(.bottom, 28)
-            .frame(maxWidth: 980, alignment: .leading)
+            .frame(maxWidth: 1040, alignment: .leading)
         }
         .scrollIndicators(.never)
     }
@@ -120,7 +120,7 @@ private struct CheckCard: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
-        .glass(radius: 16)
+        .glass()
     }
 
     @ViewBuilder private var status: some View {
@@ -180,7 +180,7 @@ struct ControlsPage: View {
                     ButtonRow(keys: ["Tab"], pad: "☰", action: "Menu")
                 }
                 .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .glass()
                 VStack(alignment: .leading, spacing: 14) {
                     Eyebrow("Controllers")
@@ -193,9 +193,10 @@ struct ControlsPage: View {
                     }
                 }
                 .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .glass()
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -352,19 +353,18 @@ private struct OverridesCard: View {
                     }
                 }
                 row("Full scenery", "VICTORY_POOL_WINDOWS_LOOK=1") {
-                    Toggle("", isOn: overrides.fullScenery)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .tint(Theme.pink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                GridRow {
-                    Color.clear.frame(width: 1, height: 1)
-                    Text("Experimental. Brings back missing buildings and scenery.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(width: 260, alignment: .leading)
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: overrides.fullScenery)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .tint(Theme.pink)
+                        Text("Experimental")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize()
+                        Spacer(minLength: 0)
+                    }
                 }
             }
         }
@@ -399,6 +399,7 @@ private struct EnvironmentCard: View {
                 Legend(color: Theme.faint, text: "base")
                 Legend(color: Theme.pink, text: "preset")
                 Legend(color: Theme.amber, text: "override")
+                if model.engine == .arm64 { Legend(color: Theme.green, text: "engine") }
                 Spacer()
                 Button { model.playCommand.map(model.copy) } label: { Label("Copy Command", systemImage: "terminal") }
                     .buttonStyle(GlassButtonStyle(compact: true))
@@ -432,6 +433,7 @@ private struct EnvironmentCard: View {
         case .base: Theme.faint
         case .preset: Theme.pink
         case .override: Theme.amber
+        case .engine: Theme.green
         }
     }
 
@@ -538,8 +540,44 @@ struct SettingsPage: View {
             .padding(20)
             .glass()
 
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 14) {
+                    SymbolBadge(symbol: "cpu", color: Theme.faint, size: 40)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("arm64, the main path").font(.system(size: 14, weight: .bold))
+                            Chip(text: "Not published yet", color: Theme.amber)
+                        }
+                        Text("Chosen automatically when its library is valid for the current output. Until it is published, runs use Rosetta, which is no longer maintained.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(model.arm64Status)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Chip(text: "Now: " + model.engine.label, color: model.engine == .arm64 ? Theme.green : Theme.amber)
+                }
+                HStack(spacing: 10) {
+                    TextField("No recompiled title", text: $model.settings.arm64Folder)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                    Button("Choose") { model.chooseArm64Folder() }
+                        .buttonStyle(GlassButtonStyle(compact: true))
+                    Button("Clear") { model.settings.arm64Folder = "" }
+                        .buttonStyle(GlassButtonStyle(compact: true))
+                        .disabled(model.settings.arm64Folder.isEmpty)
+                }
+                .padding(.leading, 54)
+                .disabled(model.run.phase.isActive)
+            }
+            .padding(20)
+            .glass()
+
             HStack(spacing: 14) {
-                AppIcon.image.resizable().frame(width: 40, height: 40)
+                LogoTile(size: 40)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("VIctory Launcher \(Self.version)").font(.system(size: 14, weight: .bold))
                     Text("Unofficial. Needs your own copy of the game. GPL-3.0-or-later.")

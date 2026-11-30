@@ -7,7 +7,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            Backdrop(paused: model.run.phase.isActive || model.task?.running == true)
+            Backdrop(paused: model.run.phase.isActive || model.task?.running == true, dimmed: model.page != .play)
             HStack(spacing: 0) {
                 NavRail()
                 VStack(spacing: 0) {
@@ -31,30 +31,23 @@ struct ContentView: View {
     }
 }
 
-enum AppIcon {
-    static let image: Image = LauncherIcon.image(pixels: 256).map { Image(decorative: $0, scale: 2) } ?? Image(systemName: "app")
-}
-
 // MARK: - Navigation rail
 
 private struct NavRail: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(spacing: 6) {
-            AppIcon.image
-                .resizable()
-                .frame(width: 40, height: 40)
-                .shadow(color: Theme.glow.opacity(0.4), radius: 12)
-                .padding(.top, 44)
-                .padding(.bottom, 18)
+        VStack(spacing: 4) {
+            LogoTile(size: 44)
+                .padding(.top, 46)
+                .padding(.bottom, 22)
             ForEach(AppModel.Page.allCases) { page in
                 RailItem(page: page, selected: model.page == page, badge: badge(for: page))
             }
             Spacer()
         }
-        .frame(width: 84)
-        .background(Color.black.opacity(0.28))
+        .frame(width: 88)
+        .background(Theme.hex(0x0B0714))
         .overlay(alignment: .trailing) { Rectangle().fill(Theme.hairline).frame(width: 1) }
         .ignoresSafeArea()
     }
@@ -75,26 +68,21 @@ private struct RailItem: View {
 
     var body: some View {
         Button { model.page = page } label: {
-            VStack(spacing: 5) {
-                Image(systemName: page.symbol)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(selected ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.muted))
+            VStack(spacing: 6) {
+                Glyph(symbol: page.symbol, box: 19)
+                    .foregroundStyle(selected ? Theme.text : Theme.muted)
                     .overlay(alignment: .topTrailing) {
-                        if let badge {
-                            Circle().fill(badge).frame(width: 7, height: 7).offset(x: 5, y: -3)
-                        }
+                        if let badge { Circle().fill(badge).frame(width: 7, height: 7).offset(x: 5, y: -3) }
                     }
                 Text(page.rawValue)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(selected ? Theme.text : Theme.faint)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(selected ? Theme.text : Theme.muted)
             }
-            .frame(width: 66, height: 56)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(selected ? 0.08 : 0)))
-            .overlay(alignment: .leading) {
-                if selected {
-                    Capsule().fill(Theme.accent).frame(width: 3, height: 24).offset(x: -9)
-                }
-            }
+            .frame(width: 72, height: 58)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? AnyShapeStyle(Theme.accent.opacity(0.85)) : AnyShapeStyle(Color.clear))
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -232,87 +220,80 @@ struct PlayPage: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            HStack(alignment: .center, spacing: 28) {
-                Hero()
-                Spacer(minLength: 0)
-                GameCard().frame(width: 360)
-            }
-            PresetPicker()
+        VStack(alignment: .leading, spacing: 0) {
+            Hero(compact: model.consoleExpanded)
+            Spacer(minLength: 20)
+            GameRow().padding(.bottom, 14)
+            PresetPicker().padding(.bottom, 14)
             Console()
         }
-        .padding(.horizontal, 36)
-        .padding(.top, 44)
-        .padding(.bottom, 22)
+        .padding(.horizontal, 40)
+        .padding(.top, 52)
+        .padding(.bottom, 20)
     }
 }
 
 private struct Hero: View {
+    /// The console is open: less room for the scene.
+    var compact: Bool
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("LAUNCHER")
-                .font(.system(size: 12, weight: .heavy))
-                .tracking(5)
-                .foregroundStyle(Theme.accent)
-            (Text("VI").foregroundStyle(Theme.logo)
-                + Text("ctory").foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.8)], startPoint: .top, endPoint: .bottom)))
-                .font(.system(size: 56, weight: .black))
-                .tracking(-1.5)
-                .shadow(color: Theme.pink.opacity(0.35), radius: 24, y: 8)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: compact ? 0 : 1) {
+                Text("VI").foregroundStyle(Theme.logo)
+                Text("ctory").foregroundStyle(.white)
+            }
+            .font(.system(size: compact ? 60 : 84, weight: .black))
+            .tracking(compact ? -1 : -1.5)
+            .fixedSize()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("VIctory")
             Text("Native macOS port for Apple Silicon")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Theme.muted)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.82))
+                .padding(.leading, 4)
         }
     }
 }
 
-private struct GameCard: View {
+private struct GameRow: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        Group {
+        HStack(spacing: 14) {
+            SymbolBadge(symbol: model.gameFolder == nil ? "folder.badge.plus" : "internaldrive.fill", size: 40)
             if let folder = model.gameFolder {
-                HStack(spacing: 14) {
-                    SymbolBadge(symbol: "externaldrive.fill", size: 44)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Eyebrow("Game folder")
-                        Text(folder.lastPathComponent)
-                            .font(.system(size: 14, weight: .bold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        HStack(spacing: 6) {
-                            if let version = model.gameVersion {
-                                Chip(text: "v\(version)", color: Theme.pink)
-                            } else {
-                                Chip(text: "Version unknown", color: Theme.amber)
-                            }
-                            Chip(text: "Series S mode")
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    Button("Change") { model.chooseGameFolder() }
-                        .buttonStyle(GlassButtonStyle(compact: true))
-                        .disabled(model.run.phase.isActive)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(folder.lastPathComponent).font(.system(size: 14, weight: .bold)).lineLimit(1).truncationMode(.middle)
+                    Text(folder.deletingLastPathComponent().path)
+                        .font(.system(size: 11.5)).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
                 }
                 .help(folder.path)
-            } else {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        SymbolBadge(symbol: "folder.badge.plus", size: 44)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Add your game").font(.system(size: 15, weight: .bold))
-                            Text("The folder of your own dump with \(GameFolder.executableName).")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Theme.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                Spacer(minLength: 12)
+                HStack(spacing: 6) {
+                    if let version = model.gameVersion {
+                        Chip(text: "v\(version)", color: Theme.green, icon: "checkmark")
+                    } else {
+                        Chip(text: "Version unknown", color: Theme.amber)
                     }
-                    Button { model.chooseGameFolder() } label: { Label("Choose Folder", systemImage: "folder") }
-                        .buttonStyle(GlowButtonStyle(height: 34))
+                    Chip(text: "Series S mode")
+                    Chip(text: model.engine.label, color: model.engine == .arm64 ? Theme.green : Theme.amber)
                 }
+                .fixedSize()
+                Button("Change") { model.chooseGameFolder() }
+                    .buttonStyle(GlassButtonStyle(compact: true))
+                    .disabled(model.run.phase.isActive)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Add your game").font(.system(size: 14, weight: .bold))
+                    Text("The folder of your own dump with \(GameFolder.executableName).").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 12)
+                Button { model.chooseGameFolder() } label: { Text("Choose Folder") }
+                    .buttonStyle(GlowButtonStyle(height: 34))
             }
         }
-        .padding(16)
+        .padding(14)
         .glass(highlighted: model.gameFolder == nil)
     }
 }
@@ -321,23 +302,24 @@ private struct PresetPicker: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Eyebrow("Preset")
-                Spacer()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ForEach(Preset.allCases) { PresetCard(preset: $0) }
+            }
+            if !model.consoleExpanded || !model.settings.overrides.isEmpty { HStack(spacing: 10) {
+                Text(model.preset.summary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
                 if !model.settings.overrides.isEmpty {
                     Button { model.page = .advanced } label: {
-                        Chip(text: "Advanced overrides on", color: Theme.amber, icon: "slider.horizontal.3")
+                        Chip(text: "Overrides on", color: Theme.amber, icon: "slider.horizontal.3")
                     }
                     .buttonStyle(.plain)
                 }
-            }
-            HStack(spacing: 14) {
-                ForEach(Preset.allCases) { PresetCard(preset: $0) }
-            }
-            Text(model.preset.summary)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.muted)
+            } }
         }
         .disabled(model.run.phase.isActive)
     }
@@ -355,64 +337,38 @@ private struct PresetCard: View {
         }
     }
 
-    private var detailLevel: Int {
-        switch preset {
-        case .performance: 1
-        case .normal: 2
-        case .quality: 3
-        }
-    }
-
     var body: some View {
         let selected = model.preset == preset
         let reason = preset.unavailableReason(ramGB: model.mac.ramGB)
-        Button { withAnimation(.easeOut(duration: 0.15)) { model.settings.preset = preset } } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    SymbolBadge(symbol: symbol, color: reason != nil ? Theme.faint : nil, size: 34)
-                    Spacer()
-                    if reason != nil {
-                        Image(systemName: "lock.fill").foregroundStyle(Theme.faint)
-                    } else if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 17))
-                            .foregroundStyle(Theme.accent)
-                    }
-                }
+        Button { model.settings.preset = preset } label: {
+            HStack(spacing: 12) {
+                SymbolBadge(symbol: reason == nil ? symbol : "lock.fill", color: reason == nil ? nil : Theme.muted, size: 40)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(preset.title).font(.system(size: 17, weight: .bold))
-                    Text(preset.settingsLine)
-                        .font(.system(size: 11))
+                    HStack(spacing: 8) {
+                        Text(preset.title).font(.system(size: 15, weight: .bold))
+                        if Arm64.confirmed, !Arm64.supports(preset) {
+                            Chip(text: "Rosetta only", color: Theme.amber)
+                        } else if reason == nil, preset == .normal {
+                            Chip(text: "Validated", color: Theme.green)
+                        }
+                    }
+                    Text(reason == nil ? preset.settingsLine : "Needs \(Preset.qualityMinimumRAMGB) GB of memory")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
-                HStack(spacing: 8) {
-                    Text("DETAIL").font(.system(size: 9, weight: .bold)).tracking(1).foregroundStyle(Theme.faint)
-                    HStack(spacing: 3) {
-                        ForEach(1...3, id: \.self) { i in
-                            Capsule()
-                                .fill(i <= detailLevel ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.white.opacity(0.12)))
-                                .frame(width: 22, height: 4)
-                        }
-                    }
-                    Spacer()
-                    if reason != nil {
-                        Chip(text: "Needs \(Preset.qualityMinimumRAMGB) GB", color: Theme.amber)
-                    } else if preset == .normal {
-                        Chip(text: "Validated", color: Theme.green, icon: "checkmark")
-                    }
-                }
-                .frame(height: 20)
+                Spacer(minLength: 0)
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .glass(radius: 16, highlighted: selected)
+            .opacity(reason == nil ? 1 : 0.55)
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 70, alignment: .leading)
+            .glass(highlighted: selected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(reason != nil)
-        .opacity(reason != nil ? 0.55 : 1)
+        .allowsHitTesting(reason == nil)
+        .accessibilityHint(reason ?? "")
         .help(reason ?? preset.summary)
     }
 }
@@ -433,13 +389,15 @@ private struct Console: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                Picker("", selection: $model.shownLog) {
-                    ForEach(AppModel.LogKind.allCases) { Text($0.rawValue).tag($0) }
+                if model.consoleExpanded {
+                    Picker("", selection: $model.shownLog) {
+                        ForEach(AppModel.LogKind.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .controlSize(.small)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .controlSize(.small)
                 Spacer()
                 if let task = model.task { TaskStatus(task: task) }
             }
@@ -457,8 +415,8 @@ private struct Console: View {
                 .background(Color.black.opacity(0.25))
             }
         }
-        .frame(maxHeight: model.consoleExpanded ? .infinity : 44, alignment: .top)
-        .glass(radius: 16)
+        .frame(height: model.consoleExpanded ? 220 : 44, alignment: .top)
+        .glass()
     }
 }
 

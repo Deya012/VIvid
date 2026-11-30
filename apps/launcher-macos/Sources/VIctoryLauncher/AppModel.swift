@@ -10,6 +10,7 @@ final class AppModel: ObservableObject {
             guard settings != oldValue else { return }
             settings.save()
             if settings.gameFolder != oldValue.gameFolder { readGameVersion() }
+            checkArm64()
             if settings.repositoryFolder != oldValue.repositoryFolder {
                 locateRepository()
                 refreshChecks()
@@ -24,10 +25,15 @@ final class AppModel: ObservableObject {
     @Published private(set) var run = RunLog()
     @Published private(set) var task: TaskState?
     @Published var shownLog: LogKind = .game
+    @Published private(set) var arm64Status = "No library chosen."
+    @Published private(set) var arm64Valid = false
+    private var arm64Generation = 0
+
+    var engine: Engine { Arm64.engine(libraryValid: arm64Valid) }
     /// View state lives here: SwiftUI's @State is a macro whose plugin ships with Xcode only,
     /// and this app builds with the Command Line Tools.
     @Published var page: Page = .play
-    @Published var consoleExpanded = true
+    @Published var consoleExpanded = false
 
     enum Page: String, CaseIterable, Identifiable {
         case play = "Play"
@@ -38,11 +44,11 @@ final class AppModel: ObservableObject {
         var id: String { rawValue }
         var symbol: String {
             switch self {
-            case .play: "play.fill"
-            case .system: "checkmark.shield"
-            case .controls: "keyboard"
+            case .play: "gamecontroller.fill"
+            case .system: "checkmark.shield.fill"
+            case .controls: "keyboard.fill"
             case .advanced: "slider.horizontal.3"
-            case .settings: "gearshape"
+            case .settings: "gearshape.fill"
             }
         }
     }
@@ -103,8 +109,15 @@ final class AppModel: ObservableObject {
 
     var preset: Preset { settings.preset.effective(ramGB: mac.ramGB) }
 
-    var environment: LaunchEnvironment {
+    /// The run's variables, whatever runs the title's code.
+    private var baseEnvironment: LaunchEnvironment {
         EnvironmentBuilder.build(preset: preset, overrides: settings.overrides, gameVersion: gameVersion)
+    }
+
+    var environment: LaunchEnvironment {
+        let folder = URL(fileURLWithPath: settings.arm64Folder)
+        guard engine == .arm64, let manifest = Arm64.manifest(in: folder) else { return baseEnvironment }
+        return Arm64.environment(baseEnvironment, folder: folder, manifest: manifest)
     }
 
     var playCommand: String? {
@@ -118,7 +131,7 @@ final class AppModel: ObservableObject {
         var reasons: [String] = []
         if gameFolder == nil { reasons.append("Choose the game folder.") }
         if repository == nil { reasons.append("Choose the port checkout in Settings.") }
-        for check in checks where check.blocksPlay {
+        for check in checks where check.blocksPlay && !(engine == .arm64 && (check.id == .rosetta || check.id == .victory)) {
             reasons.append(check.status == .checking ? "Checking \(check.title)…" : "\(check.title) is missing: see System.")
         }
         if task?.running == true { reasons.append("Wait for \(task!.kind.title.lowercased()) to finish.") }
@@ -172,6 +185,38 @@ final class AppModel: ObservableObject {
             return
         }
         settings.repositoryFolder = found.path
+    }
+
+    func chooseArm64Folder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose the Recompiled Title's Folder"
+        panel.prompt = "Choose"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        settings.arm64Folder = url.path
+    }
+
+    /// Checks the recompiled title in the background (it hashes the game's executable).
+    private func checkArm64() {
+        arm64Generation += 1
+        let generation = arm64Generation
+        arm64Valid = false
+        guard !settings.arm64Folder.isEmpty, let gameFolder, let repository else {
+            arm64Status = "No library chosen."
+            return
+        }
+        arm64Status = "Checking…"
+        let folder = URL(fileURLWithPath: settings.arm64Folder), version = gameVersion, environment = baseEnvironment
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let problem = Arm64.problem(folder: folder, gameFolder: gameFolder, gameVersion: version,
+                                        repository: repository, environment: environment)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.arm64Generation else { return }
+                self.arm64Valid = problem == nil
+                self.arm64Status = problem ?? (Arm64.confirmed ? "Library valid: runs use arm64." : "Library valid. Not published yet: runs still use Rosetta.")
+            }
+        }
     }
 
     func chooseBusyMarker() {
@@ -229,6 +274,7 @@ final class AppModel: ObservableObject {
 
     /// Runs every check again; `quietly` keeps the current results on screen until new ones arrive.
     func refreshChecks(quietly: Bool = false) {
+        checkArm64()
         checkGeneration += 1
         let generation = checkGeneration
         if !quietly { checks = Check.Kind.allCases.map(Check.pending) }
@@ -256,6 +302,16 @@ final class AppModel: ObservableObject {
 
     func play() {
         guard canPlay, let repository, let gameFolder else { return }
+        // The library was valid when last checked: it must still be, or the run would be another's.
+        if engine == .arm64, let problem = Arm64.problem(
+            folder: URL(fileURLWithPath: settings.arm64Folder), gameFolder: gameFolder, gameVersion: gameVersion,
+            repository: repository, environment: baseEnvironment
+        ) {
+            gameLog.append("arm64: \(problem) Press Play again to run with Rosetta.")
+            consoleExpanded = true
+            checkArm64()
+            return
+        }
         let spec = Jobs.play(repository: repository, gameFolder: gameFolder, environment: environment,
                              lockFile: settings.lockFile, busyMarker: settings.busyMarker)
         let job = spec.makeJob()
@@ -265,6 +321,7 @@ final class AppModel: ObservableObject {
         gameLog.append("$ " + spec.display)
         run.start()
         shownLog = .game
+        consoleExpanded = true
         page = .play
         do {
             try job.start()

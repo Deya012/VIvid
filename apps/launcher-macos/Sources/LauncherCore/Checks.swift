@@ -106,7 +106,7 @@ public enum Checks {
     public static func rosetta() -> Check {
         let installed = Shell.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], timeout: 20).ok
         return installed
-            ? Check(.rosetta, "Rosetta 2", .ok, "Installed")
+            ? Check(.rosetta, "Rosetta 2", .ok, "Installed. Unmaintained path, used until arm64 is published.")
             : Check(.rosetta, "Rosetta 2", .missing, "Not installed. The game's x86-64 code runs under it.",
                     fixes: [.copyCommand("softwareupdate --install-rosetta --agree-to-license", label: "Copy Install Command")])
     }

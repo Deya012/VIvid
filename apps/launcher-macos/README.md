@@ -83,6 +83,17 @@ small shell inside the lock creates it and removes it once run-native.sh has exi
 that shell (and `lockf`), so the marker goes and the lock is freed only after the game. Build
 queues that watch the file can pause meanwhile. Empty by default.
 
+## arm64 and Rosetta
+
+arm64, the title recompiled for the Mac's processor, is the main path. Rosetta is no longer
+maintained and serves only until arm64 is published; every run uses it for now.
+
+The launcher already checks a recompiled title (Settings): its `victory-arm64.json` must match the
+game's version and executable, the arm64 binary, the library and the current output, with no
+`VICTORY_RENDER_SCALE` or `VICTORY_UPSCALER`. The game's DLLs are not covered. Once arm64 is
+confirmed, a valid library makes it the engine, else Rosetta; that choice is off
+(`Arm64.confirmed`) and no arm64 variable is passed to a run.
+
 ## Development
 
 ```bash
