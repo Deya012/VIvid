@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import LauncherCore
 
-/// The variables tools/macos/play-16gb.sh sets for every run, plus VICTORY_FOLLOW_CHANGED
-/// (validated on 29 November) and VICTORY_AMBIENT=0 (the stand-in washes the image out), as the
+/// The variables tools/macos/play-16gb.sh sets for every run, plus VICTORY_FOLLOW_CHANGED=0
+/// (the filter can miss a remap) and VICTORY_AMBIENT=0 (the stand-in washes the image out), as the
 /// presets must keep them.
 private let play16GBBase: [String: String] = [
     "VICTORY_POOL_WINDOWS": "1",
@@ -15,7 +15,7 @@ private let play16GBBase: [String: String] = [
     "VICTORY_PREWARM_TO_DISK": "1",
     "VICTORY_HOLD_BYTE": "1471b6330:1",
     "VICTORY_PEEK": "rdi+0,rdi+8,rdi+10,rdi+18,rdi+20,rdi+28",
-    "VICTORY_FOLLOW_CHANGED": "1",
+    "VICTORY_FOLLOW_CHANGED": "0",
     "VICTORY_AMBIENT": "0",
 ]
 

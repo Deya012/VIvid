@@ -45,7 +45,8 @@ Settings.
 
 Every run uses `--console series-s` and the base of `tools/macos/play-16gb.sh`, validated on an
 M4 with 16 GB (the prologue for 30 minutes with no out-of-memory error, about 2 fps), plus
-`VICTORY_FOLLOW_CHANGED=1` (about 30 ms less CPU time a frame) and `VICTORY_AMBIENT=0` (the
+`VICTORY_FOLLOW_CHANGED=0` (the filter on changed mappings can miss a remap and leave a stale
+view) and `VICTORY_AMBIENT=0` (the
 host's ambient stand-in lights far too many textures for now and washes the image out):
 
 ```
@@ -53,7 +54,7 @@ VICTORY_POOL_WINDOWS=1 VICTORY_POOL_WINDOWS_LOOK=0 VICTORY_POOL_WINDOW_MIB=16
 VICTORY_METAL_RESIDENCY_SETS=heap VICTORY_METAL_TEXTURE_BUDGET_MB=4348
 VICTORY_TEXTURE_DROP_TOP_MIP=3 VICTORY_PREWARM_TO_DISK=1
 VICTORY_HOLD_BYTE=1471b6330:1 VICTORY_PEEK=rdi+0,rdi+8,rdi+10,rdi+18,rdi+20,rdi+28
-VICTORY_FOLLOW_CHANGED=1 VICTORY_AMBIENT=0
+VICTORY_FOLLOW_CHANGED=0 VICTORY_AMBIENT=0
 ```
 
 | Preset | Adds | Status |
@@ -67,8 +68,8 @@ when `MicrosoftGame.config` says 1.0.2.1 (Advanced can force it on or off).
 
 **Advanced** overrides the output size, texture cap, render scale, `VICTORY_AMBIENT` (off by
 default; a level, or the host's default), the hold byte and **Full scenery**
-(`VICTORY_POOL_WINDOWS_LOOK=1` instead of 0: buildings and scenery come back, but the world loads
-about twice as slowly and takes about 2 GB more; experimental, off by default), shows the resulting variables and copies the same run as a Terminal
+(`VICTORY_POOL_WINDOWS_LOOK=1` instead of 0: missing buildings and scenery come back;
+experimental, off by default), shows the resulting variables and copies the same run as a Terminal
 command.
 
 ## Sharing a Mac

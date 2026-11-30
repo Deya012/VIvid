@@ -32,7 +32,7 @@ public enum Preset: String, CaseIterable, Codable, Sendable, Identifiable {
     public var summary: String {
         switch self {
         case .performance: "Half-resolution rendering. Softer image, less GPU work. Not yet measured."
-        case .normal: "The settings of play-16gb.sh, plus VICTORY_FOLLOW_CHANGED. Validated on an M4 with 16 GB: 30 minutes in the prologue, about 2 fps."
+        case .normal: "The settings of play-16gb.sh. Validated on an M4 with 16 GB: 30 minutes in the prologue, about 2 fps."
         case .quality: "Needs 24 GB or more. Not yet validated."
         }
     }
@@ -75,8 +75,7 @@ public struct Overrides: Codable, Equatable, Sendable {
     /// forces it, `.value(false)` or `.unset` leaves it out.
     public var holdByte: Setting<Bool> = .preset
     /// `VICTORY_POOL_WINDOWS_LOOK=1` instead of 0: buildings and scenery come back (with 0 the
-    /// GPU reads zeros for data it reads by address), but the world loads about twice as slowly
-    /// and takes about 2 GB more. Experimental, off by default.
+    /// GPU reads zeros for data it reads by address). Experimental, off by default.
     public var fullScenery = false
 
     public init() {}
@@ -152,7 +151,7 @@ public enum EnvironmentBuilder {
 
     /// The base every preset shares: `tools/macos/play-16gb.sh` (29 November 2026, M4 16 GB)
     /// without its texture cap and output size, which the presets set, plus
-    /// `VICTORY_FOLLOW_CHANGED=1` and `VICTORY_AMBIENT=0`.
+    /// `VICTORY_FOLLOW_CHANGED=0` and `VICTORY_AMBIENT=0`.
     public static let base: [(String, String)] = [
         // Only the 16 MiB slices of title memory the GPU uses are wired for it.
         ("VICTORY_POOL_WINDOWS", "1"),
@@ -168,9 +167,9 @@ public enum EnvironmentBuilder {
         holdByte,
         // If the title faults, the log keeps the object it was given and the call chain.
         ("VICTORY_PEEK", "rdi+0,rdi+8,rdi+10,rdi+18,rdi+20,rdi+28"),
-        // Only the views over title pages whose mappings changed are followed, not every one
-        // (about 30 ms less CPU time a frame, measured on 29 November).
-        ("VICTORY_FOLLOW_CHANGED", "1"),
+        // Follow every view: the filter on changed mappings (=1) can miss a remap and leave a
+        // view stale.
+        ("VICTORY_FOLLOW_CHANGED", "0"),
         // The host's ambient stand-in (on by default since the integration of 29 November) lights
         // far too many textures and washes the whole image out: off until it picks its targets.
         ("VICTORY_AMBIENT", "0"),

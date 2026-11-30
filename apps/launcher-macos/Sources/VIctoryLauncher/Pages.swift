@@ -360,7 +360,7 @@ private struct OverridesCard: View {
                 }
                 GridRow {
                     Color.clear.frame(width: 1, height: 1)
-                    Text("Experimental. Brings back buildings and scenery, but the world loads about twice as slowly and takes about 2 GB more memory.")
+                    Text("Experimental. Brings back missing buildings and scenery.")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
