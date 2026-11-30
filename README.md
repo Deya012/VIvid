@@ -30,7 +30,7 @@
 <p align="center">
   <img src="https://github.com/Deya012/gta6-native-macos-metal-rust/releases/download/media-2026-11-30/prison-yard-scenery-off.png" alt="The yard without the experimental option: figures in shadow, almost no scenery" width="45%">
   <img src="https://github.com/Deya012/gta6-native-macos-metal-rust/releases/download/media-2026-11-30/prison-yard-scenery-on.png" alt="The same shot with the experimental option: buildings, fence and watchtower appear" width="45%"><br>
-  <sub><b>30 November 2026, work in progress:</b> the same shot in our unpublished arm64 build, without (left) and with (right) the experimental <code>VICTORY_POOL_WINDOWS_LOOK=1</code>. One run so far. Some walls are still missing, the hair seems to be too, and the picture darkens later in the scene.</sub>
+  <sub><b>30 November 2026, work in progress:</b> the same shot in our unpublished arm64 build, without (left) and with (right) the experimental <code>VICTORY_POOL_WINDOWS_LOOK=1</code>: seen in two runs of two with it, in none of three without. It uses about 1.45 GB more memory, and rooms without direct light are still almost black.</sub>
 </p>
 
 > [!IMPORTANT]
@@ -65,7 +65,7 @@ This started as a fork, and its credits stay. From here it goes **its own way, a
 | 🕹️ **Prologue** | ✅ The prison yard, lit, with the player in control |
 | 🧠 **16 GB Macs** | ✅ 30-minute runs with no out-of-memory error; the game holds at about 12.3 GB |
 | 🐢 **Frame rate in the world** | 🟠 2 to 3 fps at 720p. The goal is 30 |
-| 🎨 **Picture** | 🟠 Polygon spikes, very dark characters, and missing buildings and walls. In one arm64 run, an option brought most of the yard's buildings back; some walls and, it seems, the hair are still missing (see What's next) |
+| 🎨 **Picture** | 🟠 Polygon spikes, very dark characters, and missing buildings and walls. In arm64 tests, an experimental option brought the prison yard's buildings back (two runs of two); rooms without direct light stay almost black (see What's next) |
 | 🧩 **Shaders** | 🟠 About 240 are still refused in a 30-minute prologue run, and their work is skipped |
 | 🛡️ **Stability** | 🟠 One crash in three runs of 25 to 30 minutes, while the prologue streams its next cutscene |
 | ⚡ **arm64, no Rosetta** | 🛠️ **Main path.** The recompiled game reaches the world and held a 7-minute 1080p run. Two 5-minute 720p runs also ended without a crash. No speed comparison with Rosetta is conclusive yet; not published yet |
@@ -155,6 +155,11 @@ That is `tools/macos/run-native.sh` with the settings that hold on a 16 GB Mac, 
 
 **Or without a terminal:** build the [VIctory Launcher](apps/launcher-macos/README.md) app (`apps/launcher-macos/build-app.sh`), choose your game folder, pick a preset and press Play.
 
+<p align="center">
+  <img src="https://github.com/Deya012/gta6-native-macos-metal-rust/releases/download/media-2026-11-30/launcher-play.png" alt="The VIctory Launcher's Play page: a drawn sunset, the game folder, three presets and a Play button" width="80%"><br>
+  <sub>The launcher's Play page, shown with demonstration data.</sub>
+</p>
+
 **3. Faster next time (optional)**
 
 The first run translates shaders as it meets them. After it, warm the whole cache on every core, with no game running, in a few minutes:
@@ -183,7 +188,7 @@ Each run's full log is under `runs/`. `tools/macos/tester-report.sh` makes a cop
 ## 🗺️ What's next
 
 1. **The picture**:
-   - **Missing buildings and walls.** The likely cause: with `VICTORY_POOL_WINDOWS_LOOK=0`, data the game reads by address in memory slices no GPU work named reads as zeros. With the same arm64 binary and the same shot, `LOOK=1` showed the buildings, fence and watchtower, and three runs without it did not. It is one run so far, and a second one is queued. It costs about 1.45 GB more, the run was stopped by our memory guard after 7 min 40 s, and the picture turns almost black a few seconds later in the scene: another bug. Some walls are still missing, and so, it seems, is the hair.
+   - **Missing buildings and walls.** The likely cause: with `VICTORY_POOL_WINDOWS_LOOK=0`, data the game reads by address in memory slices no GPU work named reads as zeros. With the same arm64 binary and the same shot, `LOOK=1` showed the buildings, fence and watchtower in two runs of two, and three runs without it did not. Two runs held 9 minutes with it, not yet 30, for about 1.45 GB more. It is still off by default: a lighter version is being built. In the game's next shot, the room has no indirect light and stays almost black: a separate bug. Whether the characters' hair is missing has not been checked.
    - **Refused shaders.** A fix in progress for lane masks read across a divergent join translates 7 more, and the others now reach their next blocker.
    - **Other defects.** The spikes, the floor still missing and the dark lighting.
 2. **Frame rate**:
