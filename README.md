@@ -62,12 +62,12 @@ This started as a fork, and its credits stay. From here it goes **its own way, a
 | 🎨 **Picture** | 🟠 Polygon spikes, very dark characters, and missing buildings and walls (a hypothesis is under test, see What's next) |
 | 🧩 **Shaders** | 🟠 About 240 are still refused in a 30-minute prologue run, and their work is skipped |
 | 🛡️ **Stability** | 🟠 One crash in three runs of 25 to 30 minutes, while the prologue streams its next cutscene |
-| ⚡ **arm64, no Rosetta** | 🛠️ **Main path.** The recompiled game reaches the world and held a 7-minute 1080p run. In one indicative comparison over the same 200 seconds of world, its median time per frame was 22 % lower than under Rosetta, but its slowest frames (p90) took nearly twice as long, and it reached the world 34 s later; not published yet |
+| ⚡ **arm64, no Rosetta** | 🛠️ **Main path.** The recompiled game reaches the world and held a 7-minute 1080p run. Two 5-minute 720p runs also ended without a crash. No speed comparison with Rosetta is conclusive yet; not published yet |
 | 🧊 **Rosetta** | ⛔ No longer maintained as of 30 November 2026; still the only build published until arm64 lands |
 
 ## 🔥 What this fork changed
 
-This fork gathers the work of the public forks of [Native VIctory for macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) and adds a full night of fixes aimed at one thing: **getting the prologue to play on an ordinary 16 GB Mac**.
+This fork gathers the work of the public forks of Native VIctory for macOS (see [CONTRIBUTORS.md](CONTRIBUTORS.md)) and adds a full night of fixes aimed at one thing: **getting the prologue to play on an ordinary 16 GB Mac**.
 
 | | Before | Now |
 | --- | --- | --- |
@@ -243,4 +243,4 @@ Not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microso
 
 ## 🙏 Credits
 
-Built on [Native VIctory for macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) by Lakshan Sivakumar, on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak, and on [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur, with the work of everyone who contributed to them and to their public forks. Their history is kept in this repository. Licensed under the [GPL-3.0](LICENSE).
+Built on **Native VIctory for macOS** by Lakshan Sivakumar (its repository was no longer reachable on 30 November 2026), on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak, and on [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur, with the work of everyone who contributed to them and to their public forks. The base project's history is kept here; the forks' work was published as snapshots that do not keep each author's commits, so **every author is named in [CONTRIBUTORS.md](CONTRIBUTORS.md)**. The arm64 recompiler being prepared builds on the work of Anastasios Konstantaras, Lakshan Sivakumar, Bahadır and others, whose commits will be kept. Licensed under the [GPL-3.0](LICENSE).

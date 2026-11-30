@@ -1,0 +1,293 @@
+# Contributors
+
+Most of the code in this repository was written by other people. Thank you to all of them.
+Names are as they appear in the commits; numbers are commits, without merges.
+
+## Work from the public forks and upstream branches (114 people)
+
+This repository publishes that work as snapshots: its own commits do **not** keep each author's
+commit, so the authors are listed here. The snapshot commits made by Deya012 are not a claim of
+authorship over it.
+
+- gdemontalivet (53)
+- Pragyaan Gaur (41)
+- hackgod (30)
+- Nick233x (30)
+- Jonathan Earp (27)
+- Guillaume Demay (25)
+- brainbudt (20)
+- Romain Hedouin (19)
+- leo (18)
+- Seabeast72042069 (17)
+- Vedant Dadhich (16)
+- Jacob Szczepaniak (11)
+- Ilyass Roussi (9)
+- Olima34 (9)
+- patcliftongc (9)
+- Sheffy007 (9)
+- Fuzeofficial (8)
+- Michael McCrimmons (8)
+- Stefano Filippi (8)
+- lakshan (7)
+- derz92 (6)
+- Mithun Kumar (6)
+- AEMONET (4)
+- denkencar-sketch (3)
+- DoubleD17 (3)
+- Evan (3)
+- Flare (3)
+- Marvis (3)
+- Pablo González (3)
+- qorile (3)
+- sentaxic (3)
+- Andrew (2)
+- BastienRdz (2)
+- Bohdan (2)
+- Calvix2k (2)
+- Colton Booth (2)
+- Deliu Alexandru-Darius (2)
+- desp (2)
+- dududu-maxverstappen (2)
+- halfwave50 (2)
+- Ingenioer (2)
+- Kolkka (2)
+- kostuch0 (2)
+- Lorenzo (2)
+- Mani Shafai (2)
+- Manuel Pérez (2)
+- MaxNiftyNine (2)
+- Mithun (2)
+- Niksa Korazija (2)
+- OTTCOUTURE (2)
+- prism (2)
+- r4. (2)
+- sinarhen (2)
+- VastyViz (2)
+- yefan911 (2)
+- 给伊莉雅补魔 (2)
+- AEMONET-Dev
+- AMRL-JV
+- Anastasios Konstantaras
+- ArmanS
+- atypicalbuilder
+- Aws Ali
+- BaggyALPHA
+- BennettStaley
+- Bloxburg Neighborhoods
+- Bullet
+- Capt-Speed
+- Carver
+- curethra
+- Damokles2
+- Daniel
+- Danilo Mori Schuler
+- depth1337
+- Dmitrii
+- edmondja
+- fiestorra
+- fruvs
+- Gaussian
+- Guillaume
+- Gurvan
+- Halfect
+- Justin
+- Ketan-Kapse
+- Kevin
+- kfiramar
+- Koralski
+- lhnizdo
+- Lightning Bolts NFTs
+- Luiz Gustavo Benicio Neves
+- MarshallStunt
+- Matsvey Makushenka
+- Mehmet Güneş
+- nathanbzrr
+- nickorlabs
+- nowak kowalski
+- null
+- Nuraad
+- QB
+- Sebastian Kondratowicz
+- Senchsus
+- ShortSide
+- slatefield
+- Sleither Milton Reyes
+- Tarcisio
+- Tarraga
+- Texbirds
+- TG0000
+- The Doc
+- Wade Byron Kepler
+- wilu222
+- winne42
+- wwwwwwww3333333
+- Yusuf Al-Khawaldeh
+- Назар
+
+## The base project's history (157 people)
+
+Their commits are kept in this repository's history.
+
+- lakshan (415)
+- Marvis (126)
+- Pragyaan Gaur (102)
+- Olima34 (80)
+- brainbudt (58)
+- Sheffy007 (32)
+- Vibe Nuage Agent (32)
+- Lucas Ferreira (28)
+- Morf (28)
+- Duff (20)
+- earpjonathan (18)
+- Repla09 (15)
+- Sandile Nxumalo (15)
+- Anastasios Konstantaras (13)
+- tiagonogueiraa-bit (13)
+- romainhedouin (12)
+- shabouwcaw (11)
+- Shuyi Zhang (10)
+- Lautaro Cherro (9)
+- Manuel Pérez (9)
+- Maraco91 (9)
+- TG0000 (9)
+- 给伊莉雅补魔 (9)
+- Luiz Neves (8)
+- marquezini (7)
+- quaternion (7)
+- ShadyUnderLight (7)
+- curethra (6)
+- Nick (6)
+- Tom Oliveri (6)
+- 9hvn9yt2vk-netizen (5)
+- AnoHunted (5)
+- Enzo Souza Duarte (5)
+- FIocker (5)
+- fuzeofficial (5)
+- ItsMariusBC (5)
+- nathanbzrr (5)
+- Tarraga (5)
+- tedin7 (5)
+- Aerotechy (4)
+- AnastasisKon (4)
+- Aws (4)
+- BastienRdz (4)
+- Claude (4)
+- EatCodeSleep2 (4)
+- gagarinyury (4)
+- hugo periago (4)
+- ifBars (4)
+- LF2000 Builder (4)
+- mgunes1311-lab (4)
+- r4. (4)
+- Tex (4)
+- Alex Ball (3)
+- David Hartery (3)
+- Evan Kolberg (3)
+- lowtide (3)
+- Luiz Otavio Mello de Campos (3)
+- OpenBot (3)
+- raffclar (3)
+- Shivam (3)
+- sys-skye (3)
+- us3r40456 (3)
+- wz11wz (3)
+- Yaekai (3)
+- AlanQiang0418 (2)
+- Andrea Casale (2)
+- BaggyALPHA (2)
+- broccolize (2)
+- Calvix2k (2)
+- Dhruv Rajput (2)
+- Exorion (2)
+- Guillaume (2)
+- HailLucifer666 (2)
+- Hayyan Hajwani (2)
+- Henrique Bueno (2)
+- hophaver (2)
+- Jeremy Goldberg (2)
+- Ketan-Kapse (2)
+- KoLolX3 (2)
+- lameloball2813-ui (2)
+- Louis Faust (2)
+- maaalrey (2)
+- Maledetto (2)
+- Marcus (2)
+- Michael McCrimmons (2)
+- Outlaw Team (2)
+- Pedro Fortunato (2)
+- pes7 (2)
+- Peter Bonanni (2)
+- Rareuncommon (2)
+- Saitken91 (2)
+- theappartment (2)
+- Vanthys (2)
+- Vax (2)
+- Abdellah K.
+- Advait Palve
+- AgneyaK
+- alessiodeia
+- Alpaca-exe
+- artor410
+- ashrafsdrop
+- b000m
+- bartikele
+- Blitz Studios
+- Bloxive
+- bvtterbroot
+- CaravelaLabs
+- Carlos Sant'Anna
+- Codex
+- Dathinel
+- David Palacios
+- Davide
+- davutsimsekk
+- Demka
+- Devin
+- Diego
+- diogoml
+- divyeshganta
+- DocBlack89
+- DoubleD17
+- Eduardo Bertozzi
+- fluffyflattershy-afk
+- Giuseppe Rainone
+- heromike405-arch
+- imjustprism
+- ismailchaka1
+- itsRevela
+- Ivan
+- JFIREonFIRE
+- jsthope
+- julio
+- Kevin Pratap Sidhu
+- KLVSH-1
+- Launch
+- LaunchDoesntCode
+- local
+- lordon1a
+- LUIS LARIOS
+- Lyrnc
+- meower
+- mimaslifetree
+- moe-miau
+- Nico Panu
+- nino-exe
+- Nixitov
+- Nostyxx
+- Omeya Sawant
+- pushkarreddyy
+- r
+- Sandile-0511
+- skl
+- swarm
+- Thiago
+- Thomas Askharoun
+- tjthebigbearcat-hub
+- Vyacheslav Venglovsky
+- zhaibingye
+
+## Deya012
+
+Integration, fixes and publication of this project.
+
+A name missing or wrong? Please open an issue.
