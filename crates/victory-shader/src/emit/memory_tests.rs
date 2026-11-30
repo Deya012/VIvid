@@ -1298,6 +1298,14 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
     assert!(!table.view_marks, "a table read marks nothing");
     let l = lower_with(RootType::ResourceHeap, Vec::new(), 32);
     assert!(l.view_marks && l.heap, "a heap-direct read is marked");
+    assert!(
+        l.root_cbvs.is_empty() && l.root_srvs.is_empty() && l.root_uavs.is_empty(),
+        "root views before the marks: {:?} {:?} {:?}",
+        l.root_cbvs,
+        l.root_srvs,
+        l.root_uavs
+    );
+    assert!(!l.memory && !l.memory_writes && !l.view_addresses, "title memory before the marks");
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
@@ -1921,6 +1929,15 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     })
     .expect("ps lower");
     assert!(ps_lowered.early_depth_stencil);
+    assert!(
+        ps_lowered.root_cbvs.is_empty()
+            && ps_lowered.root_srvs.is_empty()
+            && ps_lowered.root_uavs.is_empty()
+            && !ps_lowered.memory
+            && !ps_lowered.memory_writes
+            && !ps_lowered.view_addresses,
+        "a root view before the marks"
+    );
     let ps_shader = HostShader {
         stage: HwStage::Ps,
         dxil: ps_lowered.dxil,
@@ -2148,11 +2165,6 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                 std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), p.cast(), 48);
                 vb.Unmap(0, None);
 
-                let ud_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-                ud_buf.Map(0, None, Some(&mut p)).unwrap();
-                std::ptr::write_bytes(p, 0, 256);
-                ud_buf.Unmap(0, None);
-
                 let marks_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
                 marks_buf.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::copy_nonoverlapping([super::VIEW_MARK_NONE; 4].as_ptr().cast::<u8>(), p.cast(), 16);
@@ -2234,11 +2246,15 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                     bottom: 16,
                     ..Default::default()
                 }]);
-                list.SetGraphicsRootSignature(&root);
+                // The heaps first: a root signature that indexes them directly takes those bound.
                 list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
-                // PS root indices: 0 = VS b0, 1 = PS b0, 2 = PS t2 (marks), 3 = PS u1 (bitmap).
-                list.SetGraphicsRootConstantBufferView(0, ud_buf.GetGPUVirtualAddress());
-                list.SetGraphicsRootConstantBufferView(1, ud_buf.GetGPUVirtualAddress());
+                list.SetGraphicsRootSignature(&root);
+                // Root indices: 0 = VS b0, 1 = PS b0 (root constants, the heap's base 0), 2 = PS t2
+                // (marks), 3 = PS u1 (bitmap).
+                for (n, s) in [(0, &vs_shader), (1, &ps_shader)] {
+                    let zeros = vec![0u32; s.user_data_dwords().max(1) as usize];
+                    list.SetGraphicsRoot32BitConstants(n, zeros.len() as u32, zeros.as_ptr().cast(), 0);
+                }
                 list.SetGraphicsRootShaderResourceView(2, marks_buf.GetGPUVirtualAddress());
                 list.SetGraphicsRootUnorderedAccessView(3, bitmap.GetGPUVirtualAddress());
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -2274,9 +2290,11 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                 let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
                 queue.Signal(&fence, 1).unwrap();
                 while fence.GetCompletedValue() < 1 {
-                    assert!(dev.GetDeviceRemovedReason().is_ok());
+                    dev.GetDeviceRemovedReason().expect("the device");
                     std::thread::yield_now();
                 }
+                // A lost device completes the fence.
+                dev.GetDeviceRemovedReason().expect("the device");
 
                 let mut out = vec![0u32; words as usize];
                 readback.Map(0, None, Some(&mut p)).unwrap();
@@ -3378,8 +3396,9 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                     bottom: 16,
                     ..Default::default()
                 }]);
-                list.SetGraphicsRootSignature(&root);
+                // The heaps first: a root signature that indexes them directly takes those bound.
                 list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
+                list.SetGraphicsRootSignature(&root);
                 let vs_ud = [0u32];
                 let mut ps_ud = vec![0u32; ps_shader.user_data_dwords().max(1) as usize];
                 for u in &ps_shader.user_data {
@@ -3429,9 +3448,11 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                 let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
                 queue.Signal(&fence, 1).unwrap();
                 while fence.GetCompletedValue() < 1 {
-                    assert!(dev.GetDeviceRemovedReason().is_ok());
+                    dev.GetDeviceRemovedReason().expect("the device");
                     std::thread::yield_now();
                 }
+                // A lost device completes the fence.
+                dev.GetDeviceRemovedReason().expect("the device");
 
                 let mut out = vec![0u32; words as usize];
                 readback.Map(0, None, Some(&mut p)).unwrap();

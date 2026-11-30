@@ -2218,7 +2218,7 @@ fn wait_done(dev: &ID3D12Device, fence: &ID3D12Fence) -> Result<(), String> {
     unsafe {
         while fence.GetCompletedValue() < 1 {
             if let Err(e) = dev.GetDeviceRemovedReason() {
-                return Err(format!("device removed: {e}"));
+                return Err(format!("device removed: {e:?}"));
             }
             if start.elapsed() > GPU_DEADLINE {
                 return Err(format!(
@@ -2227,6 +2227,10 @@ fn wait_done(dev: &ID3D12Device, fence: &ID3D12Fence) -> Result<(), String> {
                 ));
             }
             std::thread::yield_now();
+        }
+        // A lost device completes every fence (at `u64::MAX`).
+        if let Err(e) = dev.GetDeviceRemovedReason() {
+            return Err(format!("device removed: {e:?}"));
         }
     }
     Ok(())
