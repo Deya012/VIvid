@@ -3643,7 +3643,7 @@ fn wave_coalesced_memory_bit_marks_equal_per_lane_on_the_gpu() {
 /// image's dword 1 says nothing but the marker.
 #[test]
 fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
-    let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
+    let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
     w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
     w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
     w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
@@ -3758,7 +3758,7 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
 /// then a store through it). The stride comes from the binding, not from the descriptor.
 #[test]
 fn buffer_descriptor_address_words_read_as_data() {
-    let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
+    let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
     w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
     w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
     w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
@@ -3861,7 +3861,7 @@ fn buffer_descriptor_address_words_read_as_data() {
 fn a_view_descriptors_tail_dwords_are_the_arrays_fields() {
     const KINDS: [ResourceType; 2] = [ResourceType::Srv, ResourceType::Uav];
     let program = |kind: ResourceType| {
-        let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
+        let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
         w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
         w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
         w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
