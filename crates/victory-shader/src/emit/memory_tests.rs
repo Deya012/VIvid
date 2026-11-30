@@ -2448,7 +2448,7 @@ fn lower_test_cs(native: &NativeProgram, view_marks: bool) -> (lower::Lowered, H
         view_marks: l.view_marks,
         half_views: l.half_views.clone(),
         splits: Vec::new(),
-        table_entries: l.table_entries,
+        table_entries: l.table_entries.clone(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
