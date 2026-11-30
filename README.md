@@ -96,7 +96,6 @@ This fork gathers the work of the public forks of Native VIctory for macOS (see 
 - **A shader cache that lasts.** Its key only changes with the translator and the entry format, and `victory translate --cache` warms it on every core.
 - **Less CPU per frame.** The descriptor views table no longer serializes every lookup, and repeated graphics-state work is memoized: across separate 720p runs, which do not show exactly the same scenes, the median time per frame went from about 660 to about 430 ms. `VICTORY_FOLLOW_CHANGED=1` follows only the views recent page-table changes meet (62 to 30 ms of that step), but it is off: it can miss a remap next to a view, and the fix is in progress.
 - **Textures checked faster.** Texture change detection uses a 128-bit non-cryptographic hash instead of BLAKE3 (about 2.4 times cheaper per byte in the game; `VICTORY_TEXTURE_HASH=blake3` goes back).
-- **The yard's lighting.** Shaders whose descriptor dwords the host has no value for are no longer refused when an analysis finds those dwords unneeded: the prison yard's lighting shaders translate. GPU execution tests for that analysis are still being written.
 - **Timing tools.** `VICTORY_TRACE_FRAME_TIME` and `VICTORY_GPU_PASS_TIME` say where each frame's CPU and GPU time goes, pass by pass.
 - **A launcher app.** [VIctory Launcher](apps/launcher-macos/README.md), a native macOS app: choose your game folder, pick a preset, press Play.
 

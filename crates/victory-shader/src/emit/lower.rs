@@ -497,9 +497,6 @@ fn lower_program(
     // Pixel programs read their barycentric inputs as data from `SV_Barycentrics`: asked for
     // when the first try is refused for one.
     let mut barycentrics = false;
-    // Descriptor dwords read as data (`Lower::descriptor_retry`): asked for when the first try is
-    // refused for one.
-    let mut descriptor_retry = false;
     // Divergent sites where the halves meet (`lower::meet`): a pass that
     // finds new ones goes again with them laid out.
     let mut plan: Set<MeetSite> = Set::default();
@@ -512,7 +509,6 @@ fn lower_program(
                 parts, &bad, keep, per_vertex_center, &plan, &found, console, guessed, console_cf,
             );
         lower.barycentrics = barycentrics;
-        lower.descriptor_retry = descriptor_retry;
         let r = lower.run(limits);
         let found = found.into_inner();
         if !found.is_empty() {
@@ -535,13 +531,6 @@ fn lower_program(
                 what: "an opaque lane mask" | "a constant lane mask",
                 ..
             })) if !console && parts.native.stage == HwStage::Cs => console = true,
-            Err(Stop::Fail(ShaderError::Unsupported { what, .. }))
-                if !descriptor_retry && what.starts_with(DESCRIPTOR_DATA) =>
-            {
-                descriptor_retry = true;
-                // Joins the first try gave up on for a descriptor dword have one now.
-                bad.retain(|_, why| !why.starts_with(DESCRIPTOR_DATA));
-            }
             Err(Stop::Fail(ShaderError::Unsupported { what: BARYCENTRICS_READ, .. }))
                 if !barycentrics && parts.native.stage == HwStage::Ps =>
             {
@@ -553,9 +542,6 @@ fn lower_program(
         }
     }
 }
-/// The start of the refusals of a descriptor dword the host has no value for, read as data
-/// ([`Lower::descriptor_data`]).
-const DESCRIPTOR_DATA: &str = "a descriptor's address or format read as data";
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `dx.types.ResourceProperties`' second dword for a four-component typed
 /// handle: component type in byte 0 (`F32` = 9, `I32` = 4), component count in
@@ -666,8 +652,6 @@ struct Lower<'a> {
     pending_masks: Vec<PendingMask>,
     /// [`Lower::unneeded_edges`], made at the first join that asks.
     unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
-    /// [`Lower::console_unneeded`], made once.
-    console_unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
     /// [`Lower::phi_web_preserved_at_join`] by pair, made at the first question.
     phi_webs: std::cell::RefCell<Map<(Value, Option<Value>), bool>>,
     /// [`Lower::mask_data_blocks`] by mask, made at the first question.
@@ -767,11 +751,6 @@ struct Lower<'a> {
     opaque_open: HashSet<Value>,
     /// Barycentric inputs read as data come from `SV_Barycentrics` (`lower_graphics`).
     barycentrics: bool,
-    /// Asked for when a first try is refused for a descriptor dword read as data
-    /// ([`DESCRIPTOR_DATA`]): the descriptor dwords the program reads only where no lane needs
-    /// them are not needed, and a load of several descriptors serves each one's words. A retry
-    /// only, so the programs that translate without keep their code.
-    descriptor_retry: bool,
     /// Console wave64 code on 32-lane host waves ([`Options::wave32_host`]).
     host32: bool,
     /// The same, where a console wave is two host waves and the program has
@@ -1710,7 +1689,6 @@ impl<'a> Lower<'a> {
             mask_phis: Map::default(),
             pending_masks: Vec::new(),
             unneeded: std::cell::OnceCell::new(),
-            console_unneeded: std::cell::OnceCell::new(),
             phi_webs: Default::default(),
             mask_data_blocks: Default::default(),
             dominance: std::cell::OnceCell::new(),
@@ -1771,7 +1749,6 @@ impl<'a> Lower<'a> {
             schedule_has_barriers: false,
             opaque_open: HashSet::new(),
             barycentrics: false,
-            descriptor_retry: false,
             host32,
             halves,
             once,
@@ -9912,66 +9889,6 @@ impl<'a> Lower<'a> {
                 None => self.view_addresses(inst, site, code, count),
             };
         };
-        let (words, image) = self.descriptor_group(inst, site, code, at, first)?;
-        // The other descriptors a load of several holds (`s_load_dwordx16` of two images'
-        // eight dwords each), where the program reads one of their dwords as data: each one's
-        // words from its own use, as for the first.
-        let mut others: Vec<(u8, Vec<(u32, V)>, bool)> = Vec::new();
-        let span = |f: u8, image: bool| u32::from(f)..u32::from(f) + if image { 8 } else { 4 };
-        let mut taken = vec![span(first, image)];
-        let more = if self.descriptor_retry { self.other_load_uses(site, first) } else { Vec::new() };
-        for (at2, first2) in more {
-            let range = span(first2, self.load_use_is_image(at2));
-            if taken.iter().any(|t| t.start < range.end && range.start < t.end) {
-                continue;
-            }
-            let read = (range.start..range.end.min(count)).any(|k| {
-                inst.write(Reg::S(code + k as u8)).is_some_and(|v| self.read_as_data(v))
-            });
-            if read {
-                let (w, img) = self.descriptor_group(inst, site, code, at2, first2)?;
-                taken.push(range);
-                others.push((first2, w, img));
-            }
-        }
-        for k in 0..count {
-            let rel = k.wrapping_sub(u32::from(first));
-            let other = others.iter().find_map(|(f, w, img)| {
-                let rel = k.checked_sub(u32::from(*f))?;
-                let len = if *img { 8 } else { 4 };
-                (rel < len).then(|| (w.iter().find(|x| x.0 == rel).map(|x| x.1), *img, rel))
-            });
-            let (found, image, rel) = match other {
-                Some((found, img, rel)) => (found, img, rel),
-                None => (words.iter().find(|w| w.0 == rel).map(|w| w.1), image, rel),
-            };
-            match found {
-                Some(x) => self.write(inst, Reg::S(code + k as u8), x, None),
-                None => {
-                    let why = match (image, rel) {
-                        (false, 3) => BUFFER_FORMAT,
-                        _ => OUTSIDE,
-                    };
-                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        self.vals.insert(v, Val::Missing(why));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The words [`Self::descriptor_data`] rebuilds of the descriptor at dword `first` of load
-    /// `inst` (at `site`, into SGPRs from `code`), which the program uses at `at`: each word's
-    /// place in the descriptor and its value, and whether the descriptor is an image's.
-    fn descriptor_group(
-        &mut self,
-        inst: &Inst,
-        site: Site,
-        code: u8,
-        at: Site,
-        first: u8,
-    ) -> Result<(Vec<(u32, V)>, bool), Why> {
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
@@ -10166,40 +10083,22 @@ impl<'a> Lower<'a> {
                 v
             }
         };
-        Ok((words, image.is_some()))
-    }
-
-    /// The uses of load `site`'s other descriptors: for each dword other than `first` where a
-    /// descriptor the program uses starts (in the descriptors' order, the first use of each).
-    fn other_load_uses(&self, site: Site, first: u8) -> Vec<(Site, u8)> {
-        let mut found: Vec<(Site, u8)> = Vec::new();
-        for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
-            for l in d.source.leaves() {
-                if let Source::Loaded { load, first: f } = *l
-                    && load == site
-                    && f != first
-                    && !found.iter().any(|&(_, g)| g == f)
-                {
-                    found.push((d.site, f));
+        for k in 0..count {
+            let rel = k.wrapping_sub(u32::from(first));
+            match words.iter().find(|w| w.0 == rel) {
+                Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
+                None => {
+                    let why = match (image.is_some(), rel) {
+                        (false, 3) => BUFFER_FORMAT,
+                        _ => OUTSIDE,
+                    };
+                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                        self.vals.insert(v, Val::Missing(why));
+                    }
                 }
             }
         }
-        found
-    }
-
-    /// Whether the instruction at `at` reads an image (its descriptor is eight dwords).
-    fn load_use_is_image(&self, at: Site) -> bool {
-        matches!(self.x.p.blocks[at.0].insts[at.1].fields, Fields::Image { .. })
-    }
-
-    /// Whether scalar value `v` is read other than as a descriptor: by a scalar or vector ALU
-    /// instruction or a join.
-    fn read_as_data(&self, v: Value) -> bool {
-        let uses = self.value_uses();
-        uses.phis.contains_key(&v)
-            || uses.insts.get(&v).into_iter().flatten().any(|&(b, i)| {
-                matches!(self.x.p.blocks[b].insts[i].fields, Fields::Sop { .. } | Fields::Valu(_))
-            })
+        Ok(())
     }
 
     /// `s_load_dword*` from the root signature's memory: user-data dwords.
@@ -16526,126 +16425,6 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The (join, edge) pairs of SGPR joins whose value along that edge no result needs in
-    /// console flow, where the wave's edge is every lane's: as a greatest fixpoint, every
-    /// reader of the join is an AND (or NAND, `s_andn2` of EXEC by it, `s_orn2` of it by EXEC)
-    /// of it with EXEC in the join's block where that edge is an EXEC skip (`s_cbranch_execz`
-    /// into the block, possibly through blocks that only jump on and keep EXEC) that found that
-    /// EXEC empty, so the reader gives the same whatever the join holds; and every later join
-    /// that takes it does not need it along the edge it takes it by. A register the console
-    /// compiler reuses: a lane mask a region's lanes take, in a register that holds, the other
-    /// way, a descriptor dword with no host value (the prologue's lighting programs,
-    /// `2a87fe37ec7fc5ff`, `c22779675a2f025d` and kin). Spilled to VGPR lanes, a join is needed.
-    /// (`unneeded_edges` decides more by each lane's way, which console flow does not follow.)
-    fn console_unneeded(&self) -> &Set<(Value, usize)> {
-        self.console_unneeded.get_or_init(|| {
-            let p = self.x.p;
-            let uses = self.value_uses();
-            let spilled: Set<Value> = self.x.st.restored.values().copied().collect();
-            // Whether the wave takes the edge from block `q` into `t` only with EXEC value `exec`
-            // empty: `q` ends in an EXEC skip into `t` (`s_cbranch_execz`, or `s_cmp_eq` of EXEC
-            // with 0 and `s_cbranch_scc1`) that tests it, or `q` writes no EXEC and only jumps to
-            // `t`, and every edge into `q` is such an edge for that EXEC (`depth` relays deep).
-            fn skipped_empty(l: &Lower<'_>, q: usize, t: usize, exec: Value, depth: u32) -> bool {
-                let p = l.x.p;
-                let blk = &p.blocks[q];
-                match blk.exit {
-                    Exit::Branch { taken, .. } if taken == t => {
-                        if let Some(last) = blk.insts.last()
-                            && last.name() == "s_cbranch_execz"
-                        {
-                            return last.read(Reg::S(EXEC)) == Some(exec);
-                        }
-                        let [.., cmp, branch] = &blk.insts[..] else { return false };
-                        branch.name() == "s_cbranch_scc1"
-                            && matches!((cmp.name(), p.wave64), ("s_cmp_eq_u64", _) | ("s_cmp_eq_u32", false))
-                            && cmp.write(Reg::Scc).is_some()
-                            && branch.read(Reg::Scc) == cmp.write(Reg::Scc)
-                            && cmp.read(Reg::S(EXEC)) == Some(exec)
-                            && matches!(&cmp.fields, Fields::Sop { src, .. }
-                                if src.get(1).copied().and_then(scalar_constant) == Some(0))
-                    }
-                    Exit::Jump(x) if x == t && depth > 0 => {
-                        !blk.preds.is_empty()
-                            && !blk.insts.iter().any(|i| i.write(Reg::S(EXEC)).is_some())
-                            && blk.preds.iter().enumerate().all(|(m, &r)| {
-                                let e = match l.phi_at.get(&exec) {
-                                    Some(&(pb, pi)) if pb == q => blk.phis[pi].args[m],
-                                    _ => exec,
-                                };
-                                skipped_empty(l, r, q, e, depth - 1)
-                            })
-                    }
-                    _ => false,
-                }
-            }
-            let skipped_empty = |q: usize, t: usize, exec: Value, depth: u32| skipped_empty(self, q, t, exec, depth);
-            // Whether `inst` (in block `b`) gives the same whatever the join holds where EXEC
-            // is empty, and edge `n` is an EXEC skip that tested the EXEC it reads: an AND or
-            // NAND of the join with EXEC, `s_andn2` of EXEC by it, `s_orn2` of it by EXEC.
-            let empty = |b: usize, n: usize, inst: &Inst| -> bool {
-                let Fields::Sop { src, .. } = &inst.fields else { return false };
-                let is_exec = |k: usize| matches!(src.get(k), Some(Operand::Scalar { code: EXEC, .. }));
-                let width = if p.wave64 { "_b64" } else { "_b32" };
-                let Some(op) = inst.name().strip_suffix(width) else { return false };
-                let keeps = match op {
-                    "s_and" | "s_nand" => is_exec(0) || is_exec(1),
-                    "s_andn2" => is_exec(0) && !is_exec(1),
-                    "s_orn2" => is_exec(1) && !is_exec(0),
-                    _ => false,
-                };
-                if !keeps {
-                    return false;
-                }
-                let Some(exec) = inst.read(Reg::S(EXEC)) else { return false };
-                let exec = match self.phi_at.get(&exec) {
-                    Some(&(pb, pi)) if pb == b => p.blocks[b].phis[pi].args[n],
-                    _ => exec,
-                };
-                skipped_empty(p.blocks[b].preds[n], b, exec, 4)
-            };
-            let mut set = Set::default();
-            for (b, blk) in p.blocks.iter().enumerate() {
-                for phi in &blk.phis {
-                    let Reg::S(c) = phi.reg else { continue };
-                    if c == EXEC || c == EXEC + 1 || spilled.contains(&phi.value) {
-                        continue;
-                    }
-                    for n in 0..blk.preds.len() {
-                        let readers = uses.insts.get(&phi.value).map_or(&[][..], Vec::as_slice);
-                        if readers.iter().all(|&(rb, ri)| rb == b && empty(b, n, &p.blocks[rb].insts[ri])) {
-                            set.insert((phi.value, n));
-                        }
-                    }
-                }
-            }
-            // A join some later join needs along an edge it reaches by is needed.
-            loop {
-                let needed: Vec<(Value, usize)> = set
-                    .iter()
-                    .copied()
-                    .filter(|&(v, _)| {
-                        uses.phis.get(&v).into_iter().flatten().any(|&later| {
-                            let Some(&(lb, li)) = self.phi_at.get(&later) else { return true };
-                            p.blocks[lb].phis[li]
-                                .args
-                                .iter()
-                                .enumerate()
-                                .any(|(k, &a)| a == v && !set.contains(&(later, k)))
-                        })
-                    })
-                    .collect();
-                if needed.is_empty() {
-                    break;
-                }
-                for x in needed {
-                    set.remove(&x);
-                }
-            }
-            set
-        })
-    }
-
     /// Whether every lane that reaches IR block `b` enters it along the same
     /// incoming edge as the rest of its host wave: every branch on an incoming
     /// predecessor is uniform (`uniform_join`), and under every assignment to
@@ -19942,319 +19721,6 @@ impl<'a> Lower<'a> {
         true
     }
 
-    /// [`Self::dead_on_edge`] for a descriptor dword the host has no value for, read where no
-    /// lane needs it (asked for by [`Self::descriptor_retry`]). The lane is followed further:
-    /// vector ALU work of its own lane passes the value on in the registers it writes (a move or
-    /// a 64-bit shift by 0 dword by dword, anything else in all it writes), and a branch the
-    /// lane cannot take is not followed. What the lane knows on its way: the branches it took,
-    /// what holds in every lane entering each block (`reach`), and, for a lane-mask join it
-    /// entered, that its bit of the join is its bit of the mask the edge it came by brings
-    /// (the meaning of [`Atom::Phi`]). A back edge forgets all of it (the next trip makes the
-    /// values again). The pixel programs' light loops (`f01d663d977e1ce7` and kin) leave a
-    /// zero-trip loop with a buffer's dword 3 still in the register the loop's numbers take,
-    /// copy it to a VGPR, then take the lanes that left that way out of EXEC (`s_or` of EXEC
-    /// into a mask, `s_nor` with it) before any reads it.
-    fn dead_through_lanes(&self, b: usize, n: usize, reg: Reg) -> bool {
-        if self.console_cf || self.x.st.literal {
-            return false;
-        }
-        let p = self.x.p;
-        let st = self.x.st;
-        // VGPRs another lane may read where the wave may run after the join (DPP's source,
-        // which reads lanes outside EXEC too, a lane read, a permute's or swizzle's data): a
-        // value a lane holds there is not its own alone.
-        let mut reachable = vec![false; p.blocks.len()];
-        let mut todo = vec![b];
-        while let Some(x) = todo.pop() {
-            if !std::mem::replace(&mut reachable[x], true) {
-                todo.extend(p.blocks[x].exit.successors());
-            }
-        }
-        let mut shared: HashSet<u8> = HashSet::new();
-        for inst in p.blocks.iter().enumerate().filter(|&(x, _)| reachable[x]).flat_map(|(_, blk)| &blk.insts) {
-            let name = inst.name();
-            match &inst.fields {
-                Fields::Valu(v)
-                    if v.dpp.is_some()
-                        || name.starts_with("v_readlane")
-                        || name.starts_with("v_readfirstlane")
-                        || name.starts_with("v_permlane") =>
-                {
-                    if let Some(&Operand::Vector { reg, dwords }) = v.src.first() {
-                        shared.extend(reg..reg.saturating_add(dwords));
-                    }
-                }
-                Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => {
-                    shared.extend(inst.reads.iter().filter_map(|r| match r.0 {
-                        Reg::V(x) => Some(x),
-                        _ => None,
-                    }));
-                }
-                _ => {}
-            }
-        }
-        type Facts = Vec<(Bool, bool)>;
-        // The lane-mask joins entered: the join's atom and the mask its edge brought.
-        type Joined = Vec<(Bool, Bool)>;
-        // Whether the lane can meet `facts`, `joined` and `extra`. Each join it entered is
-        // either set in the lane, as the mask its edge brought, or clear with it; the joins
-        // `extra` and the facts cannot see stay open (fewer conditions: more lanes).
-        let meets = |facts: &Facts, joined: &Joined, extra: (Bool, bool)| -> bool {
-            let mut support: HashSet<Atom> = st.bools.support(extra.0).into_iter().collect();
-            for &(f, _) in facts {
-                support.extend(st.bools.support(f));
-            }
-            let mut used: Vec<(Bool, Bool)> = Vec::new();
-            loop {
-                let before = used.len();
-                for &(l, m) in joined {
-                    if used.contains(&(l, m)) || used.len() >= 8 {
-                        continue;
-                    }
-                    if st.bools.support(l).iter().any(|a| support.contains(a)) {
-                        used.push((l, m));
-                        support.extend(st.bools.support(m));
-                    }
-                }
-                if used.len() == before {
-                    break;
-                }
-            }
-            let mut base = facts.clone();
-            base.push(extra);
-            (0..1u32 << used.len()).any(|bits| {
-                let mut all = base.clone();
-                for (k, &(l, m)) in used.iter().enumerate() {
-                    let set = bits >> k & 1 != 0;
-                    all.push((l, set));
-                    all.push((m, set));
-                }
-                st.bools.meet(&all)
-            })
-        };
-        // Instructions that write part of a VGPR (a 16-bit half, by name or `op_sel`), keeping
-        // the rest of its old value.
-        let partial = |name: &str| {
-            name.starts_with("v_fma_mix")
-                || name.starts_with("v_mad_mix")
-                || ["_f16", "_u16", "_i16", "_b16"].iter().any(|t| name.ends_with(t))
-        };
-        // Results of a copy (`v_mov_b32`, a 64-bit shift by 0) take the dwords they copy.
-        let copies = |inst: &Inst| -> Option<Vec<(Reg, Reg)>> {
-            let Fields::Valu(v) = &inst.fields else { return None };
-            if v.sdwa.is_some() || v.dpp.is_some() || v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                return None;
-            }
-            let dst = match v.dst {
-                Some(Operand::Vector { reg, .. }) => reg,
-                _ => return None,
-            };
-            let src = |op: &Operand, k: u8| match *op {
-                Operand::Vector { reg, .. } => Some(Reg::V(reg + k)),
-                Operand::Scalar { code, .. } if code != NULL && code != EXEC => Some(Reg::S(code + k)),
-                _ => None,
-            };
-            match (inst.name(), &v.src[..]) {
-                ("v_mov_b32", [x]) => Some(vec![(Reg::V(dst), src(x, 0)?)]),
-                ("v_lshrrev_b64" | "v_lshlrev_b64", [k, x])
-                    if matches!(*k, Operand::Const(c) if crate::resource::inline(c) == Some(0)) =>
-                {
-                    Some(vec![(Reg::V(dst), src(x, 0)?), (Reg::V(dst + 1), src(x, 1)?)])
-                }
-                _ => None,
-            }
-        };
-        let mut tainted = HashSet::new();
-        let mut work: Vec<(usize, usize, HashMap<Value, u32>, BTreeSet<Reg>, Facts, Joined)> =
-            vec![(b, n, HashMap::new(), BTreeSet::from([reg]), Vec::new(), Vec::new())];
-        let mut at: HashMap<(usize, BTreeSet<Reg>), (HashMap<Value, u32>, Facts, Joined)> = HashMap::new();
-        let mut visits = 0;
-        while let Some((b, n, mut env, mut regs, mut facts, mut joined)) = work.pop() {
-            let block = &p.blocks[b];
-            let known: Vec<_> = block
-                .phis
-                .iter()
-                .map(|phi| (phi.value, self.konst(&env, phi.args[n])))
-                .collect();
-            for (v, k) in known {
-                match k {
-                    Some(k) => env.insert(v, k),
-                    None => env.remove(&v),
-                };
-            }
-            for phi in &block.phis {
-                if regs.contains(&phi.reg) {
-                    tainted.insert(phi.value);
-                }
-                // The lane's bit of a mask join is that of the mask its edge brings.
-                if let Some(&m) = st.masks.get(&phi.args[n])
-                    && let Some(l) = st.bools.literal(Atom::Phi(phi.value))
-                {
-                    joined.retain(|&(x, _)| x != l);
-                    joined.push((l, m));
-                }
-            }
-            if !facts.contains(&(st.reach[b], true)) {
-                facts.push((st.reach[b], true));
-            }
-            let key = (b, regs.clone());
-            if let Some((old_env, old_facts, old_joined)) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old_env
-                    .iter()
-                    .filter(|&(v, k)| env.get(v) == Some(k))
-                    .map(|(&v, &k)| (v, k))
-                    .collect();
-                let common_facts: Facts = old_facts.iter().filter(|f| facts.contains(f)).copied().collect();
-                let common_joined: Joined = old_joined.iter().filter(|j| joined.contains(j)).copied().collect();
-                // Known no less than on a way already followed: nothing new.
-                if agreed.len() == old_env.len()
-                    && common_facts.len() == old_facts.len()
-                    && common_joined.len() == old_joined.len()
-                {
-                    continue;
-                }
-                (env, facts, joined) = (agreed, common_facts, common_joined);
-            }
-            at.insert(key, (env.clone(), facts.clone(), joined.clone()));
-            visits += 1;
-            if visits > 4 * p.blocks.len() + 64 {
-                return false;
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                if regs.is_empty() {
-                    break;
-                }
-                let guard = st.guards[b][i];
-                // A vector instruction the lane does not run: its VGPRs keep their values, the
-                // SGPRs it writes (a compare's mask) are written whatever EXEC holds.
-                if let Some(g) = guard
-                    && !meets(&facts, &joined, (g, true))
-                {
-                    for &(r, _) in &inst.writes {
-                        if !matches!(r, Reg::V(_)) {
-                            regs.remove(&r);
-                        }
-                    }
-                    continue;
-                }
-                if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
-                    return false;
-                }
-                // The old value of a VGPR the instruction writes whole: the IR reads it for the
-                // lanes outside EXEC, which keep it, so it stays what it is where the lane does
-                // not run the instruction (as for any guarded write) and is not read where it
-                // does. Not for a write of part of a register (a half, a byte selection), nor
-                // where a source names the register too.
-                let old_dst: Vec<Reg> = match &inst.fields {
-                    Fields::Valu(v) if v.sdwa.is_none() && !partial(inst.name()) => match v.dst {
-                        Some(Operand::Vector { reg: d, dwords }) => (d..d.saturating_add(dwords))
-                            .map(Reg::V)
-                            .filter(|r| {
-                                !v.src.iter().any(|o| matches!(*o, Operand::Vector { reg, dwords }
-                                    if matches!(*r, Reg::V(x) if (reg..reg.saturating_add(dwords)).contains(&x))))
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                };
-                let reads = inst.reads.iter().any(|r| regs.contains(&r.0) && !old_dst.contains(&r.0));
-                if !reads || inst.name().starts_with("s_cbranch") {
-                    for &(r, _) in &inst.writes {
-                        if guard.is_none() || !matches!(r, Reg::V(_)) {
-                            regs.remove(&r);
-                        }
-                    }
-                    continue;
-                }
-                let name = inst.name();
-                let scalar = matches!(inst.fields, Fields::Sop { .. }) && !name.starts_with("s_setreg");
-                // The lane's own vector arithmetic: no memory, no other lane's registers.
-                let lane_alu = matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_none())
-                    && !name.starts_with("v_readlane")
-                    && !name.starts_with("v_readfirstlane")
-                    && !name.starts_with("v_writelane")
-                    && !name.starts_with("v_permlane")
-                    && !name.starts_with("v_movrel")
-                    && !name.starts_with("v_interp");
-                if !(scalar || lane_alu) || inst.write(Reg::S(EXEC)).is_some() {
-                    return false;
-                }
-                if inst.writes.iter().all(|&(_, w)| self.konst(&env, w).is_some()) {
-                    for w in &inst.writes {
-                        regs.remove(&w.0);
-                    }
-                    continue;
-                }
-                let mut written = Vec::new();
-                match copies(inst) {
-                    Some(pairs) => {
-                        for (d, s) in pairs {
-                            if regs.contains(&s) {
-                                written.push(d);
-                            } else if guard.is_none() {
-                                regs.remove(&d);
-                            }
-                        }
-                    }
-                    None => written.extend(inst.writes.iter().map(|w| w.0)),
-                }
-                for r in written {
-                    if let Reg::V(x) = r
-                        && shared.contains(&x)
-                    {
-                        return false;
-                    }
-                    regs.insert(r);
-                }
-                for &(r, w) in &inst.writes {
-                    if regs.contains(&r) {
-                        tainted.insert(w);
-                    }
-                }
-            }
-            if regs.is_empty() {
-                continue;
-            }
-            let into = |t: usize| p.blocks[t].preds.iter().position(|&q| q == b);
-            let back = |t: usize| self.rpo[t] <= self.rpo[b];
-            let mut go = |t: usize, env, regs, facts: Facts, joined: Joined, taken: Option<(Bool, bool)>| match into(t) {
-                Some(n) => {
-                    // A back edge's next trip makes the values the facts name again.
-                    let (mut facts, joined) = if back(t) { (Vec::new(), Vec::new()) } else { (facts, joined) };
-                    if let Some(c) = taken.filter(|_| !back(t)) {
-                        facts.push(c);
-                    }
-                    work.push((t, n, env, regs, facts, joined));
-                    true
-                }
-                None => false,
-            };
-            let ok = match st.exits[b] {
-                LaneExit::End => true,
-                LaneExit::Indirect => false,
-                LaneExit::Jump(t) => go(t, env, regs, facts, joined, None),
-                LaneExit::Branch {
-                    when,
-                    taken,
-                    not_taken,
-                } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
-                    let yes = yes && meets(&facts, &joined, (when, true));
-                    let no = no && meets(&facts, &joined, (when, false));
-                    !(no && yes && self.touches(when, &env, &tainted))
-                        && (!yes
-                            || go(taken, env.clone(), regs.clone(), facts.clone(), joined.clone(), Some((when, true))))
-                        && (!no || go(not_taken, env, regs, facts, joined, Some((when, false))))
-                }
-            };
-            if !ok {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
     fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
@@ -20947,21 +20413,6 @@ impl<'a> Lower<'a> {
                             self.s.m.i32(0)
                         }
                     }
-                    // A descriptor dword the host has no value for, which no lane that comes
-                    // along this edge needs (`dead_through_lanes`), or in console flow no
-                    // result (`console_unneeded`): any value will do.
-                    (Some(Val::Missing(why)), false)
-                        if read
-                            && self.descriptor_retry
-                            && why.starts_with(DESCRIPTOR_DATA)
-                            && if self.console_cf {
-                                self.console_unneeded().contains(&(phi.value, n))
-                            } else {
-                                self.dead_through_lanes(b, n, phi.reg)
-                            } =>
-                    {
-                        self.s.m.i32(0)
-                    }
                     // An input an unguarded counted `v_movreld` loop overwrites
                     // before anything reads it (PR #457).
                     (
@@ -21184,18 +20635,6 @@ impl<'a> Lower<'a> {
                             _ => None,
                         };
                         self.lane_bit(qb, word, hi)
-                    }
-                    // Console flow, retried for a descriptor dword (`descriptor_retry`): what the
-                    // edge brings no result needs (`console_unneeded`: read only ANDed with an
-                    // EXEC the wave's way there found empty, or by joins that do not need it), a
-                    // dword the host has no value for, say, in a register a lane mask takes on
-                    // the other edge.
-                    (None, _)
-                        if self.console_cf
-                            && self.descriptor_retry
-                            && self.console_unneeded().contains(&(phi.value, n)) =>
-                    {
-                        self.s.m.bool(false)
                     }
                     (None, _) if self.console_cf => {
                         let m = self.x.st.other.get(&arg).copied().ok_or_else(|| unsupported(offset, MISSING))?;
