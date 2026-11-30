@@ -58,3 +58,11 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast
+      # A test that loses the one WARP device fails every GPU test after it. Once the tests have
+      # failed (the job stays red), run the suspect alone, and the rest without it.
+      - name: The suspected device loss, alone
+        if: ${{ failure() }}
+        run: cargo test -p victory-shader --lib --locked early_depth_stencil_skips_occluded_read_mark_pixel_shaders -- --test-threads=1
+      - name: The shader tests without it
+        if: ${{ failure() }}
+        run: cargo test -p victory-shader --lib --locked -- --skip early_depth_stencil_skips_occluded_read_mark_pixel_shaders
