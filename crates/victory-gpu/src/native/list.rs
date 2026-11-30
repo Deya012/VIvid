@@ -133,6 +133,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub pairs: std::cell::Cell<(u64, usize)>,
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
     /// generation and live-windows version ([`super::windows`]) it is current for.
+    #[allow(clippy::type_complexity, reason = "one field")]
     pub table: std::cell::RefCell<Option<((u64, u64), Rc<super::addr::Pages<B>>)>>,
     /// The view-stride table (the translator's root SRV `t255`: a dword an entry, see
     /// `NativeHost::view_strides`), made the first time a shader needs it and kept current by

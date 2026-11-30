@@ -102,6 +102,11 @@ mod mirror_cache;
 mod table_clean;
 pub use mirror_cache::DescriptorBackend;
 
+type WindowBuffers<B> = RefCell<HashMap<(usize, u64, u64), Rc<<B as victory_backend::backend::ComputeBackend>::Buffer>>>;
+type RetiredWindows<B> = RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<<B as victory_backend::backend::ComputeBackend>::Buffer>>)>>;
+/// A buffer and the bytes of its pool it covers.
+type PoolRange<B> = Result<(Rc<<B as victory_backend::backend::ComputeBackend>::Buffer>, (u64, u64)), String>;
+
 pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
     cache_mirrors: bool,
@@ -143,10 +148,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// the one buffer every resolve in the run returns, so that no byte of a pool is in two
     /// buffers (Metal counts, and residency wires, each buffer whole: overlapping buffers took
     /// the count to 11.5 GB over less than 4 GB of pages).
-    window_buffers: RefCell<HashMap<(usize, u64, u64), Rc<B::Buffer>>>,
+    window_buffers: WindowBuffers<B>,
     /// Buffers of runs that grew into others, kept until the work submitted with them has
     /// finished (the backend's work mark when they were replaced; [`Self::settle_runs`]).
-    retired_windows: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<B::Buffer>>)>>,
+    retired_windows: RetiredWindows<B>,
     /// Run buffers `settle_runs` replaced, weakly: whether the host still holds one somewhere
     /// (a trace of #79's stale wraps).
     replaced_windows: RefCell<Vec<std::rc::Weak<B::Buffer>>>,
@@ -1786,7 +1791,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             String::new()
         };
         drop(window_buffers);
-        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         let wrapped_bytes: u64 = rows.iter().filter(|r| r.4).map(|r| r.1 as u64).sum();
         let mapped_bytes: u64 = rows.iter().map(|r| r.2).sum();
         let resident_bytes: u64 = rows.iter().map(|r| r.3).sum();
@@ -1916,7 +1921,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The buffer that shows `[offset, offset + size)` of pool `id` (clipped to the pool) to the
     /// GPU, and the bytes of the pool it covers: the pool's own buffer, or with `pool_windows` the
     /// one over the windows the range covers, which are live from now on.
-    fn pool_range(&self, id: usize, base: usize, len: usize, offset: u64, size: u64) -> Result<(Rc<B::Buffer>, (u64, u64)), String> {
+    fn pool_range(&self, id: usize, base: usize, len: usize, offset: u64, size: u64) -> PoolRange<B> {
         if !self.pool_windows {
             return Ok((self.pool_buffer(id, base, len)?, (0, len as u64)));
         }
@@ -2025,9 +2030,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if live.run_count() > RUNS {
             let (_, maps) = self.mapping_list();
             let len_of = |p: usize| maps.iter().find(|m| m.pool == p).map_or(0, |m| m.pool_len);
-            let before = live.totals(&len_of).0;
-            live.merge_to(RUNS, &len_of);
-            self.count_cause(Cause::Merge, live.totals(&len_of).0 - before);
+            let before = live.totals(len_of).0;
+            live.merge_to(RUNS, len_of);
+            self.count_cause(Cause::Merge, live.totals(len_of).0 - before);
             static MERGED: std::sync::Once = std::sync::Once::new();
             MERGED.call_once(|| {
                 tracing::warn!(runs = RUNS, "more runs of live pool windows than view pairs: the closest are merged (first time)");
@@ -2201,7 +2206,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The host with `VICTORY_POOL_WINDOWS_BIND` on too.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn with_bind_views(mut self) -> Self {
         self.bind_views = true;
         self.with_pool_windows()
@@ -5650,6 +5655,7 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module, reason = "the file goes on; moving this module would conflict with every branch on it")]
 mod tests {
     use super::*;
 

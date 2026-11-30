@@ -109,8 +109,7 @@ impl Fast {
             Self::block(&mut self.lanes, &pending);
             self.filled = 0;
         }
-        let blocks = data.chunks_exact(BLOCK);
-        let rest = blocks.remainder();
+        let (blocks, rest) = data.as_chunks::<BLOCK>();
         for b in blocks {
             Self::block(&mut self.lanes, b);
         }

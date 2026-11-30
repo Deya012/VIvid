@@ -193,13 +193,13 @@ pub fn native_read(path: &std::path::Path) -> Option<Result<HostShader, String>>
 }
 
 /// Writes `translation` as an entry at `path`, as [`cached`] would.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn write_entry(path: &std::path::Path, translation: &Result<HostShader, String>) {
     std::fs::write(path, seal(encode(translation))).unwrap();
 }
 
 /// A translation to write and read back in tests.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn sample_translation() -> HostShader {
     tests::shader()
 }
