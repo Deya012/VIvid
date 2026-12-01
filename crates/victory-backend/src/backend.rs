@@ -17,6 +17,22 @@ impl RootArgs {
         self
     }
 
+    /// Appends `dwords` zeroed root-constant dwords and returns their byte offset, for a caller that
+    /// writes them in place with [`Self::set_dword`] (no scratch vector, no second copy). After
+    /// BareMetalVI (GPL-3.0, debug30157, acc4207aa).
+    pub fn zeroed_dwords(&mut self, dwords: usize) -> usize {
+        let at = self.0.len();
+        self.0.resize(at + dwords * 4, 0);
+        at
+    }
+
+    /// Writes dword `index` of the block [`Self::zeroed_dwords`] put at byte offset `at`.
+    /// Panics if `index` lies past the end of the arguments.
+    pub fn set_dword(&mut self, at: usize, index: usize, value: u32) {
+        let from = at + index * 4;
+        self.0[from..from + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
     /// A root view (SRV, UAV or CBV): a GPU address, 8-byte aligned.
     pub fn address(mut self, gpu: u64) -> Self {
         self.0.resize(self.0.len().next_multiple_of(8), 0);

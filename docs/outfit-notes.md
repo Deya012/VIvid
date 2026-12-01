@@ -44,6 +44,10 @@ are the `Mip0` variants: the copies write level 0.
 
 ## The switches (each `=1`; read once; logged as "texture switches on")
 
+* `VICTORY_LOAD_BEFORE_WRITE` (ON by default; `=0` turns it off): a texture the GPU may write that
+  was made while a submission read title memory without the lock takes its first upload before that
+  submission's work, not at the next sync, over what the work wrote (BareMetalVI 5128ad786,
+  bulbulogludemir). Not seen in a run.
 * `VICTORY_COPY_FULL` (ON by default since run T1, 2026-11-27: faces with eyes and hair; `=0`
   turns it off): a GPU copy to or from a level its host texture was made without gives
   that texture every level (`Title::full_levels`): a new host texture under every key that

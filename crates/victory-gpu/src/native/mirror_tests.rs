@@ -22,6 +22,13 @@ pub(in crate::native) struct Recording {
     retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
+    /// Queues and fences are refused while set.
+    pub(in crate::native) refuse_queues: Cell<bool>,
+    pub(in crate::native) refuse_fences: Cell<bool>,
+    /// Submitted signals are reached at once.
+    pub(in crate::native) complete_on_submit: Cell<bool>,
+    /// The value of every fence signal submitted, in order.
+    pub(in crate::native) signalled: RefCell<Vec<u64>>,
 }
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {
@@ -86,9 +93,15 @@ impl ComputeBackend for Recording {
     type Pipeline = ();
     type Heap = Heap;
     fn create_queue(&self) -> Result<(), String> {
+        if self.refuse_queues.get() {
+            return Err("no queue for the test".into());
+        }
         Ok(())
     }
     fn create_fence(&self, v: u64) -> Result<Self::Fence, String> {
+        if self.refuse_fences.get() {
+            return Err("no fence for the test".into());
+        }
         Ok(v.into())
     }
     fn wrap_title_memory(&self, p: *mut u8, n: usize) -> Result<RecordedBuffer, String> {
@@ -241,7 +254,13 @@ impl GraphicsBackend for Recording {
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
         unreachable!()
     }
-    fn submit_passes(&self, _: &(), _: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+    fn submit_passes(&self, _: &(), work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        for &(f, v) in work.signals {
+            self.signalled.borrow_mut().push(v);
+            if self.complete_on_submit.get() {
+                f.set(f.get().max(v));
+            }
+        }
         Ok(())
     }
 }
@@ -672,6 +691,96 @@ fn a_texture_key_replacement_and_release_follow_the_new_texture() {
     assert_eq!(heap.heap.borrow()[&0], (33, u32::MAX));
     assert_eq!(record_at(handle), record, "resource identity, not descriptor bytes, changed");
     crate::descriptor::forget(key);
+}
+
+/// The title's last reference to a texture ends the records of its views, wherever they were left:
+/// the next object at its address is not shown through them, under the old one's description.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_record_of_a_released_texture_does_not_show_the_next_at_its_address() {
+    // Kept for the run: the suite's shared title may read it until the object is released.
+    let memory = Box::leak(vec![0u8; 4 * 65536].into_boxed_slice());
+    let at = (memory.as_ptr() as u64).next_multiple_of(65536);
+    let res = crate::resource::test_texture_at(at, (32, 16), 1, 28, victory_formats::texture::Swizzle::LINEAR.0, 0);
+    let key = res as usize;
+    let h = NativeHost::new(Recording::default());
+    h.register_texture(key, &Rc::new(11));
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), handle);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    h.remirror_tables(&roots, None);
+    assert_eq!(heap.heap.borrow()[&0], (11, u32::MAX));
+    let old = record_at(handle);
+
+    h.release_resource(key);
+    crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(res, 0x10)(res);
+    assert_eq!(crate::descriptor::view(handle), None, "stale after the last release");
+    // Another object is made where it was, and the slot is not written.
+    h.register_texture(key, &Rc::new(33));
+    h.remirror_tables(&roots, None);
+    assert_eq!(heap.heap.borrow()[&0], (0, 0), "the old record shows nothing");
+    // The title writes the new object's view, with the same description.
+    crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), handle);
+    assert_ne!(record_at(handle), old);
+    h.remirror_tables(&roots, None);
+    assert_eq!(heap.heap.borrow()[&0], (33, u32::MAX));
+    crate::descriptor::forget(key);
+}
+
+/// A record goes stale with the host's entries, under the title's lock: while another thread holds
+/// it the view is still current.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_released_resources_views_go_stale_under_the_titles_lock() {
+    use crate::native::glue::with_title;
+    let memory = Box::leak(vec![0u8; 4 * 65536].into_boxed_slice());
+    let at = (memory.as_ptr() as u64).next_multiple_of(65536);
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let res = crate::resource::test_texture_at(at, (32, 16), 1, 28, victory_formats::texture::Swizzle::LINEAR.0, 0);
+    let slot = [0u32; 8];
+    let handle = slot.as_ptr() as u64;
+    crate::descriptor::create_srv(std::ptr::null_mut(), res, std::ptr::null(), handle);
+    let key = res as usize;
+    let mut during = None;
+    let releasing = with_title(|_| {
+        let releasing = std::thread::spawn(move || crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(key as _, 0x10)(key as _));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        during = crate::descriptor::view(handle);
+        releasing
+    })
+    .unwrap();
+    releasing.join().unwrap();
+    assert!(during.is_some(), "stale before the host let go of its entries");
+    assert_eq!(crate::descriptor::view(handle), None);
+}
+
+/// The texture alive, its counter released: its unordered view still shows it where the title
+/// copies the record; released itself, it shows nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_uav_whose_counter_is_released_still_shows_its_texture() {
+    let h = NativeHost::new(Recording::default());
+    let (texture, counter) = (Rc::new(11), Box::new(0u32));
+    let (key, counter_key) = (Rc::as_ptr(&texture) as usize, &*counter as *const u32 as usize);
+    h.register_texture(key, &texture);
+    h.register_buffer(counter_key, 0x1000, 4);
+    let mut slots = [[0u32; 8]; 2];
+    let (a, b) = (slots[0].as_mut_ptr() as u64, slots[1].as_mut_ptr() as u64);
+    let heap = h.heap(HeapKind::Resource, b, 1).unwrap();
+    let mut view = [0u32; 10];
+    (view[0], view[1]) = (28, 4);
+    crate::descriptor::create_uav(std::ptr::null_mut(), key as _, counter_key as _, &view, a);
+    h.release_resource(counter_key);
+    crate::descriptor::forget(counter_key);
+    slots[1] = slots[0];
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+    assert_eq!(heap.heap.borrow().get(&0).map(|s| s.0), Some(11));
+    crate::descriptor::forget(key);
+    assert_eq!(crate::descriptor::view(a), None);
 }
 
 #[test]

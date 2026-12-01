@@ -139,6 +139,11 @@ authorship over it.
 - **Submission thread** (off), BareMetalVI 602650a23 by Demir Bulbuloglu; its bound is 09ee364f0's, by lakshan.
 - **Blocking fence wait** (off), BareMetalVI 4fee2f37a by lakshan.
 - **WaitOnAddress test**, after BareMetalVI b24616842 by Olima34.
+- **Order of refused fills and the queue's event**, after BareMetalVI 418adcbca by opelly27, on 933971efa and c6bb60bdc by debug30157.
+- **Signals and waits kept until their objects exist**, after BareMetalVI b354f3b76 by opelly27 and part of b48da097a by buddybot89.
+- **First upload before the GPU writes**, BareMetalVI 5128ad786 by Demir Bulbuloglu.
+- **Shader containers let go once kept on disk**, after BareMetalVI pull request 684 (91a611fc8) by kristoff12.
+- **Arguments in place** (off), BareMetalVI acc4207aa and c0b499a2a by debug30157; **probe budget per frame** (off), f004da138 by Nick and 656cfc612 by Sheffy007, after f9f327891 by Demir Bulbuloglu.
 
 ## The base project's history (157 people)
 

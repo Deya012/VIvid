@@ -866,6 +866,146 @@ fn reads_the_halves_cannot_meet_at() {
     ]);
 }
 
+/// `v8 = (v_cvt_u32_f32 of 65536 / float(s4))`, the start of the console compiler's division by a
+/// scalar (here without `v_rcp`: the numbers are small and whole).
+const DIVISOR: [u32; 4] = [
+    vop1(6, 8, 4),          // v_cvt_f32_u32 v8, s4
+    vop2(0x08, 8, LIT, 8),  // v_mul_f32 v8, 4.0, v8
+    0x4080_0000,
+    vop1(7, 8, v(8)),       // v_cvt_u32_f32 v8, v8
+];
+
+/// `v2`, stored by every lane.
+const OUT_V2: [u32; 3] = [store(2, 0)[0], store(2, 0)[1], END];
+
+/// Programs the halves cannot meet in, whose read is of one value in every lane that runs it.
+fn one_value() -> Vec<Case> {
+    let flag = 11;
+    let gated = |n: u32, inner: Vec<u32>| {
+        code![mov(2, k(7)), SAVE, past(n), [br(EXECZ, inner.len() as i32)], inner, BACK, OUT_V2]
+    };
+    let mut all = Vec::new();
+    for n in [0, 20, 31, 40, 62] {
+        all.push(
+            case(
+                "a divisor read in an if",
+                gated(n, code![DIVISOR, rfl(9, 8), [sop2(0, 9, 9, 9)], mov(2, 9)]),
+                move |t| if lane(t) > n { 88 } else { 7 },
+            )
+            .flag(flag),
+        );
+        // The shape of a title's program refused after the wide reads came: a title barrier each
+        // turn of a loop the whole group takes.
+        all.push(
+            case(
+                "a divisor read in an if of a loop with a title barrier",
+                code![
+                    mov(2, k(0)), smov(13, k(0)),
+                    SAVE, past(n), [br(EXECZ, 7)], DIVISOR, rfl(9, 8), [sop2(0, 9, 9, 9)], [vop2(ADD, 2, 9, 2)],
+                    BACK, [BARRIER], [sop2(0, 13, 13, k(1))], [sopc(0x0A, 13, k(3))], [br(SCC1, -15)],
+                    OUT_V2
+                ],
+                move |t| if lane(t) > n { 3 * 88 } else { 0 },
+            )
+            .flag(flag),
+        );
+        // Each wave its own turns, some lanes more than others, a title barrier behind the loop.
+        all.push(
+            case(
+                "a divisor read in a per-lane loop, a title barrier after it",
+                code![
+                    mov(2, k(0)), SAVE, [vop2(AND, 9, k(3), 0)], [vop2(ADD, 9, k(1), 9)], past(n), [br(EXECZ, 11)],
+                    DIVISOR, rfl(9, 8), [sop2(0, 9, 9, 9)], [vop2(ADD, 2, 9, 2)], [vop2(ADD, 9, 193, 9)],
+                    [vopc(LT + X, k(0), 9)], [br(EXECNZ, -10)],
+                    [br(0, 0)], BACK, [BARRIER], OUT_V2
+                ],
+                move |t| if lane(t) > n { 88 * ((t & 3) + 1) } else { 0 },
+            )
+            .flag(flag),
+        );
+    }
+    all
+}
+
+#[test]
+fn one_value_in_every_lane_that_runs_the_read() {
+    for c in &one_value() {
+        match run(c) {
+            Got::Right | Got::Skipped => {}
+            Got::Refused(why) => panic!("{} refused: {why}", c.name),
+            Got::Wrong(how) => panic!("{}: {how}", c.name),
+        }
+    }
+}
+
+/// Near misses: a lane that did not run the read sees it, or lanes hold other values.
+#[test]
+fn not_one_value_in_every_lane_that_runs_the_read() {
+    let flag = 11;
+    let gated = |n: u32, inner: Vec<u32>, after: Vec<u32>| {
+        code![mov(2, k(7)), smov(7, k(3)), SAVE, past(n), [br(EXECZ, inner.len() as i32)], inner, BACK, after]
+    };
+    let mut all = Vec::new();
+    for n in [20u32, 31, 40] {
+        // The wave's lanes that skipped see the read: a join.
+        all.push(
+            case("the read joined after the if", gated(n, code![DIVISOR, rfl(7, 8)], OUT.to_vec()), |_| 44).flag(flag),
+        );
+        all.push(
+            case(
+                "a scalar made of it joined after the if",
+                gated(n, code![DIVISOR, rfl(9, 8), [sop2(0, 7, 9, 9)]], OUT.to_vec()),
+                |_| 88,
+            )
+            .flag(flag),
+        );
+        // No branch: the lanes past EXEC see it too.
+        all.push(
+            case(
+                "no branch round it",
+                code![smov(7, k(3)), SAVE, past(n), DIVISOR, rfl(7, 8), BACK, OUT],
+                |_| 44,
+            )
+            .flag(flag),
+        );
+        // Each lane its own value.
+        all.push(
+            case(
+                "an operand of the lane's",
+                gated(n, code![DIVISOR, [vop2(ADD, 8, v(6), 8)], rfl(9, 8), mov(2, 9)], OUT_V2.to_vec()),
+                move |t| if lane(t) > n { 44 + n + 1 } else { 7 },
+            )
+            .flag(flag),
+        );
+        // Written under a wider EXEC, then in some lanes only.
+        all.push(
+            case(
+                "partly written before",
+                code![
+                    mov(2, k(7)), mov(8, k(5)), SAVE, below(50), [br(EXECZ, 1)], mov(8, 4), BACK, past(n),
+                    [br(EXECZ, 2)], rfl(9, 8), mov(2, 9), BACK, OUT_V2
+                ],
+                move |t| if lane(t) > n { 11 } else { 7 },
+            )
+            .flag(flag),
+        );
+        // A scalar of the turn.
+        all.push(
+            case(
+                "a scalar counted in the loop",
+                code![
+                    mov(2, k(0)), smov(12, k(0)), SAVE, [vop2(AND, 9, k(3), 0)], [vop2(ADD, 9, k(1), 9)], past(n), [br(EXECZ, 9)],
+                    [sop2(0, 12, 12, k(1))], mov(8, 12), rfl(9, 8), mov(2, 9), [vop2(ADD, 9, 193, 9)],
+                    [vopc(LT + X, k(0), 9)], [br(EXECNZ, -7)], [br(0, 0)], [br(0, 0)], BACK, OUT_V2
+                ],
+                move |t| if lane(t) > n { (t & 3) + 1 } else { 0 },
+            )
+            .flag(flag),
+        );
+    }
+    table(all);
+}
+
 // ---- group sizes ----
 
 fn sized(name: &'static str, threads: u32, n: u32) -> Case {

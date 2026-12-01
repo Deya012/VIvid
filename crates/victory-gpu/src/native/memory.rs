@@ -223,6 +223,11 @@ impl PoolTable {
         }
     }
 
+    /// The pool's own mapping address of pool `id`.
+    pub fn pool_base(&self, id: usize) -> Option<usize> {
+        self.lock().pools.get(&id).map(|p| p.base)
+    }
+
     /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.

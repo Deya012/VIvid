@@ -462,9 +462,12 @@ impl Shader {
                 {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
                 }
-                // A vertex shader keeps its container: a rectangle-list draw translates it again.
+                // A vertex shader keeps its container: a rectangle-list draw translates it again
+                // (from the kept file under `VICTORY_PREWARM_TO_DISK`).
                 if !matches!(self.stage, "vertex" | "mesh" | "pixel") {
                     *container = Vec::new();
+                } else if prewarm_to_disk_on() {
+                    self.let_go_if_kept(&mut container, crate::prewarm::kept_dir().as_deref());
                 }
                 made
             })
@@ -520,8 +523,8 @@ impl Shader {
     /// is linked to, so one mesh program has a translation per pixel partner.
     pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
         static CACHE: std::sync::OnceLock<Mutex<HashMap<LinkKey, Result<Linked, String>>>> = std::sync::OnceLock::new();
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let mesh = self.container_again()?;
+        let ps = pixel.map(Shader::container_again).transpose()?;
         let key = link_key(&mesh, ps.as_deref());
         let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         cache.entry(key).or_insert_with(|| {
@@ -585,8 +588,20 @@ impl Shader {
         let _ = self.disk.set(path);
         if !matches!(self.stage, "vertex" | "mesh" | "pixel") {
             *container = Vec::new();
+        } else {
+            self.let_go_if_kept(&mut container, crate::prewarm::kept_dir().as_deref());
         }
         true
+    }
+
+    /// Lets go of `container` (this shader's, a graphics one) if the folder of kept containers
+    /// `kept` gives it back, read and hashed, as [`Self::container_from`] will: a file of the right
+    /// size may be damaged or unreadable, and [`crate::prewarm::keep`] leaves a file there as it is.
+    #[cfg(target_os = "macos")]
+    fn let_go_if_kept(&self, container: &mut Vec<u8>, kept: Option<&std::path::Path>) {
+        if kept.is_some_and(|d| crate::prewarm::read_kept(&d.join(&self.hash)).is_some_and(|b| b == *container)) {
+            *container = Vec::new();
+        }
     }
 
     /// Whether the rectangle-list translation is made (or refused) already.
@@ -609,14 +624,23 @@ impl Shader {
             .clone()
     }
 
-    /// The container: kept (vertex and pixel shaders), or read again from where the title held
-    /// it (a compute shader's is let go once translated).
+    /// The container: held (vertex and pixel shaders), else read again from the folder of kept
+    /// ones or from where the title held it (a compute shader's is let go once translated, a
+    /// graphics one's under `VICTORY_PREWARM_TO_DISK`).
     fn container_again(&self) -> Result<Vec<u8>, String> {
-        let kept = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        if !kept.is_empty() {
-            return Ok(kept.clone());
+        self.container_from(crate::prewarm::kept_dir().as_deref())
+    }
+
+    /// [`Self::container_again`], with the folder of kept containers `kept`.
+    fn container_from(&self, kept: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+        let held = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.is_empty() {
+            return Ok(held.clone());
         }
-        drop(kept);
+        drop(held);
+        if let Some(container) = kept.and_then(|d| crate::prewarm::read_kept(&d.join(&self.hash))) {
+            return Ok(container);
+        }
         let mut container = vec![0; self.size];
         let at = self.at.load(std::sync::atomic::Ordering::Relaxed);
         if at == 0 || !crate::queue::read_bytes(at, &mut container) {
@@ -643,22 +667,21 @@ impl Shader {
 
     /// Whether [`Self::translate_extra`] would find its translation on disk.
     pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32], reads: Option<(u32, u64)>) -> bool {
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::extra_cached(&container, rect, extra, copy, reads)
+        // Without a container there is no translation to wait for: [`Self::translate_extra`] says so,
+        // instead of a thread put off at every draw.
+        self.container_again().map_or(true, |c| crate::native::shaders::extra_cached(&c, rect, extra, copy, reads))
     }
 
     /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
     pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32], reads: Option<(u32, u64)>) -> Result<Arc<victory_shader::emit::HostShader>, String> {
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::translate_extra(&container, rect, extra, copy, reads).map(Arc::new)
+        crate::native::shaders::translate_extra(&self.container_again()?, rect, extra, copy, reads).map(Arc::new)
     }
 
     /// The translation for rectangle-list draws, made on first use.
     pub(crate) fn native_rect(&self) -> Result<&Arc<victory_shader::emit::HostShader>, &str> {
         self.rect
             .get_or_init(|| {
-                let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                crate::native::shaders::translate_rect(&container).map(Arc::new)
+                crate::native::shaders::translate_rect(&self.container_again()?).map(Arc::new)
             })
             .as_ref()
             .map_err(String::as_str)
@@ -2563,6 +2586,44 @@ mod prewarm_to_disk_tests {
         *gone.container.lock().unwrap() = Vec::new();
         assert!(gone.native().is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A graphics container goes once the folder of kept ones holds it whole, and is read back from
+    /// there; one not there, or cut, stays. A kept file damaged since is not taken for it: with no
+    /// title memory to read either, there is none.
+    #[test]
+    fn a_graphics_container_is_let_go_once_kept_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for stage in ["vertex", "mesh", "pixel"] {
+            let bytes = format!("a {stage} container");
+            let s = Shader::new(stage, bytes.as_bytes());
+            let let_go = |kept| s.let_go_if_kept(&mut s.container.lock().unwrap(), kept);
+            let held = || !s.container.lock().unwrap().is_empty();
+            let file = dir.join(&s.hash);
+            let_go(None);
+            let_go(Some(dir));
+            assert!(held(), "not kept anywhere");
+            let mut flipped = bytes.clone().into_bytes();
+            flipped[3] ^= 1;
+            for (what, junk) in [("cut short", b"cut".to_vec()), ("zeros", vec![0; bytes.len()]), ("a byte", flipped)] {
+                std::fs::write(&file, junk).unwrap();
+                // A file already there is not repaired.
+                crate::prewarm::keep(dir, &s.hash, bytes.as_bytes());
+                let_go(Some(dir));
+                assert!(held(), "kept damaged: {what}");
+            }
+            std::fs::remove_file(&file).unwrap();
+            crate::prewarm::keep(dir, &s.hash, bytes.as_bytes());
+            let_go(Some(dir));
+            assert!(!held(), "let go");
+            assert_eq!(s.container_from(Some(dir)).unwrap(), bytes.as_bytes());
+            std::fs::write(&file, "x".repeat(bytes.len())).unwrap();
+            assert!(s.container_from(Some(dir)).is_err(), "damaged");
+            assert!(s.container_from(None).is_err());
+            assert!(s.extra_cached(false, 0, [0; 32], None), "nothing to wait for");
+            assert!(s.translate_extra(false, 0, [0; 32], None).is_err());
+        }
     }
 
     /// Without a disk cache (unit tests open none) the prewarm to disk declines, keeping the

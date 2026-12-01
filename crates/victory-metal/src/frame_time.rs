@@ -155,6 +155,7 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    GpuPagesKept => ("gpu_pages_kept", Count),
 }
 
 const N: usize = FIELDS.len();

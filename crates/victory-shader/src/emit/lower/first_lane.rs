@@ -52,34 +52,7 @@ pub(super) fn read_alone(x: &Parts) -> HashSet<Value> {
     if !x.native.wave64 {
         return HashSet::new();
     }
-    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
-    let mut phi_def: HashMap<Value, (usize, usize)> = HashMap::new();
-    let mut uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-    let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-    for (b, block) in p.blocks.iter().enumerate() {
-        for (k, phi) in block.phis.iter().enumerate() {
-            phi_def.insert(phi.value, (b, k));
-            for &a in &phi.args {
-                phi_uses.entry(a).or_default().push((b, k));
-            }
-        }
-        for (i, inst) in block.insts.iter().enumerate() {
-            for &(_, v) in &inst.writes {
-                def.insert(v, (b, i));
-            }
-            for &(_, v) in &inst.reads {
-                uses.entry(v).or_default().push((b, i));
-            }
-        }
-    }
-    let a = Analysis {
-        x,
-        def,
-        phi_def,
-        uses,
-        phi_uses,
-        params: x.res.params.iter().map(|&(v, _, _)| v).collect(),
-    };
+    let a = Analysis::new(x);
     let mut out = HashSet::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for inst in &block.insts {
@@ -117,6 +90,46 @@ struct Analysis<'a, 'p> {
 /// made from or go to: VCC, M0, EXEC (and what lies past them).
 fn special(code: u8) -> bool {
     code >= VCC
+}
+
+/// Whether VGPR `c` is a named source of vector instruction `inst`.
+fn named_vgpr(inst: &Inst, c: u8) -> bool {
+    matches!(&inst.fields, Fields::Valu(f) if f.src.iter().any(|op| matches!(*op,
+        Operand::Vector { reg, dwords } if (reg..reg.saturating_add(dwords.max(1))).contains(&c))))
+}
+
+impl<'a, 'p> Analysis<'a, 'p> {
+    fn new(x: &'a Parts<'p>) -> Self {
+        let p = x.p;
+        let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+        let mut phi_def: HashMap<Value, (usize, usize)> = HashMap::new();
+        let mut uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (k, phi) in block.phis.iter().enumerate() {
+                phi_def.insert(phi.value, (b, k));
+                for &a in &phi.args {
+                    phi_uses.entry(a).or_default().push((b, k));
+                }
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                for &(_, v) in &inst.writes {
+                    def.insert(v, (b, i));
+                }
+                for &(_, v) in &inst.reads {
+                    uses.entry(v).or_default().push((b, i));
+                }
+            }
+        }
+        Analysis {
+            x,
+            def,
+            phi_def,
+            uses,
+            phi_uses,
+            params: x.res.params.iter().map(|&(v, _, _)| v).collect(),
+        }
+    }
 }
 
 impl Analysis<'_, '_> {
@@ -160,6 +173,51 @@ impl Analysis<'_, '_> {
             }
         }
         false
+    }
+
+    /// Whether every lane that runs the read at `at`, in either half and on any turn of a loop,
+    /// holds one value in what it reads: plain vector operations under the read's own EXEC make it
+    /// (so every active lane wrote it) of constants, root parameters, and scalars made of those and
+    /// of loads of the entry block. Lanes outside EXEC do not run the read (no guard).
+    fn one_value(&self, at: (usize, usize), source: Value) -> bool {
+        // (A float mode set on the way would be each lane's own turn's.)
+        let mode = ["s_setreg", "s_round_mode", "s_denorm_mode"];
+        let sets_mode = || {
+            let mut all = self.x.p.blocks.iter().flat_map(|b| &b.insts);
+            all.any(|i| mode.iter().any(|m| i.name().starts_with(m)))
+        };
+        self.x.st.guards[at.0][at.1].is_none()
+            && !sets_mode()
+            && self.exec(self.inst(at)).is_some_and(|exec| self.active_alike(source, exec, &mut HashMap::new()))
+            && self.made_at_entry(source)
+    }
+
+    /// Whether every scalar load `v` is made from is in the entry block, which each lane runs once.
+    fn made_at_entry(&self, v: Value) -> bool {
+        let (mut work, mut done) = (vec![v], HashSet::new());
+        while let Some(v) = work.pop() {
+            if !done.insert(v) || self.params.contains(&v) {
+                continue;
+            }
+            if let Some(&(b, k)) = self.phi_def.get(&v) {
+                work.extend(self.x.p.blocks[b].phis[k].args.iter().copied());
+                continue;
+            }
+            let Some(&at) = self.def.get(&v) else { return false };
+            let inst = self.inst(at);
+            if matches!(inst.fields, Fields::Smem { .. }) && (at.0 != 0 || self.on_cycle(0)) {
+                return false;
+            }
+            // (EXEC and a destination's old value make no part of it: `active_alike`.)
+            let vector = matches!(inst.fields, Fields::Valu(_));
+            let mac = inst.name().contains("mac");
+            work.extend(inst.reads.iter().filter_map(|&(r, rv)| match r {
+                Reg::S(EXEC | EXEC_HI) if vector => None,
+                Reg::V(c) if vector && !mac && !named_vgpr(inst, c) => None,
+                _ => Some(rv),
+            }));
+        }
+        true
     }
 
     /// Condition 1: `v` is the same in every lane active under `exec`.
@@ -636,8 +694,12 @@ pub(super) fn read_per_half(x: &Parts, alike: &HashSet<Value>, every: &[bool]) -
         }
         seen
     };
+    let a = Analysis::new(x);
     for (b, source, result) in reads {
-        if !alike.contains(&source) {
+        // One value whatever lane, half or turn: no lane that uses it (the read dominates every
+        // use no join brings it to) can tell whose read it was.
+        let one = a.def.get(&result).is_some_and(|&at| a.one_value(at, source));
+        if !one && !alike.contains(&source) {
             continue;
         }
         if every[b] {
@@ -646,7 +708,7 @@ pub(super) fn read_per_half(x: &Parts, alike: &HashSet<Value>, every: &[bool]) -
         }
         let from = after(b);
         // Outside a loop through `b`: a lane there may have left it at another turn.
-        let out_of_loop = |q: usize| from[b] && q != b && !after(q)[b];
+        let out_of_loop = |q: usize| !one && from[b] && q != b && !after(q)[b];
         let mut work = vec![result];
         let mut done: HashSet<Value> = HashSet::new();
         let mut inside = true;

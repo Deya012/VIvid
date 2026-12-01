@@ -232,7 +232,10 @@ pub(crate) fn keep(dir: &Path, hash: &str, container: &[u8]) {
     if container.is_empty() || path.exists() {
         return;
     }
-    let tmp = dir.join(format!("{hash}.{}.tmp", std::process::id()));
+    // A name of its own for each call: two threads sharing one could cut the file the other renamed.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{hash}.{}.{call}.tmp", std::process::id()));
     let made = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&tmp, container))
         .and_then(|()| std::fs::rename(&tmp, &path));
@@ -388,6 +391,31 @@ mod tests {
         write(&path, &text);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Threads keeping one container at once: from the first rename on it always reads back whole.
+    #[test]
+    fn threads_keeping_one_container_leave_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut refused = 0;
+        for round in 0..100u32 {
+            let bytes: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(31) ^ round) as u8).collect();
+            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+            let file = dir.path().join(&hash);
+            refused += std::thread::scope(|s| {
+                let threads: Vec<_> = (0..6)
+                    .map(|_| {
+                        s.spawn(|| {
+                            keep(dir.path(), &hash, &bytes);
+                            (0..4).filter(|_| read_kept(&file).as_ref() != Some(&bytes)).count()
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).sum::<usize>()
+            });
+        }
+        assert_eq!(refused, 0);
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| e.unwrap().path().extension().is_none()), "no temporary left");
     }
 
     #[test]

@@ -329,31 +329,28 @@ fn a_missed_write_not_followed_by_another_backs_off_whole_reads() {
     let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     let key = res as usize;
+    // One title lock for the whole test and no probe deadline, as in the tests above: another test's
+    // submission may take a write in between, and other tests leave hundreds of blank textures, which
+    // a round the deadline cuts short under load may not get past (one upload where two are due).
     with_title(|t| {
         assert!(t.realize(key));
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 1);
-    });
-    pool.write(0, &vec![0xABu8; info.size]);
-    with_title(|t| {
-        t.sync_dirty();
+        pool.write(0, &vec![0xABu8; info.size]);
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 2);
-    });
-    // Write in page 3, which the 8 sampled pages skip.
-    pool.write(3 * 4096 + 100, &[7u8; 16]);
-    with_title(|t| {
+        // Write in page 3, which the 8 sampled pages skip.
+        pool.write(3 * 4096 + 100, &[7u8; 16]);
         let found = (1..=2 * crate::native::textures::WHOLE_EVERY).any(|_| {
-            t.sync_dirty();
+            t.sync_dirty_without_probe_deadline();
             t.uploads_of(key) == 3
         });
         assert!(found, "missed-sample write uploaded");
-    });
-    // Over 64 idle submissions: 1 immediate follow-up check, then +8, +16, +32 (at most 4 reads,
-    // instead of all 64).
-    with_title(|t| {
+        // Over 64 idle submissions: 1 immediate follow-up check, then +8, +16, +32 (at most 4 reads,
+        // instead of all 64).
         let reads = (0..64)
             .filter(|_| {
-                let jobs = t.sync_jobs();
+                let jobs = t.sync_jobs_within(None);
                 let read = jobs.iter().any(|j| j.key == key);
                 t.sync(jobs);
                 read
@@ -964,6 +961,45 @@ fn a_placed_alias_preserves_the_render_targets_cpu_write_tracking() {
     let out = read_mip(key, 0, 32, 16);
     assert_eq!(out[(5 * 32 + 9) * 4..][..4], texel(0, 9, 5));
     glue::resource_released(object);
+}
+
+/// `VICTORY_GPU_PAGES`: a texture the GPU may write is not uploaded for pages a buffer of the GPU's
+/// lies over, and is for what the title's CPU writes elsewhere in it, at the same time or alone.
+#[test]
+fn pages_under_gpu_buffers_are_not_uploaded_and_cpu_writes_are() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.host.gpu_pages_on.set(true);
+    const PAGE: usize = 0x1_0000;
+    // Not at a 64 KiB address of the pool's mapping: the pages are the pool's, by offset.
+    let off = 0;
+    let res = crate::resource::test_texture_at(pool.va(off), (128, 256), 1, 28, Swizzle::LINEAR.0, 4);
+    let info = crate::resource::texture_info(res).unwrap();
+    assert_eq!(info.size, 2 * PAGE);
+    let key = res as usize;
+    pool.write(off, &vec![0x11u8; 2 * PAGE]);
+    t.texture_created(key, info);
+    assert!(t.realize(key));
+    let read = |t: &mut Title<victory_metal::metal::Metal>| {
+        let jobs = t.jobs(vec![key]);
+        t.sync(jobs);
+        t.uploads_of(key)
+    };
+    assert_eq!(read(&mut t), 1, "the first upload");
+    pool.write(off + PAGE, &vec![0x22u8; PAGE]);
+    assert_eq!(read(&mut t), 2, "the CPU's write, no buffer of the GPU's there");
+    t.host.note_gpu_pages(pool.va(off) + PAGE as u64, PAGE as u64);
+    pool.write(off + PAGE, &vec![0x33u8; PAGE]);
+    assert_eq!(read(&mut t), 2, "a page the GPU was given to write");
+    assert_eq!(read(&mut t), 2, "read again unchanged");
+    pool.write(off, &[0x44u8; 16]);
+    pool.write(off + PAGE, &vec![0x55u8; PAGE]);
+    assert_eq!(read(&mut t), 3, "the CPU's write is seen beside the GPU's");
+    pool.write(off, &[0x66u8; 16]);
+    assert_eq!(read(&mut t), 4, "and alone");
+    // A buffer over part of a page says nothing about the rest of it.
+    t.host.note_gpu_pages(pool.va(off), PAGE as u64 / 2);
+    pool.write(off, &[0x77u8; 16]);
+    assert_eq!(read(&mut t), 5, "a page the GPU's buffer does not cover whole");
 }
 
 /// A render target the title clears through its view: the host texture is the target, never
@@ -3868,4 +3904,67 @@ fn a_submission_prepares_the_textures_its_draws_name_in_a_table_buffer() {
     }
     crate::descriptor::forget(buffer);
     drop(views);
+}
+
+/// Submission N's sync runs, then a texture for unordered access is made (a view created on another
+/// thread, drained while the lock was free), then N's dispatch fills it; submission N+1's sync. The
+/// texture's texels after (`zeros` in title memory). Synthetic version of BareMetalVI 5128ad786's
+/// test (bulbulogludemir, GPL-3.0).
+fn made_during_a_sync(id: usize, load_first: bool, flags: u32) -> Option<(Vec<u8>, u64)> {
+    use super::super::textures::switch;
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = pool(id, 8)?;
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, flags);
+    let key = res as usize;
+    pool.write(0, &vec![0u8; crate::resource::texture_info(res).unwrap().size]);
+    let uploads = with_title(|t| {
+        t.sync_dirty_without_probe_deadline();
+        assert!(t.realize(key));
+        assert_eq!(t.uploads_of(key), 0);
+        if load_first && switch::on(switch::LOAD_BEFORE_WRITE) {
+            t.load_before_gpu_writes();
+        }
+        let before = t.uploads_of(key);
+        // The dispatch: the host texture is filled, and noted written as a prepared one is.
+        let texture = t.texture_of(key).expect("a host texture");
+        t.host.backend.upload_texture(&texture, 0, 0, &[200, 150, 100, 255].repeat(64 * 64), 64 * 4, 64 * 64 * 4);
+        t.host.note_written_key_for_test(key);
+        for _ in 0..2 {
+            t.sync_dirty_without_probe_deadline();
+            for k in t.host.take_gpu_written() {
+                t.gpu_written(k);
+            }
+        }
+        before
+    })?;
+    let texels = read_mip(key, 0, 64, 64);
+    with_title(|t| {
+        t.host.release_resource(key);
+        t.texture_released(key);
+    });
+    Some((texels, uploads))
+}
+
+/// Its first upload comes before the dispatch, so what the dispatch wrote stays.
+#[test]
+fn a_texture_made_during_a_submissions_sync_keeps_what_its_dispatch_wrote() {
+    let Some((texels, uploads)) = made_during_a_sync(9390, true, 4) else { return };
+    assert_eq!(uploads, 1, "one first upload, before the work");
+    assert!(texels.chunks(4).all(|p| p == [200, 150, 100, 255]), "title memory was uploaded over the dispatch: {:?}", &texels[..4]);
+}
+
+/// The order without it: the next sync's first upload writes title memory's zeros over it. Kept to
+/// show that the test above reaches the case.
+#[test]
+fn without_the_early_load_the_next_sync_uploads_over_the_dispatch() {
+    let Some((texels, uploads)) = made_during_a_sync(9391, false, 4) else { return };
+    assert_eq!(uploads, 0);
+    assert!(texels.iter().all(|&b| b == 0), "{:?}", &texels[..4]);
+}
+
+/// Only what the GPU may write is loaded early: another texture waits for the next sync.
+#[test]
+fn a_sampled_texture_made_during_a_submissions_sync_waits_for_the_next_one() {
+    let Some((_, uploads)) = made_during_a_sync(9392, true, 0) else { return };
+    assert_eq!(uploads, 0);
 }

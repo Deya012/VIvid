@@ -884,7 +884,8 @@ pub(crate) fn view_counts() -> (usize, usize, usize, u64, u64) {
     (views.list.len(), views.index.len(), views.free.len(), SWEPT.load(Relaxed), STALE_SWEPT.load(Relaxed))
 }
 
-/// The title released `resource`: the views naming it go stale.
+/// The title released `resource`: the views naming it go stale. On macOS a view's counter is not
+/// among what it shows (no shader reads it): its release leaves the view of a resource still alive.
 pub(crate) fn forget(resource: usize) {
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
@@ -895,7 +896,9 @@ pub(crate) fn forget(resource: usize) {
         // Entries freed through a view's other resource may hold another
         // view by now.
         let hash = ViewIndex::hash(&view);
-        if views.index.find(&views.list, hash, &view) != Some(i) || !view.resources().contains(&resource) {
+        let [shown, counter] = view.resources();
+        let ends = shown == resource || (cfg!(windows) && counter == resource);
+        if views.index.find(&views.list, hash, &view) != Some(i) || !ends {
             continue;
         }
         views.index.remove(hash, i);

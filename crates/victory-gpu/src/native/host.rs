@@ -127,6 +127,15 @@ impl Drop for HeldMemories {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Pair lookups [`NativeHost::root_view`] made, for tests.
+    static ROOT_VIEWS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// What [`NativeHost::note_gpu_pages`] keeps ([`NativeHost::gpu_pages`]).
+type GpuPages = (std::collections::HashMap<u64, u64>, std::collections::HashSet<(u64, u64)>, u64);
+
 /// Buffers in the host's own memory by `(start, key)`: their end and their wrap once made.
 type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), OwnBuffer<Buf>>>;
 
@@ -294,6 +303,22 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// and every submission looked at every record of its tables. An entry's view does not change
     /// while its generation does not, and a record is only looked up here while it is current.
     named_memo: RefCell<HashMap<(u32, u32), Option<usize>>>,
+    /// `VICTORY_GPU_PAGES=1` (off unless set): a texture the GPU may write (target or unordered access) is
+    /// not uploaded for a change whose 64 KiB pages all lie under buffers the GPU was given to write
+    /// lately: transient heaps share pages between such textures and buffers, and a texture no view of
+    /// the host wrote would be filled with a buffer's bytes at every frame. A change elsewhere uploads as
+    /// before. Where the title's CPU writes the very pages a buffer of the GPU's lies over, it is not seen until
+    /// those pages change again with no such buffer over them (not merely once the buffer's age has passed); a
+    /// view of a dispatch's table counts though its shader may not write through it.
+    pub(super) gpu_pages_on: Cell<bool>,
+    /// `VICTORY_GPU_PAGES_SCAN=1`: the scanner uses them too ([`super::title::Title::drop_gpus`]).
+    pub(super) gpu_pages_scan: Cell<bool>,
+    /// `VICTORY_GPU_PAGES=1`: the 64 KiB pool pages (by pool and offset) the GPU was given to write
+    /// through buffers, each with the submission ([`Self::submissions`]) it was last given at; and the
+    /// ranges noted at this submission already.
+    gpu_pages: RefCell<GpuPages>,
+    /// `VICTORY_ARGS_IN_PLACE=1` ([`Self::translated_args`]).
+    args_in_place: Cell<bool>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
     own: OwnBuffers<B::Buffer>,
@@ -853,6 +878,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             maps: RefCell::default(),
             resources: RefCell::default(),
             named_memo: RefCell::default(),
+            gpu_pages_scan: Cell::new(std::env::var("VICTORY_GPU_PAGES_SCAN").as_deref() == Ok("1")),
+            gpu_pages_on: Cell::new(std::env::var("VICTORY_GPU_PAGES").as_deref() == Ok("1")),
+            gpu_pages: Default::default(),
+            args_in_place: Cell::new(std::env::var("VICTORY_ARGS_IN_PLACE").as_deref() == Ok("1")),
             own: RefCell::default(),
             pending_own: RefCell::default(),
             resources_epoch: std::cell::Cell::new(0),
@@ -3586,6 +3615,99 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// `VICTORY_GPU_PAGES=1`: notes the memory `cmd` writes through buffers as far as it is known.
+    fn note_gpu_buffers(&self, cmd: &Cmd<B>) {
+        match cmd {
+            Cmd::Fill { dst, len, .. } | Cmd::Copy { dst, len, .. } | Cmd::CopyTextureToBuffer { dst, len, .. } => {
+                self.note_gpu_pages(*dst, *len as u64);
+            }
+            Cmd::Dispatch { root, pso, .. } => {
+                let binding = pso.binding.as_ref();
+                for (slot, r) in root.iter().enumerate() {
+                    let Some(Root::Table(h, at)) = r else { continue };
+                    if h.kind != HeapKind::Resource {
+                        continue;
+                    }
+                    let records: Vec<[u32; 3]> = Self::table_records(h, Self::table_span(h, slot, *at, binding))
+                        .iter()
+                        .map(|r| std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes"))))
+                        .collect();
+                    let resources = self.resources.borrow();
+                    for view in crate::descriptor::views_of(&records).into_iter().flatten() {
+                        use crate::descriptor::View;
+                        if matches!(view, View::Unordered(..) | View::Placed(true, ..))
+                            && let Some(Decoded::Buffer { addr, size }) = decode(&view, &resources)
+                        {
+                            self.note_gpu_pages(addr, u64::from(size));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `VICTORY_GPU_PAGES=1`: notes that the GPU may write `[addr, addr + len)` through a buffer. Pool
+    /// pages it covers whole only: a page it shares with other memory says nothing about that.
+    pub(super) fn note_gpu_pages(&self, addr: u64, len: u64) {
+        let now = self.submissions.get();
+        let mut pages = self.gpu_pages.borrow_mut();
+        let pages = &mut *pages;
+        if pages.2 != now {
+            pages.1.clear();
+            pages.2 = now;
+        }
+        if !pages.1.insert((addr, len)) {
+            return;
+        }
+        let table = self.memory();
+        for (_, n, pool, at) in table.covering(addr as usize, addr as usize + len as usize) {
+            let Some(base) = table.pool_base(pool) else { continue };
+            // By offset in the pool: the pool's own mapping is aligned to 16 KiB, not to a page here.
+            let off = (at - base) as u64;
+            let (from, to) = (off.next_multiple_of(GPU_PAGE), off + n as u64);
+            for page in (from..to).step_by(GPU_PAGE as usize) {
+                if page + GPU_PAGE <= to {
+                    pages.0.insert(gpu_page_key(pool, page), now);
+                }
+            }
+        }
+        // Pages of long ago: the map stays as large as what a few seconds of submissions wrote.
+        if pages.0.len() > 1 << 18 {
+            pages.0.retain(|_, &mut at| at + GPU_PAGE_AGE >= now);
+        }
+    }
+
+    /// Whether the GPU was given to write all of the pages `from` (bytes into title memory `memory`,
+    /// each [`GPU_PAGE`] long) since [`GPU_PAGE_AGE`] submissions before now.
+    /// With no page, no: what changed is then not a page's doing.
+    pub(super) fn gpu_wrote_pages(&self, memory: usize, offsets: impl Iterator<Item = usize>) -> bool {
+        let mut offsets = offsets.peekable();
+        if offsets.peek().is_none() {
+            return false;
+        }
+        let pages = self.gpu_pages.borrow();
+        let now = self.submissions.get();
+        let table = self.memory();
+        offsets.all(|off| {
+            let at = memory + off;
+            // The page of the texture must be a whole page of the pool, in one run.
+            let runs = table.covering(at, at + GPU_PAGE as usize);
+            let [(_, n, pool, p)] = runs.as_slice() else { return false };
+            let Some(base) = table.pool_base(*pool) else { return false };
+            let off = (*p - base) as u64;
+            *n == GPU_PAGE as usize
+                && off.is_multiple_of(GPU_PAGE)
+                && pages.0.get(&gpu_page_key(*pool, off)).is_some_and(|&s| s + GPU_PAGE_AGE >= now)
+        })
+    }
+
+    /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn note_written_key_for_test(&self, key: usize) {
+        self.gpu_written.borrow_mut().insert(key);
+    }
+
     /// Notes the textures the tables `root` binds hold unordered access views of: what a prepared
     /// dispatch may write. More than it does write (the shader may not use every entry).
     ///
@@ -4031,14 +4153,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .ok_or_else(|| format!("root parameter {slot} {NEVER_SET}"))
         };
         let mut args = std::mem::take(&mut p.root);
+        // `VICTORY_ARGS_IN_PLACE=1` (off unless set), after BareMetalVI (GPL-3.0, debug30157, acc4207aa
+        // and c0b499a2a): every draw and dispatch comes here, a draw twice with its pixel stage; the
+        // user data goes into the argument bytes themselves, reserved once, and a root view's dwords
+        // share one pair lookup. Same bytes as without.
+        let in_place = self.args_in_place.get();
+        if in_place {
+            args.0.reserve(b.dwords * 4 + b.views.len() * 8 + 8);
+        }
         if b.dwords > 0 {
-            let mut values = vec![0u32; b.dwords];
+            let mut values = vec![0u32; if in_place { 0 } else { b.dwords }];
+            let block = if in_place { args.zeroed_dwords(b.dwords) } else { 0 };
+            // Keyed on the heap too: the pair's index depends on its size.
+            let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
             for u in &b.user_data {
-                if u.slot == DISPATCH_THREADS {
-                    values[u.index as usize] = threads.get(u.dword as usize).copied().unwrap_or(u32::MAX);
-                    continue;
-                }
-                values[u.index as usize] = match (u.root, set(u.slot)?) {
+                let value = if u.slot == DISPATCH_THREADS {
+                    threads.get(u.dword as usize).copied().unwrap_or(u32::MAX)
+                } else { match (u.root, set(u.slot)?) {
                     (RootType::Constants, Root::Constants(c)) => {
                         c.get(u.dword as usize).copied().unwrap_or(0)
                     }
@@ -4059,7 +4190,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             },
                         };
                         p.heap = Some(heap.clone());
-                        let (view, offset) = self.root_view(&heap, *a);
+                        let (view, offset) = match last_view {
+                            Some((h, at, found)) if in_place && std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
+                            _ => {
+                                let found = self.root_view(&heap, *a);
+                                last_view = Some((Rc::as_ptr(&heap), *a, found));
+                                found
+                            }
+                        };
                         match u.dword {
                             ROOT_SRV_VIEW => view,
                             ROOT_UAV_VIEW => view + 1,
@@ -4072,9 +4210,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             u.slot, u.dword
                         ));
                     }
-                };
+                } };
+                if in_place {
+                    args.set_dword(block, u.index as usize, value);
+                } else {
+                    values[u.index as usize] = value;
+                }
             }
-            args = args.constants(&values);
+            if !in_place {
+                args = args.constants(&values);
+            }
         }
         for &(slot, _) in &b.views {
             // The translator's own table, not a title root parameter: the strides of the views
@@ -4234,6 +4379,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// With `pool_windows` the root view names its window (and what it may read past it, as
     /// [`Self::resolve_root`]), which is live from now on.
     fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+        #[cfg(test)]
+        ROOT_VIEWS.with(|n| n.set(n.get() + 1));
         let mapping = self.memory.mapping_at(a);
         if !self.pool_windows {
             return addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a, None);
@@ -5478,6 +5625,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             match prepared {
                 Ok(p) => {
+                    if self.gpu_pages_on.get() {
+                        self.note_gpu_buffers(c);
+                    }
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
                         self.note_written(root, pso.binding.as_ref());
@@ -6087,6 +6237,56 @@ mod tests {
         assert!(g2 != g && c.len() == 2);
     }
 
+    /// `VICTORY_ARGS_IN_PLACE`: word for word the bytes without it, in one pair lookup a root view.
+    #[test]
+    fn translated_args_in_place_are_the_same_bytes_with_one_lookup_a_root_view() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use victory_shader::RootType;
+        use victory_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+        let root = vec![Some(Root::View(0x7000_0180)), Some(Root::Constants(vec![7, 8])), Some(Root::View(0x7000_0340))];
+        let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
+        let b = Binding {
+            dwords: 10,
+            // Dword 4 is nobody's: zero.
+            user_data: vec![
+                ud(0, 1, RootType::Constants, 1),
+                ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
+                ud(2, 0, RootType::Descriptor, ROOT_UAV_VIEW),
+                ud(3, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+                ud(5, 0, RootType::Descriptor, 0),
+                ud(6, 0, RootType::Descriptor, 1),
+                ud(7, DISPATCH_THREADS, RootType::Constants, 1),
+                ud(8, 2, RootType::Descriptor, ROOT_VIEW_OFFSET),
+                ud(9, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+            ],
+            ..Binding::default()
+        };
+        let args = |in_place: bool| {
+            h.args_in_place.set(in_place);
+            let mut p = Prep {
+                // After what is there already (a first stage's words).
+                root: RootArgs::default().constants(&[0xaaaa]),
+                ps_root: None, bufs: vec![], vertex: vec![], index: None, blit: vec![], indirect: None, count: None,
+                heap: None, heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+            };
+            ROOT_VIEWS.with(|n| n.set(0));
+            h.translated_args(&root, &b, Some(&heap), [4, 5, 6], &mut p).unwrap();
+            (p.root.0, ROOT_VIEWS.with(Cell::get))
+        };
+        let (plain, lookups) = args(false);
+        assert_eq!(lookups, 5, "off: one a dword");
+        let (placed, lookups) = args(true);
+        assert_eq!(placed, plain);
+        assert_eq!(lookups, 3, "one for the first view's dwords together, the second's, and the first's again");
+        let view = addr::pair_index(8, 1);
+        let want = RootArgs::default().constants(&[0xaaaa, 8, view, view + 1, 0x2180, 0, 0x7000_0180, 0, 5, 0x2340, 0x2180]);
+        assert_eq!(plain, want.0);
+    }
+
     #[test]
     fn root_view_looks_up_pool_table_without_rebuilding_mapping_list() {
         use super::super::memory::{PoolInfo, PoolObserver};
@@ -6200,3 +6400,14 @@ fn count_pass(memory: bool) {
     let c = if memory { &MEMORY_PASSES } else { &PLAIN_PASSES };
     c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Names the page at offset `off` of pool `pool` in [`NativeHost::gpu_pages`].
+fn gpu_page_key(pool: usize, off: u64) -> u64 {
+    ((pool as u64) << 40) | (off / GPU_PAGE)
+}
+
+/// Bytes of a page of [`NativeHost::gpu_pages`], as of a texture's page hashes.
+pub(super) const GPU_PAGE: u64 = 0x1_0000;
+/// Submissions a page the GPU was given to write stays the GPU's: a few world frames (~37 each), as
+/// the GPU may run the work that writes it after the memory was last read.
+pub(super) const GPU_PAGE_AGE: u64 = 256;

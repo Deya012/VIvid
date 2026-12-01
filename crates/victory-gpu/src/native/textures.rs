@@ -54,7 +54,7 @@ pub(super) mod switch {
     /// (2026-11-27): faces with eyes and hair, the best picture so far.
     pub const COPY_FULL: u32 = 2;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL;
+    const DEFAULT_ON: u32 = COPY_FULL | LOAD_BEFORE_WRITE;
     /// `VICTORY_BAKE_SOURCES=1`: before a draw that takes its textures from the heap at indices
     /// in its constants, those textures are made, shown and read again (`bake.rs`).
     pub const BAKE_SOURCES: u32 = 4;
@@ -65,12 +65,17 @@ pub(super) mod switch {
     /// heap index in a raw buffer of a bound table, at a byte offset their root constants give,
     /// are made, shown and read (`bake.rs`).
     pub const TABLE_TEXTURE_INDICES: u32 = 16;
-    const NAMES: [(&str, u32); 5] = [
+    /// `VICTORY_LOAD_BEFORE_WRITE` (on unless `0`): a texture the GPU may write that was made after
+    /// a submission's sync read title memory takes its first upload before that submission's work
+    /// ([`super::Title::load_before_gpu_writes`]).
+    pub const LOAD_BEFORE_WRITE: u32 = 32;
+    const NAMES: [(&str, u32); 6] = [
         ("VICTORY_PLACED_SHARE", SHARE),
         ("VICTORY_COPY_FULL", COPY_FULL),
         ("VICTORY_BAKE_SOURCES", BAKE_SOURCES),
         ("VICTORY_REMIRROR", REMIRROR),
         ("VICTORY_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
+        ("VICTORY_LOAD_BEFORE_WRITE", LOAD_BEFORE_WRITE),
     ];
 
     #[cfg(test)]
@@ -866,7 +871,16 @@ struct Watch {
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: HashMap<usize, u64>,
+    /// Whether the scanner hashes the pages of render targets ([`Title::drop_gpus`]), their hashes at
+    /// its last read of each, and the pages it found changed since a submission last asked: `None`
+    /// once a change was found with nothing to compare its pages with.
+    by_page: bool,
+    pages: HashMap<usize, Vec<crate::native::content_hash::Hash>>,
+    moved: HashMap<usize, Moved>,
 }
+
+/// The pages of a texture's memory ([`super::host::GPU_PAGE`] each) that changed, if known.
+type Moved = Option<std::collections::BTreeSet<usize>>;
 
 impl Watch {
     /// Texture `key` is gone. Its hash goes with it: the key (an object's address, a placement)
@@ -879,6 +893,8 @@ impl Watch {
         self.seen.remove(&key);
         self.partial.remove(&key);
         self.epoch.remove(&key);
+        self.pages.remove(&key);
+        self.moved.remove(&key);
     }
 }
 
@@ -898,32 +914,46 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
 /// it, and marks those that changed since they were last read whole.
 fn scan_round(watched: &Watched, buf: &mut [u8]) {
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
-        let Watch { entries, pools, seen, partial, epoch, .. } = w;
+        let Watch { entries, pools, seen, partial, epoch, pages, moved, .. } = w;
+        pages.retain(|k, _| entries.contains_key(k));
+        moved.retain(|k, _| entries.contains_key(k));
         pools.retain(|k, _| entries.contains_key(k));
         seen.retain(|k, _| entries.contains_key(k));
         partial.retain(|k| entries.contains_key(k));
         epoch.retain(|k, _| entries.contains_key(k));
         entries.iter().map(|(&k, &v)| (k, v)).collect()
     });
+    let limit = ScanLimit::from_env();
+    let total: u64 = list.iter().map(|(_, e)| e.1 as u64).sum();
+    let (started, mut read) = (std::time::Instant::now(), 0);
     for &(key, entry) in &list {
         let (at, size, target, _) = entry;
+        let from = read;
+        read += size as u64;
         // What it is compared with; `None` (skipped) if it was released since the list.
         let known = |w: &Watch| {
             (w.entries.get(&key) == Some(&entry))
                 .then(|| (w.seen.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
         };
-        let Some((state @ (before, _), was_partial, pool)) = watch_in(watched, |w| {
-            known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned()))
+        let Some((state @ (before, _), was_partial, pool, by_page)) = watch_in(watched, |w| {
+            known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned(), target && w.by_page))
         }) else {
             continue;
         };
+        const PAGE: usize = super::host::GPU_PAGE as usize;
+        let mut pages = Vec::new();
         let mut h = crate::native::content_hash::Hasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
             unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
             h.update(&buf[..n]);
-            scan_pace(n);
+            if by_page && buf.len().is_multiple_of(PAGE) {
+                pages.extend(buf[..n].chunks(PAGE).map(crate::native::content_hash::hash));
+            }
+            if let Some(ahead) = limit.sleep(from + (off + n) as u64, total, started.elapsed()) {
+                std::thread::sleep(ahead);
+            }
         }
         let h = h.finalize();
         watch_in(watched, |w| {
@@ -938,28 +968,68 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
                 w.partial.remove(&key);
             }
             w.seen.insert(key, h);
+            let was = if by_page { w.pages.insert(key, pages).unwrap_or_default() } else { Vec::new() };
             if before != Some(h) && !(target && before.is_none()) {
                 w.dirty.insert(key);
+                if by_page {
+                    // Compared with the scanner's own last read: what a submission read since is
+                    // among these too, which can only have it read again.
+                    let now = &w.pages[&key];
+                    let known = !unreadable && !was_partial && !was.is_empty() && was.len() == now.len();
+                    let changed = known.then(|| (0..now.len()).filter(|&i| was[i] != now[i]).collect::<Vec<_>>());
+                    let moved = w.moved.entry(key).or_insert_with(|| Some(Default::default()));
+                    match (changed, moved.as_mut()) {
+                        (Some(changed), Some(m)) if !changed.is_empty() => m.extend(changed),
+                        _ => *moved = None,
+                    }
+                }
             }
         });
     }
 }
 
-/// `VICTORY_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
-/// (unset or 0: as fast as it can, as before). The scanner touches every watched texture's
-/// memory each round; on a Mac near its memory limit that keeps pulling the title's cold texture
-/// pages back out of the compressor. With a limit, a write to a texture that is neither hot nor
-/// blank is seen later (a round takes the watched bytes divided by the rate).
-fn scan_pace(bytes: usize) {
-    static RATE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let Some(rate) = *RATE.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_SCAN_MBPS").ok()?.parse::<u64>().ok().filter(|&n| n > 0)
-    }) else {
-        return;
-    };
-    // The time `bytes` are allowed to take at `rate` MiB a second, slept after the read.
-    let nanos = (bytes as u64).saturating_mul(1_000_000_000) / (rate << 20);
-    std::thread::sleep(std::time::Duration::from_nanos(nanos));
+/// How fast a round of the scanner may go (neither set: as fast as it can, as before). The scanner
+/// touches every watched texture's memory each round; on a Mac near its memory limit that keeps pulling
+/// the title's cold texture pages back out of the compressor. A write to a texture that is neither hot
+/// nor blank is seen at the round after it: while the watched set stays what it is, at most a round (and
+/// the 5 ms between two) after the write, at most two when textures come and go (a texture may be read
+/// first in one round and last in the next), then at the next submission.
+/// * `VICTORY_TEXTURE_SCAN_MBPS=<n>`: at most `n` MiB a second, so a round takes the watched bytes
+///   divided by the rate, however many they are.
+/// * `VICTORY_TEXTURE_SCAN_ROUND_MS=<n>`: a round is spread over `n` ms (or takes what reading takes,
+///   if longer): the delay is what is set, not the rate.
+#[derive(Clone, Copy, Default)]
+struct ScanLimit {
+    mbps: Option<u64>,
+    round_ms: Option<u64>,
+}
+
+impl ScanLimit {
+    fn from_env() -> ScanLimit {
+        static LIMIT: std::sync::OnceLock<ScanLimit> = std::sync::OnceLock::new();
+        let read = |name| std::env::var(name).ok()?.parse::<u64>().ok().filter(|&n| n > 0);
+        *LIMIT.get_or_init(|| ScanLimit {
+            mbps: read("VICTORY_TEXTURE_SCAN_MBPS"),
+            round_ms: read("VICTORY_TEXTURE_SCAN_ROUND_MS"),
+        })
+    }
+
+    /// When, from a round's start, `read` of its `total` bytes may have been read.
+    fn due(&self, read: u64, total: u64) -> std::time::Duration {
+        let of = |nanos: u128, whole: u64| std::time::Duration::from_nanos((nanos / u128::from(whole.max(1))) as u64);
+        let rate = self.mbps.map_or(Default::default(), |n| of(u128::from(read) * 1_000_000_000, n << 20));
+        let round = self.round_ms.map_or(Default::default(), |ms| of(u128::from(ms) * 1_000_000 * u128::from(read), total));
+        rate.max(round)
+    }
+
+    /// What to sleep after `read` bytes, `elapsed` into the round: nothing below a millisecond, which a
+    /// sleep of a thread of low class overshoots. Against the round's start, so that what the reading
+    /// took, and what a sleep took too much, come off the next one (slept after each read by its size
+    /// alone, 256 MiB a second was 0.16 GiB a second, and 1024 was 0.53).
+    fn sleep(&self, read: u64, total: u64, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+        let ahead = self.due(read, total).saturating_sub(elapsed);
+        (ahead >= std::time::Duration::from_millis(1) || read >= total && !ahead.is_zero()).then_some(ahead)
+    }
 }
 
 /// For the trace: placements of a description whose copy the host still had, and those of them
@@ -1028,6 +1098,8 @@ pub struct Tracked<B: ResourceBackend> {
     /// The GPU wrote it (a copy, draw, clear or dispatch): its host texture holds what title
     /// memory does not, and is never filled from that memory again.
     gpu_written: bool,
+    /// The hashes of its memory's 64 KiB pages at the last read of it whole, if wanted.
+    pages: Vec<crate::native::content_hash::Hash>,
     /// The submission ([`Budget::serial`]) it was last named or shown at: the texture budget gives
     /// up the least recently used first.
     used: u64,
@@ -1039,6 +1111,11 @@ impl<B: ResourceBackend> Tracked<B> {
     fn kept_from_memory(&self) -> bool {
         self.gpu_written && (self.uploads > 0 || self.info.render_target())
     }
+}
+
+/// Whether the pages of a texture of this description are hashed for [`NativeHost::gpu_pages_on`].
+fn by_page(on: bool, info: &TextureInfo) -> bool {
+    on && info.flags & (RENDER_TARGET | UNORDERED_ACCESS) != 0
 }
 
 /// The other format of an sRGB pair.
@@ -1497,6 +1574,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
+        // Another content than the pages read last: they say nothing about the next change.
+        t.pages.clear();
         if self.back.logged.insert(key) {
             tracing::info!(texture = key, ?described, layout = ?info.layout.desc, "a GPU-written texture is copied back into title memory");
         }
@@ -1633,6 +1712,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 #[cfg(target_os = "macos")]
                 target_views: Vec::new(),
                 gpu_written: false,
+                pages: Vec::new(),
                 used: self.budget.serial,
             },
         );
@@ -1937,6 +2017,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Another texture under this key: what is being read for the old one is not uploaded.
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
+        t.pages.clear();
         (t.hot_until, t.blank, t.partial, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, false, 0, 0);
         #[cfg(target_os = "macos")]
         t.target_views.clear();
@@ -2000,6 +2081,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
         let hash = crate::native::content_hash::hash(&tiled);
         (t.gpu_written, t.last, t.probe) = (false, Some(hash), None);
+        t.pages.clear();
         // Every level holds texels: a level that reads zero later is uploaded as zeros.
         (t.uploads, t.uploaded_mips) = (t.uploads.max(1), u32::MAX);
         let entry = (t.info.memory as usize, t.info.size, false, t.serial);
@@ -2518,6 +2600,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.sync(jobs);
     }
 
+    /// Takes the first upload of the textures not uploaded yet that the GPU may write (a view for
+    /// unordered access, or marked by [`Self::gpu_written`]), before a submission's work runs. A
+    /// submission reads title memory without the lock; a texture made meanwhile (a view created
+    /// by another thread) was left to the next sync, which wrote title memory (often zeros) over
+    /// what this work wrote (BareMetalVI 5128ad786, bulbulogludemir, GPL-3.0).
+    pub fn load_before_gpu_writes(&mut self) {
+        let keys: Vec<usize> = self
+            .unloaded
+            .iter()
+            .copied()
+            .filter(|k| self.textures.get(k).is_some_and(|t| t.gpu_written || t.info.flags & UNORDERED_ACCESS != 0))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for k in &keys {
+            self.unloaded.remove(k);
+        }
+        let jobs = self.jobs(keys);
+        self.sync(jobs);
+    }
+
     /// Reads `jobs` and uploads what changed.
     pub(super) fn sync(&mut self, jobs: Vec<Job>) {
         for batch in batches(jobs) {
@@ -2569,12 +2673,52 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
-        watch(|w| std::mem::take(&mut w.dirty))
+        let guard = self.host.gpu_pages_scan.get();
+        let (mut dirty, moved) = watch(|w| {
+            w.by_page |= guard;
+            (std::mem::take(&mut w.dirty), std::mem::take(&mut w.moved))
+        });
+        if guard && self.host.gpu_pages_on.get() {
+            self.drop_gpus(&mut dirty, &moved);
+        }
+        dirty
+    }
+
+    /// `VICTORY_GPU_PAGES_SCAN=1` with `VICTORY_GPU_PAGES=1`: takes out of `dirty` the render targets
+    /// whose changed pages (`moved`, the scanner's) the GPU was given to write through buffers, all of
+    /// them, by the rule `sync_apply` has for what a submission reads: these are then not read at all,
+    /// where that rule reads them whole to keep them as they are. A page no buffer of the GPU's lies over
+    /// still brings the target's memory in: what the CPU writes into a target is seen. (Not what it writes into a page the GPU was also given to write within
+    /// `GPU_PAGE_AGE` submissions; nothing here can tell the two apart.)
+    fn drop_gpus(&self, dirty: &mut std::collections::HashSet<usize>, moved: &HashMap<usize, Moved>) {
+        dirty.retain(|key| {
+            let Some(Some(pages)) = moved.get(key) else { return true };
+            let gpus = self.textures.get(key).is_some_and(|t| {
+                t.info.render_target()
+                    && t.uploads > 0
+                    && !pages.is_empty()
+                    && self.host.gpu_wrote_pages(t.info.memory as usize, pages.iter().map(|p| p * super::host::GPU_PAGE as usize))
+            });
+            #[cfg(target_os = "macos")]
+            victory_metal::frame_time::count(victory_metal::frame_time::Metric::GpuPagesKept, u64::from(gpus));
+            !gpus
+        });
     }
 
     /// Snapshot only CPU metadata. No Rc or Metal object may cross the unlocked interval.
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
+        self.probe_jobs_in(crate::frame::current(), probe_per_frame())
+    }
+
+    /// [`Self::probe_jobs`] in frame `frame`, its probes on one budget a frame if `per_frame`: the two
+    /// rounds share `2 * PROBE_BUDGET` over the submissions of a frame, not of each submission; one
+    /// after the frame's time is spent probes only the [`MIN_SYNC_HOT`] minimum. A write to a hot or
+    /// blank texture can then be noticed later than without (within `n / MIN_SYNC_HOT` submissions for
+    /// `n` of them), unless the scanner finds it first. After BareMetalVI (GPL-3.0): f004da138 (Nick)
+    /// and 656cfc612 (Sheffy007).
+    #[cfg(target_os = "macos")]
+    fn probe_jobs_in(&mut self, frame: u64, per_frame: bool) -> (Vec<Job>, ProbeJobs) {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
@@ -2585,9 +2729,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.hot_until != 0
         });
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
+        // Frame 0: before the first frame wait ended (loading), nothing starts a new frame's budget.
+        let budget = budget_left(per_frame && frame != 0, &mut self.probe_frame, frame);
+        // Nothing of the frame's time is left: only the minimum is read, so only it is copied.
+        let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
         let snapshot = |keys: &[usize], cursor: usize| {
             keys.iter().cycle().skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
-                .take(keys.len().min(PROBE_JOBS)).filter_map(|key| {
+                .take(keys.len().min(cap)).filter_map(|key| {
                     let t = self.textures.get(key)?;
                     Some(ProbeJob {
                         key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
@@ -2597,6 +2745,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let jobs = ProbeJobs {
             memory: self.host.memory(), serial,
+            budget, frame,
             rounds: [snapshot(&self.hot_keys, self.hot_cursor), snapshot(&self.blank_keys, self.blank_cursor)],
         };
         (initial, jobs)
@@ -2605,6 +2754,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Reject results if release/replacement, an upload/copy-back, or GPU ownership intervened.
     #[cfg(target_os = "macos")]
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {
+        if self.probe_frame.0 == results.frame {
+            self.probe_frame.1 += results.spent;
+        }
         let mut dirty = std::collections::HashSet::new();
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
@@ -2650,6 +2802,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 dimension: t.info.dimension,
                 layout: t.info.layout.clone(),
                 last: t.last,
+                by_page: by_page(self.host.gpu_pages_on.get(), &t.info),
                 uploaded_mips: t.uploaded_mips,
                 partial: t.partial,
                 skip: self.host.dropped_count(key),
@@ -2702,6 +2855,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // What a probe of this memory reads: the next one reports a write since, not this
             // content again (a texture's first probe used to, and that was a whole read wasted).
             let sampled = t.probe.replace(r.probe);
+            // Every page that changed is one the GPU was given to write through a buffer: not the
+            // title's, and not what this texture shows.
+            // Pages that could not be read were hashed as zeros: nothing to compare the next read with.
+            let pages = if r.unreadable { Vec::new() } else { r.pages };
+            let before = std::mem::replace(&mut t.pages, pages);
+            let gpus = !before.is_empty()
+                && t.uploads > 0
+                && !r.unreadable
+                && t.last != Some(r.hash)
+                && before.len() == t.pages.len()
+                && host.gpu_wrote_pages(
+                    t.info.memory as usize,
+                    before.iter().zip(&t.pages).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i * super::host::GPU_PAGE as usize),
+                );
+            if gpus {
+                #[cfg(target_os = "macos")]
+                victory_metal::frame_time::count(victory_metal::frame_time::Metric::GpuPagesKept, 1);
+                t.last = Some(r.hash);
+                read.push((key, entry, r.hash, r.unreadable));
+                cost.unchanged += 1;
+                continue;
+            }
             // `last` again: a copy back into title memory may have moved it meanwhile.
             let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
                 // Nothing changed since the last upload: if its previous write missed the samples,
@@ -2816,20 +2991,27 @@ impl ProbeJob {
 pub(super) struct ProbeJobs {
     memory: Arc<PoolTable>,
     serial: u64,
+    /// The time each round may take ([`budget_left`]), and the frame it is taken from.
+    budget: std::time::Duration,
+    frame: u64,
     rounds: [Vec<ProbeJob>; 2],
 }
 #[cfg(target_os = "macos")]
 pub(super) struct ProbeResults {
     serial: u64,
+    frame: u64,
+    /// What the rounds took together.
+    spent: std::time::Duration,
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
+    let started = std::time::Instant::now();
     let mut scratch = Vec::new();
     let mut rounds = [Vec::new(), Vec::new()];
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
-        let until = std::time::Instant::now() + PROBE_BUDGET;
+        let until = std::time::Instant::now() + jobs.budget;
         for job in entries {
             if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
             let sample = if round == 0 {
@@ -2840,8 +3022,26 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
         #[cfg(target_os = "macos")]
         victory_metal::frame_time::count(victory_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
     }
-    ProbeResults { serial: jobs.serial, rounds }
+    ProbeResults { serial: jobs.serial, frame: jobs.frame, spent: started.elapsed(), rounds }
 }
+
+/// `VICTORY_PROBE_PER_FRAME=1` (off unless set): [`Title::probe_jobs_in`].
+#[cfg(target_os = "macos")]
+fn probe_per_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PROBE_PER_FRAME").as_deref() == Ok("1"))
+}
+
+/// The time left for each round of probes: off, each submission has the whole of [`PROBE_BUDGET`] a round; on,
+/// half of what `state` (a frame, and what its probes have taken) leaves of two.
+#[cfg(target_os = "macos")]
+fn budget_left(on: bool, state: &mut (u64, std::time::Duration), frame: u64) -> std::time::Duration {
+    if !on || state.0 != frame {
+        *state = (frame, std::time::Duration::ZERO);
+    }
+    PROBE_BUDGET.saturating_sub(state.1 / 2)
+}
+
 
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock
 /// so that [`prepare`] runs without it.
@@ -2856,6 +3056,8 @@ pub(super) struct Job {
     layout: Layout,
     /// The hash of what the host texture holds: memory that still hashes to it is not detiled.
     last: Option<crate::native::content_hash::Hash>,
+    /// Whether its pages' hashes are wanted ([`NativeHost::gpu_pages_on`]).
+    by_page: bool,
     uploaded_mips: u32,
     /// Whether an earlier whole read met an unmapped or protected range.
     partial: bool,
@@ -2875,6 +3077,8 @@ struct Ready {
     unreadable: bool,
     /// All zeros.
     blank: bool,
+    /// The hashes of its 64 KiB pages, if wanted.
+    pages: Vec<crate::native::content_hash::Hash>,
     /// Detiled levels, bitmask of mips detiled, and how that went; `None` when the host texture
     /// holds this content already.
     levels: Option<(Vec<Level>, u32, Result<(), String>)>,
@@ -2953,6 +3157,11 @@ impl Job {
             probe,
             unreadable,
             blank,
+            pages: if self.by_page {
+                tiled.chunks(super::host::GPU_PAGE as usize).map(crate::native::content_hash::hash).collect()
+            } else {
+                Vec::new()
+            },
             levels,
             cost: [read, hashed - read, started.elapsed() - hashed],
         }
@@ -3934,6 +4143,151 @@ mod tests {
         assert!(rest.iter().copied().eq(20_000..30_000));
     }
 
+    /// What the GPU's buffers write under a target nothing drew into is not read again, and what the
+    /// CPU writes into it is, alone or at the same time.
+    #[test]
+    fn the_scanners_page_guard_sees_a_cpu_write_into_a_target() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        const PAGE: usize = super::super::host::GPU_PAGE as usize;
+        let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+        let mem = victory_metal::mem::Alias::new(4 * PAGE).unwrap();
+        let pool = PoolInfo { id: 9311, base: mem.primary as usize, len: mem.len, memory_entry: None };
+        let mut t = Title::new(metal, Default::default());
+        t.host.memory().pool_created(&pool);
+        t.host.memory().mapped(mem.alias as usize, mem.len, &pool, 0);
+        let write = |at: usize, len: usize, byte: u8| {
+            // SAFETY: within the mapping, which nothing else writes.
+            unsafe { std::ptr::write_bytes(mem.alias.add(at), byte, len) }
+        };
+        write(0, 2 * PAGE, 0x11);
+        // A render target of two pages (128x256, four bytes a texel).
+        let res = crate::resource::test_texture_at(mem.alias as u64, (128, 256), 1, 28, victory_formats::texture::Swizzle::LINEAR.0, 1);
+        let info = crate::resource::texture_info(res).unwrap();
+        assert!(info.render_target() && info.size == 2 * PAGE);
+        let key = res as usize;
+        t.texture_created(key, info);
+        assert!(t.realize(key));
+        // One that has been filled from memory once.
+        let jobs = t.jobs(vec![key]);
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(key), 1);
+
+        let w = watched([(key, (mem.alias as usize, 2 * PAGE, true, 0))]);
+        watch_in(&w, |w| w.by_page = true);
+        let mut buf = vec![0u8; 2 * PAGE];
+        // A round, and what is left to read of what it found.
+        let mut round = |t: &Title<victory_metal::metal::Metal>| {
+            scan_round(&w, &mut buf);
+            let (mut dirty, moved) = watch_in(&w, |w| (std::mem::take(&mut w.dirty), std::mem::take(&mut w.moved)));
+            let found = dirty.contains(&key);
+            t.drop_gpus(&mut dirty, &moved);
+            (found, dirty.contains(&key))
+        };
+        assert_eq!(round(&t), (false, false), "the baseline");
+        write(PAGE, PAGE, 0x22);
+        assert_eq!(round(&t), (true, true), "a change no buffer of the GPU's explains");
+        t.host.note_gpu_pages((mem.alias as usize + PAGE) as u64, PAGE as u64);
+        write(PAGE, PAGE, 0x33);
+        assert_eq!(round(&t), (true, false), "the GPU's page alone");
+        write(PAGE, PAGE, 0x44);
+        write(16, 16, 0x55);
+        assert_eq!(round(&t), (true, true), "the CPU's write beside the GPU's");
+        write(16, 16, 0x66);
+        assert_eq!(round(&t), (true, true), "and alone");
+        // Two rounds before a submission asks: the CPU's change is not forgotten for the GPU's after it.
+        write(16, 16, 0x77);
+        scan_round(&w, &mut vec![0u8; 2 * PAGE]);
+        write(PAGE, PAGE, 0x88);
+        assert_eq!(round(&t), (true, true), "both rounds' pages");
+        // Not filled from memory yet: its first change is read whatever wrote it.
+        t.textures.get_mut(&key).unwrap().uploads = 0;
+        write(PAGE, PAGE, 0x99);
+        assert_eq!(round(&t), (true, true), "never uploaded");
+
+        t.texture_released(key);
+    }
+
+    /// `VICTORY_GPU_PAGES`: what the host holds is another content than memory's though no page changed since
+    /// the last read (a copy back moved `last`, or what it held was replaced): memory comes back, as without.
+    /// And a page that could not be read then is not one known to have changed under the GPU's buffer.
+    #[test]
+    fn only_a_page_known_to_have_changed_is_left_to_the_gpus_buffers() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        const PAGE: usize = super::super::host::GPU_PAGE as usize;
+        let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+        let mem = victory_metal::mem::Alias::new(4 * PAGE).unwrap();
+        let pool = PoolInfo { id: 9312, base: mem.primary as usize, len: mem.len, memory_entry: None };
+        let mut t = Title::new(metal, Default::default());
+        t.host.memory().pool_created(&pool);
+        t.host.memory().mapped(mem.alias as usize, mem.len, &pool, 0);
+        let write = |at: usize, byte: u8| {
+            // SAFETY: within the mapping, which nothing else writes.
+            unsafe { std::ptr::write_bytes(mem.alias.add(at), byte, PAGE) }
+        };
+        (write(0, 0x11), write(PAGE, 0x11));
+        let res = crate::resource::test_texture_at(mem.alias as u64, (128, 256), 1, 28, victory_formats::texture::Swizzle::LINEAR.0, 1);
+        let info = crate::resource::texture_info(res).unwrap();
+        let key = res as usize;
+        t.texture_created(key, info);
+        assert!(t.realize(key));
+        let uploads = |t: &mut Title<victory_metal::metal::Metal>, on: bool| {
+            t.host.gpu_pages_on.set(on);
+            let before = t.uploads_of(key);
+            let jobs = t.jobs(vec![key]);
+            t.sync(jobs);
+            t.uploads_of(key) - before
+        };
+        assert_eq!(uploads(&mut t, true), 1, "the first upload");
+        for on in [true, false, true] {
+            assert_eq!(uploads(&mut t, true), 0, "read unchanged");
+            t.textures.get_mut(&key).unwrap().last = Some(crate::native::content_hash::hash(b"a copy back"));
+            assert_eq!(uploads(&mut t, on), 1, "the pages changed: none; option: {on}");
+        }
+        // Read while a part of it could not be: its pages say nothing.
+        t.host.note_gpu_pages((mem.alias as usize + PAGE) as u64, PAGE as u64);
+        let jobs = t.jobs(vec![key]);
+        let mut prepared = prepare(&jobs);
+        prepared.ready[0].unreadable = true;
+        t.sync_apply(prepared);
+        write(PAGE, 0x22);
+        assert_eq!(uploads(&mut t, true), 1, "a page that may have been unreadable");
+        write(PAGE, 0x33);
+        assert_eq!(uploads(&mut t, true), 0, "one known to have changed, under the buffer");
+        t.texture_released(key);
+    }
+
+    /// A reader whose reads take time and whose sleeps take a millisecond too long still keeps the rate
+    /// set, and a round set to a length takes it whatever the bytes.
+    #[test]
+    fn the_scanner_keeps_the_rate_and_the_round_it_is_given() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // `count` reads of `size` bytes of 100 us each; what the round takes.
+        let round = |limit: ScanLimit, count: u64, size: u64| {
+            let mut now = Duration::ZERO;
+            for i in 1..=count {
+                now += Duration::from_micros(100);
+                if let Some(d) = limit.sleep(i * size, count * size, now) {
+                    now += d + ms(1);
+                }
+            }
+            now
+        };
+        let rate = ScanLimit { mbps: Some(256), round_ms: None };
+        for (count, size) in [(1024, 1 << 20), (16 * 1024, 64 << 10)] {
+            let took = round(rate, count, size);
+            assert!(took >= ms(4000) && took <= ms(4002), "1 GiB at 256 MiB/s in {took:?}");
+        }
+        let spread = ScanLimit { mbps: None, round_ms: Some(3000) };
+        for count in [1000, 20_000] {
+            let took = round(spread, count, 64 << 10);
+            assert!(took >= ms(3000) && took <= ms(3002), "{count} textures in {took:?}");
+        }
+        // Reading that takes longer than the round set is not held back further.
+        assert_eq!(round(spread, 40_000, 64 << 10), ms(4000));
+        assert_eq!(round(ScanLimit::default(), 1000, 1 << 20), ms(100), "unset: no sleep");
+    }
+
     fn watched(entries: impl Into<HashMap<usize, (usize, usize, bool, u64)>>) -> Watched {
         Watched::new(Some(Watch { entries: entries.into(), ..Default::default() }))
     }
@@ -4451,7 +4805,7 @@ mod tests {
             partial: false,
             blank: false,
             target_views: Vec::new(),
-            gpu_written: false,
+            gpu_written: false, pages: Vec::new(),
         };
 
         // 1. Explicit trace removing entries after wraparound (`cursor = 4` on 6 entries `[0..6]`,
@@ -4605,7 +4959,7 @@ mod tests {
                         partial: false,
                         blank: false,
                         target_views: Vec::new(),
-                        gpu_written: false,
+                        gpu_written: false, pages: Vec::new(),
                     },
                 )
             })
@@ -4763,7 +5117,7 @@ mod offlock_probe_tests {
             unchanged_whole: 0, skipped: 0, partial: false, blank: false,
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
-            gpu_written: false, used: 0,
+            gpu_written: false, pages: Vec::new(), used: 0,
         }
     }
 
@@ -4820,6 +5174,70 @@ mod offlock_probe_tests {
         assert!(line.contains("linear 2 (0 MiB), of them zero-copy candidates (2D, one level, not block-compressed) 2 "), "{line}");
         assert!(line.contains("one level 2 "), "{line}");
         assert!(line.contains("<256: 2 "), "{line}");
+    }
+
+    #[test]
+    fn probes_of_a_frame_share_one_budget_when_asked() {
+        let ms = std::time::Duration::from_millis;
+        let mut state = Default::default();
+        assert_eq!(budget_left(true, &mut state, 7), PROBE_BUDGET, "the first submission of a frame");
+        state.1 += ms(1);
+        assert_eq!(budget_left(true, &mut state, 7), PROBE_BUDGET - ms(1) / 2);
+        state.1 += 2 * PROBE_BUDGET;
+        assert_eq!(budget_left(true, &mut state, 7), std::time::Duration::ZERO, "spent");
+        assert_eq!(budget_left(true, &mut state, 8), PROBE_BUDGET, "the next frame");
+        state.1 += 2 * PROBE_BUDGET;
+        assert_eq!(budget_left(false, &mut state, 8), PROBE_BUDGET, "off: each submission has its own");
+        assert_eq!(state.1, std::time::Duration::ZERO);
+    }
+
+    /// Before the first frame wait ends (frame 0: loading) there is no frame to share a budget over: every
+    /// submission has its own, as BareMetalVI's probes once a frame have it (f9f327891).
+    #[test]
+    fn probes_before_the_first_frame_keep_a_budget_a_submission() {
+        let zero = [0u8; 256];
+        let mut t = fixture(&zero, MIN_SYNC_HOT * 4);
+        t.probe_frame = (0, 2 * PROBE_BUDGET);
+        let (_, jobs) = t.probe_jobs_in(0, true);
+        assert_eq!((jobs.budget, jobs.rounds[0].len()), (PROBE_BUDGET, MIN_SYNC_HOT * 4), "frame 0");
+        t.probe_frame = (1, 2 * PROBE_BUDGET);
+        let (_, jobs) = t.probe_jobs_in(1, true);
+        assert_eq!((jobs.budget, jobs.rounds[0].len()), (std::time::Duration::ZERO, MIN_SYNC_HOT), "frame 1, spent");
+    }
+
+    /// After 656cfc612 (Sheffy007, GPL-3.0): with the frame's time spent a submission copies and reads
+    /// the minimum, a blank texture's write still found within a full turn of the minimum.
+    #[test]
+    fn a_spent_frame_probes_the_minimum_and_still_reaches_every_blank_texture() {
+        const N: usize = MIN_SYNC_HOT * 4;
+        let (zero, mut written) = ([0u8; 256], [0u8; 256]);
+        written[0] = 9;
+        let mut t = fixture(&zero, 0);
+        for key in 0..N {
+            // The last in turn is the one the title wrote.
+            let mut b = tracked(if key == N - 1 { &written } else { &zero }, key);
+            (b.hot_until, b.blank) = (0, true);
+            t.textures.insert(key, b);
+            t.blank_keys.push(key);
+        }
+        t.probe_frame = (11, 2 * PROBE_BUDGET);
+        let (_, off) = t.probe_jobs_in(11, false);
+        assert_eq!((off.budget, off.rounds[1].len()), (PROBE_BUDGET, N), "off: each submission has its own");
+        t.probe_frame = (11, 2 * PROBE_BUDGET);
+        let mut turns = 0;
+        let found = loop {
+            let (_, jobs) = t.probe_jobs_in(11, true);
+            assert_eq!((jobs.budget, jobs.rounds[1].len()), (std::time::Duration::ZERO, MIN_SYNC_HOT), "spent");
+            let results = read_probes(jobs);
+            assert_eq!(results.rounds[1].len(), MIN_SYNC_HOT);
+            turns += 1;
+            if t.apply_probes(results).iter().any(|j| j.key == N - 1) || turns > N {
+                break turns;
+            }
+        };
+        assert_eq!(found, N.div_ceil(MIN_SYNC_HOT), "submissions until the write is found");
+        let (_, next) = t.probe_jobs_in(12, true);
+        assert_eq!((next.budget, next.rounds[1].len()), (PROBE_BUDGET, N - 1), "the next frame");
     }
 
     #[test]

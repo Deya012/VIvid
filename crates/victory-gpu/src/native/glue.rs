@@ -459,6 +459,11 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
+        // Textures made while this submission read title memory without the lock: their first
+        // upload goes before the work below, not at the next sync, over what it wrote.
+        if unlocked && super::textures::switch::on(super::textures::switch::LOAD_BEFORE_WRITE) {
+            t.load_before_gpu_writes();
+        }
         if t.ensure_queue(queue as usize).is_err() {
             t.let_named_go(named);
             return;
@@ -1199,10 +1204,17 @@ pub(crate) fn pipeline_released(pipeline: This) {
 
 pub(crate) fn resource_released(res: This) {
     drain_host();
-    with_title_kind(Metric::HoldResource, |t| {
+    // Its views go stale, before its memory can be another object's: their records left in a heap
+    // would name that one. With the entries, under the title's lock: a table check between the two
+    // would let go of what shows the object while its entry still does.
+    let told = with_title_kind(Metric::HoldResource, |t| {
+        crate::descriptor::forget(res as usize);
         t.host.release_resource(res as usize);
         t.texture_released(res as usize);
     });
+    if told.is_none() {
+        crate::descriptor::forget(res as usize);
+    }
 }
 
 /// Hands a dropping host-memory allocation to the native host if any live or pending `own_buffer`
