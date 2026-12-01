@@ -1570,6 +1570,21 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatched(root, pso, d).map_err(|e| {
+            // SAFETY: a plain query. A lost device fails whatever call comes next with no reason.
+            match unsafe { self.device.GetDeviceRemovedReason() } {
+                Ok(()) => e,
+                Err(reason) => format!("{e} (device removed: {reason:?})"),
+            }
+        })
+    }
+
+    fn dispatched(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+    ) -> Result<Vec<Vec<u32>>, String> {
         let _guard = self.lock_warp();
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
