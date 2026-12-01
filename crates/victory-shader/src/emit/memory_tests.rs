@@ -2351,7 +2351,7 @@ fn marks_param(stages: &[&HostShader]) -> u32 {
 
 /// The marks, their bitmap and, where the shader takes them, the view addresses (all zeros) of a
 /// compute shader without title memory.
-fn mark_roots(shader: &HostShader, marks: Vec<u32>, bitmap: Root) -> Vec<(u32, Root)> {
+pub(super) fn mark_roots(shader: &HostShader, marks: Vec<u32>, bitmap: Root) -> Vec<(u32, Root)> {
     assert!(shader.view_marks && !shader.memory && !shader.memory_writes);
     let at = marks_param(&[shader]);
     let mut roots = vec![(at, Root::View { srv: true, data: marks }), (at + 1, bitmap)];

@@ -2129,8 +2129,7 @@ fn image_atomics_of_64_bits() {
             }
             let mut roots = vec![(0, Root::Constants(ud))];
             if locks {
-                roots.push((1, Root::View { srv: true, data: vec![super::VIEW_MARK_NONE, 0] }));
-                roots.push((2, Root::Uav(super::VIEW_WRITES_BYTES / 4)));
+                roots.extend(lock_roots(&shader));
             }
             let out = host
                 .dispatch(
@@ -2245,17 +2244,8 @@ fn locked_atomics64(
         .compute_pipeline(&shader)
         .unwrap_or_else(|e| panic!("{label}: {e}"));
     let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-    let roots = vec![
-        (0, Root::Constants(ud)),
-        (
-            1,
-            Root::View {
-                srv: true,
-                data: vec![super::VIEW_MARK_NONE, 0],
-            },
-        ),
-        (2, Root::Uav(super::VIEW_WRITES_BYTES / 4)),
-    ];
+    let mut roots = vec![(0, Root::Constants(ud))];
+    roots.extend(lock_roots(&shader));
     let start = std::time::Instant::now();
     let mut out = host
         .dispatch(
@@ -2275,6 +2265,13 @@ fn locked_atomics64(
         .map(|t| u64::from(t[0]) | u64::from(t[1]) << 32)
         .collect();
     Some((texels, out.swap_remove(1), label, took))
+}
+
+/// The root views of a shader with atomic locks: the marks, none, and the buffer with the lock
+/// words. Where they are depends on the shader's other root views.
+fn lock_roots(shader: &HostShader) -> Vec<(u32, Root)> {
+    let bitmap = Root::Uav(super::VIEW_WRITES_BYTES / 4);
+    super::memory_tests::mark_roots(shader, vec![super::VIEW_MARK_NONE, 0], bitmap)
 }
 
 /// The prologue of the 64-bit atomics tests: the texture's descriptor in
