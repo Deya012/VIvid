@@ -1027,4 +1027,3 @@ values in every loaded channel through Metal readback, preserved registers after
 loads, and reconstructed rectangles compared with explicit floating-point quads. 16-bit
 and packed scaled formats remain unsupported by vertex fetches. No game shaders were
 used, so this does not establish which of issue #4's reported title shaders now translate.
-

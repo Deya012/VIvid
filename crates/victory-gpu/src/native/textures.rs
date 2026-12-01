@@ -149,10 +149,12 @@ fn srgb_pair(f: Format) -> Option<Format> {
     })
 }
 
-/// Submissions after the one that wrote an object of [`Title::alias_copies`] whose lists' end
-/// copies its texture into the views'. More than one: a copy recorded into the object is noted when
-/// it is recorded, and its list may be submitted later.
-const ALIAS_DUE: u64 = 3;
+/// The submissions whose lists' end copies an object of [`Title::alias_copies`] the GPU wrote into
+/// the views': the one it was noted at (or the next) and three after it. More than one: a copy
+/// recorded into the object is noted when it is recorded, and its list may be submitted later.
+/// Counted in submissions ([`Title::alias_copy_list`]), not syncs: a sync with no submission
+/// (a test's, or one that finds no queue) must not use one up.
+const ALIAS_DUE: u64 = 4;
 
 /// Copies into placed views of another format made ([`Title::alias_copy_list`]).
 pub(super) static ALIAS_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -976,6 +978,9 @@ fn start_scanner() {
 pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
     info: TextureInfo,
+    /// What the host texture takes of the budget ([`held_bytes`]). Not the title's size: levels
+    /// left off ([`TextureInfo::dropped_levels`]) are not made.
+    bytes: u64,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
     /// The hash of the memory last uploaded; `None` for targets and before the first upload.
@@ -1557,7 +1562,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.host.register_attachable(key);
         }
         self.host.set_dropped_levels(key, dropped, desc.mips);
-        self.budget.live += info.size as u64;
+        let bytes = held_bytes(self.host.backend.texture_bytes(&tex), info.size as u64);
+        self.budget.live += bytes;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
@@ -1599,6 +1605,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             Tracked {
                 texture: tex,
                 info,
+                bytes,
                 serial,
                 last: None,
                 uploads: 0,
@@ -1748,7 +1755,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
         if let Some((_, due)) = self.alias_copies.get_mut(&key) {
-            *due = self.sync_serial.saturating_add(ALIAS_DUE);
+            *due = ALIAS_DUE;
         }
         let mut first = false;
         if let Some(t) = self.textures.get_mut(&key) {
@@ -1822,7 +1829,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// ([`Self::alias_copy_list`]), and the view's is no longer filled from title memory after its
     /// first upload (title memory never receives the GPU's result here).
     fn copy_into_placed(&mut self, obj: usize, view: usize) {
-        let due = if self.textures.get(&obj).is_some_and(|t| t.gpu_written) { self.sync_serial.saturating_add(ALIAS_DUE) } else { 0 };
+        let due = if self.textures.get(&obj).is_some_and(|t| t.gpu_written) { ALIAS_DUE } else { 0 };
         let (views, d) = self.alias_copies.entry(obj).or_default();
         if !views.contains(&view) {
             views.push(view);
@@ -1841,16 +1848,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// One list of copies, run after a submission's lists: each object of [`Self::alias_copies`]
-    /// the GPU wrote within the last [`ALIAS_DUE`] submissions into the placed views that read it
+    /// the GPU wrote, for the next [`ALIAS_DUE`] submissions, into the placed views that read it
     /// in another format, level by level while their sizes in blocks agree, each level the two
     /// host textures have. `None` with nothing due.
     pub(super) fn alias_copy_list(&mut self) -> Option<NativeList<B>> {
         if self.alias_copies.is_empty() {
             return None;
         }
-        let serial = self.sync_serial;
-        let due: Vec<(usize, Vec<usize>)> =
-            self.alias_copies.iter().filter(|(_, (_, d))| *d >= serial).map(|(&o, (v, _))| (o, v.clone())).collect();
+        let due: Vec<(usize, Vec<usize>)> = self
+            .alias_copies
+            .iter_mut()
+            .filter_map(|(&o, (views, left))| {
+                *left = left.checked_sub(1)?;
+                Some((o, views.clone()))
+            })
+            .collect();
         let mut list = NativeList::default();
         for (obj, views) in due {
             let Some(src) = self.texture_of(obj) else { continue };
@@ -2015,7 +2027,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // it): with no object left to write it, it follows title memory again.
         let mut follow = was_sharer.filter(|&o| share && !is_placed_key(key) && is_placed_key(o));
         if let Some(t) = self.textures.remove(&key) {
-            self.budget.live -= t.info.size as u64;
+            self.budget.live -= t.bytes;
             let at = t.info.memory as usize;
             if let Some(keys) = self.at_memory.get_mut(&at) {
                 keys.retain(|&k| k != key);
@@ -2035,7 +2047,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if self.unloaded.contains(&key) {
                     self.unloaded.insert(first);
                 }
-                self.budget.live += info.size as u64;
+                self.budget.live += t.bytes;
                 self.at_memory.entry(at).or_default().push(first);
                 watch(|w| w.entries.insert(first, (at, info.size, false, t.serial)));
                 let mut t = t;
@@ -2053,7 +2065,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let mut t = t;
                 t.info = info;
                 t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.budget.live += t.info.size as u64;
+                self.budget.live += t.bytes;
                 self.at_memory.entry(t.info.memory as usize).or_default().push(placed);
                 self.textures.insert(placed, t);
                 if !heirs.is_empty() {
@@ -2078,6 +2090,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         {
             self.follow_memory(placed);
         }
+    }
+
+    /// As if `key`'s title texture were `size` bytes (levels left off the host texture).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn set_title_size(&mut self, key: usize, size: usize) {
+        self.textures.get_mut(&key).expect("tracked").info.size = size;
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -2465,6 +2483,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .filter(|(_, t)| !t.info.render_target())
             .map(|(&k, _)| k)
             .collect();
+        // Read now: not a submission's to read again.
+        self.unloaded.retain(|k| !keys.contains(k));
         let jobs = self.jobs(keys);
         self.sync(jobs);
     }
@@ -3164,6 +3184,12 @@ pub fn suggested_texture_budget(working_set: u64, title_memory: u64) -> u64 {
     working_set.saturating_sub(title_memory).max(MIN_TEXTURE_BUDGET)
 }
 
+/// What a host texture counts for in the budget: the bytes the backend gave it, or the title's
+/// size where the backend cannot tell (0).
+pub(super) fn held_bytes(backend: u64, title: u64) -> u64 {
+    if backend == 0 { title } else { backend }
+}
+
 /// Which of `candidates` (key, bytes, last use) to give up to free `over` bytes: the least recently
 /// used first (the lower key first among equals, so the choice does not depend on map order).
 pub(super) fn choose_evictions(mut candidates: Vec<(usize, u64, u64)>, over: u64) -> Vec<usize> {
@@ -3610,9 +3636,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let t = &self.textures[&key];
             let named = self.budget.named.contains_key(&key);
             if !named && self.evictable(key, t) {
-                candidates.push((key, t.info.size as u64, t.used));
+                candidates.push((key, t.bytes, t.used));
             } else if named || self.host.texture_in_use(key) {
-                shown += t.info.size as u64;
+                shown += t.bytes;
                 self.textures.get_mut(&key).expect("listed").used = serial;
             }
         }
@@ -3620,7 +3646,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if check {
             for key in choose_evictions(candidates, over) {
                 let t = self.textures.get(&key).expect("a candidate");
-                let bytes = t.info.size as u64;
+                let bytes = t.bytes;
                 let info = t.info.clone();
                 self.host.evict_texture(key);
                 self.texture_released(key);
@@ -4385,6 +4411,7 @@ mod tests {
         let make_tracked = |hot_until: u64| Tracked::<Capture> {
             texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
             used: 0,
+            bytes: mem.len() as u64,
             info: TextureInfo {
                 dimension: Dimension::Tex2d,
                 format: 28,
@@ -4538,6 +4565,7 @@ mod tests {
                     Tracked {
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
                         used: 0,
+                        bytes: SIZE as u64,
                         info: TextureInfo {
                             dimension: Dimension::Tex2d,
                             format: 28,
@@ -4710,7 +4738,7 @@ mod offlock_probe_tests {
             element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
         }).unwrap();
         Tracked {
-            texture: Rc::new(key), info: TextureInfo {
+            texture: Rc::new(key), bytes: memory.len() as u64, info: TextureInfo {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
             },

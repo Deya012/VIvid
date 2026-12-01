@@ -166,6 +166,43 @@ enum Console {
     SeriesS,
 }
 
+/// Registers [`save_pipelines_before_exit`] with libc's `atexit`, for the ways this process ends
+/// through `exit`: the title's exits, `main` returning and the signal stop. The title's archive
+/// sits in a static that is never dropped.
+#[cfg(target_os = "macos")]
+fn save_pipelines_at_exit() {
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn at_exit() {
+        save_pipelines_before_exit();
+    }
+    // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a channel).
+    unsafe { atexit(at_exit) };
+}
+
+/// Adds and writes what the pipeline archives still have queued, waiting at most 6 s (3 s of adds,
+/// then the write; with the GPU's 23 s, an exit on a signal stays under 30 s) on a thread of its own, so an exit cannot hang on it. Pipelines still
+/// queued after that are lost and compiled again next run. Once per process.
+#[cfg(target_os = "macos")]
+fn save_pipelines_before_exit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(save_pipelines_now);
+}
+
+#[cfg(target_os = "macos")]
+fn save_pipelines_now() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("save-pipelines".into()).spawn(move || {
+        let _ = tx.send(victory_gpu::save_pipeline_archives(std::time::Duration::from_secs(3)));
+    });
+    match spawned.ok().map(|_| rx.recv_timeout(std::time::Duration::from_secs(6))) {
+        Some(Ok(0)) => {}
+        Some(Ok(left)) => tracing::warn!(left, "pipelines still queued for the archive at exit"),
+        _ => tracing::warn!("the pipeline archive was not written within 6 s; exiting without it"),
+    }
+}
+
 /// SIGTERM, SIGINT and SIGHUP stop the process after its GPU work is woken and drained
 /// (`victory_gpu::stop_gpu`), not in the middle of it: a process killed while its command buffers
 /// sleep on events can leave the GPU memory they hold allocated until a reboot. The signals are
@@ -219,6 +256,8 @@ fn main() -> Result<()> {
     victory_core::logging::init("info");
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
+    #[cfg(target_os = "macos")]
+    save_pipelines_at_exit();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

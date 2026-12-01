@@ -68,7 +68,7 @@ This started as a fork, and its credits stay. From here it goes **its own way, a
 | 🎨 **Picture** | 🟠 Polygon spikes, very dark characters, and missing buildings and walls. In arm64 tests, an experimental option brought the prison yard's buildings back (two runs of two); rooms without direct light stay almost black (see What's next) |
 | 🧩 **Shaders** | 🟠 About 240 are still refused in a 30-minute prologue run, and their work is skipped |
 | 🛡️ **Stability** | 🟠 One crash in three runs of 25 to 30 minutes, while the prologue streams its next cutscene |
-| ⚡ **arm64, no Rosetta** | 🛠️ **Main path.** The recompiled game reaches the world and held a 7-minute 1080p run. Two 5-minute 720p runs also ended without a crash. No speed comparison with Rosetta is conclusive yet; not published yet |
+| ⚡ **arm64, no Rosetta** | 🛠️ **Main path.** Three 30-minute 720p runs ended cleanly, with no trap and no missing code: one on the earlier recompiled library, and two on a full rebuild, one of them with the scenery option. Median world frames went from 267 to 384 ms in those two, in different scenes, so they say nothing about speed. No comparison with Rosetta yet; not published yet |
 | 🧊 **Rosetta** | ⛔ No longer maintained as of 30 November 2026; still the only build published until arm64 lands |
 
 ## 🔥 What this fork changed
@@ -188,12 +188,13 @@ Each run's full log is under `runs/`. `tools/macos/tester-report.sh` makes a cop
 ## 🗺️ What's next
 
 1. **The picture**:
-   - **Missing buildings and walls.** The likely cause: with `VICTORY_POOL_WINDOWS_LOOK=0`, data the game reads by address in memory slices no GPU work named reads as zeros. With the same arm64 binary and the same shot, `LOOK=1` showed the buildings, fence and watchtower in two runs of two, and three runs without it did not. Two runs held 9 minutes with it, not yet 30, for about 1.45 GB more. It is still off by default: a lighter version is being built. In the game's next shot, the room has no indirect light and stays almost black: a separate bug. Whether the characters' hair is missing has not been checked.
-   - **Refused shaders.** A fix in progress for lane masks read across a divergent join translates 7 more, and the others now reach their next blocker.
+   - **Missing buildings and walls.** The likely cause: with `VICTORY_POOL_WINDOWS_LOOK=0`, data the game reads by address in memory slices no GPU work named reads as zeros. With the same arm64 binary and the same shot, `LOOK=1` showed the buildings, fence and watchtower in two runs of two, and three runs without it did not. It then held two 30-minute arm64 runs, for about 1.45 GB more; in the one whose memory was read, with the camera still, the game took about 13 to 14.5 GB on a 16 GB Mac. It is still off by default. A lighter version was tried and gained nothing. Rooms without indirect light stay almost black: the host keeps the title's ray-tracing structure builder off, so light rays probably find nothing (a separate bug).
+   - **Refused and wrong shaders.** `v_readfirstlane` across host waves is fixed for compute (two programs change, one was wrong). Votes on lane masks are still wrong in some inherited forms, and fixes are being reviewed.
    - **Other defects.** The spikes, the floor still missing and the dark lighting.
 2. **Frame rate**:
    - **1080p.** The GPU spends about 650 ms per frame in AMD FidelityFX, the game's console upscaler that it picks at 1080p. With the game's own upscaler (`VICTORY_UPSCALER=6`) the GPU time dropped to about 130 ms in one pair of short runs, but the one picture captured was all white, so it is not validated.
-   - **CPU.** Texture sync and the work under the title lock come next.
+   - **CPU.** A single submission thread is the limit: about 390 ms of a 480 ms frame in one run, against about 120 ms of GPU work. Not copying again what the GPU itself just wrote gave 6 to 25 % shorter frames in seven pairs of runs, but crashes or freezes came up in 3 of 18 runs with it (0 of 28 without), two of those three with another experiment on, so it is not in this build.
+   - **Memory.** One run in three was slower with no known cause, while the Mac compressed memory continuously; a lower texture budget saved 0.6 to 0.8 GB but did not fix that.
    - **arm64.** The main path from now on: correct memory ordering first, then long stable runs at 720p.
 3. **Stability**: the rare crash while the prologue streams its next cutscene. If you hit it, keep the run's log: the play script already records what is needed to find the cause.
 

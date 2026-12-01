@@ -30,16 +30,7 @@ fn pool(id: usize, pages: usize) -> Option<Pool> {
             t.texture_released(k);
         }
     });
-    let info = PoolInfo {
-        id,
-        base: mem.primary as usize,
-        len: mem.len,
-        memory_entry: None,
-    };
-    let observer = glue::pool_observer();
-    observer.pool_created(&info);
-    observer.mapped(mem.alias as usize, mem.len, &info, 0);
-    Some(Pool { mem })
+    Some(Pool { _told: super::Told::new(id, &mem), mem })
 }
 
 /// What `x`, `y` hold in mip `mip` of the test texture.
@@ -580,7 +571,7 @@ fn a_page_that_becomes_readable_after_the_upload_is_uploaded() {
     use victory_platform::mem::{Protect, protect};
     let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
     let page = page_size().max(16384);
-    let Some(pool) = pool(9131, 8) else { return };
+    let Some(pool) = pool(9500, 8) else { return };
     // 128x128 RGBA8, linear: 64 KiB, its rows 32 at a time a 16 KiB page.
     let res = crate::resource::test_texture_at(pool.va(0), (128, 128), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
@@ -740,6 +731,24 @@ fn a_placed_view_at_a_gpu_written_textures_address_shows_that_texture() {
     }).unwrap();
     assert_eq!(read_mip(key, 0, 32, 16), texels, "the zero title memory must not replace the GPU's words");
     glue::resource_released(object);
+}
+
+/// A whole sync (`sync_textures`) takes what it read off the list of textures not uploaded yet: the
+/// next submission does not read them again.
+#[test]
+fn a_whole_sync_leaves_nothing_unloaded() {
+    let Some(pool) = pool(9520, 4) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 16), 1, 28, Swizzle::LINEAR.0, 0);
+    let (key, info) = (res as usize, crate::resource::texture_info(res).unwrap());
+    with_title(|t| {
+        t.texture_created(key, info);
+        assert!(t.realize(key));
+        assert!(t.unloaded.contains(&key));
+        t.sync_textures();
+        assert!(!t.unloaded.contains(&key) && t.texture_watched(key));
+        assert_eq!(t.uploads_of(key), 1);
+    });
+    glue::resource_released(res);
 }
 
 #[test]
@@ -934,7 +943,7 @@ fn incompatible_placed_views_keep_their_own_texture() {
 
 #[test]
 fn a_placed_alias_preserves_the_render_targets_cpu_write_tracking() {
-    let Some(pool) = pool(9257, 4) else { return };
+    let Some(pool) = pool(9501, 4) else { return };
     let object = crate::resource::test_texture_at(pool.va(0), (32, 16), 1, 42, Swizzle::LINEAR.0, 1);
     let info = crate::resource::texture_info(object).unwrap();
     let mut words = crate::resource::texture_desc(object).unwrap();
@@ -1081,7 +1090,7 @@ fn a_render_target_view_stores_in_the_format_it_names() {
 /// an error that stops the submission.
 #[test]
 fn an_undetilable_layout_is_counted_not_fatal() {
-    let Some(pool) = pool(9105, 4) else { return };
+    let Some(pool) = pool(9502, 4) else { return };
     let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::SW_4KB_R_X.0, 0);
     let before = with_title(|t| t.stats.undetilable).unwrap();
     with_title(|t| {
@@ -1379,7 +1388,7 @@ fn a_table_running_into_an_unreadable_page_is_noted_without_a_fault() {
     let info = PoolInfo { id: 9133, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-    let pool = Pool { mem };
+    let pool = Pool { _told: super::Told(None), mem };
     t.set_texture_back(true);
     let res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 28, Swizzle::LINEAR.0, 4);
     let info = crate::resource::texture_info(res).unwrap();
@@ -1444,7 +1453,7 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     let info = PoolInfo { id: 9131, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-    let pool = Pool { mem };
+    let pool = Pool { _told: super::Told(None), mem };
     t.set_texture_back(true);
     for (n, swizzle) in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D_X].into_iter().enumerate() {
         // Flags 4: unordered access. DXGI 28: RGBA8.
@@ -1931,7 +1940,7 @@ fn a_drawn_target_is_not_filled_from_title_memory_again() {
     use super::mesh_tests::{RED, TRIANGLE, translate};
     use victory_backend::backend::ComputeBackend;
     use victory_shader::native::HwStage;
-    let Some(pool) = pool(9206, 4) else { return };
+    let Some(pool) = pool(9503, 4) else { return };
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let state = crate::native::state::Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let pso = match with_title(|t| t.render_pipe(&ms, Some(&ps), &state, "mesh")).unwrap() {
@@ -2079,16 +2088,20 @@ fn copy_resource_and_copy_texture_region_run_on_the_gpu() {
 
 #[test]
 fn a_rectangular_color_clear_preserves_texels_outside_the_selected_regions() {
-    for (storage_format, view_format, color, pixel) in [
+    for (n, (storage_format, view_format, color, pixel)) in [
         (28, 28, [1.0, 0.0, 0.0, 1.0], [255, 0, 0, 255]),
         (28, 29, [0.5, 0.5, 0.5, 1.0], [188, 188, 188, 255]),
         (30, 30, [17.0, 65.0, 201.0, 255.0], [17, 65, 201, 255]),
-    ] {
-        check_rectangular_color_clear(storage_format, view_format, color, pixel);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_rectangular_color_clear(9510 + n, storage_format, view_format, color, pixel);
     }
 }
 
 fn check_rectangular_color_clear(
+    id: usize,
     storage_format: u32,
     view_format: u32,
     color: [f32; 4],
@@ -2097,7 +2110,7 @@ fn check_rectangular_color_clear(
     use crate::list::Rect;
     use victory_backend::backend::ComputeBackend;
 
-    let pool = pool(9139, 16).expect("Metal device and generated texture pool");
+    let pool = pool(id, 16).expect("Metal device and generated texture pool");
     let heap = crate::descriptor::test_heap(false, 4);
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     let resource = crate::resource::test_texture_array_at(
@@ -2281,7 +2294,7 @@ fn depth_stencil_rows_go_in_and_out_as_the_depth_plane() {
 /// list has run.
 #[test]
 fn the_ambient_stand_in_fills_the_probes_resolve_image() {
-    let Some(pool) = pool(9301, 4) else { return };
+    let Some(pool) = pool(9504, 4) else { return };
     // Flags 4: unordered access. DXGI 42: R32_UINT; 67: R9G9B9E5.
     let object = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 42, Swizzle::SW_64KB_S.0, 4);
     let info = crate::resource::texture_info(object).unwrap();
@@ -2306,8 +2319,17 @@ fn the_ambient_stand_in_fills_the_probes_resolve_image() {
     let list = crate::list::test_list(false, std::ptr::null());
     glue::root_table(list, true, 1, start);
     glue::with_list(list, |t, l| crate::native::ambient::write(t, l, 0.3));
-    run_title_list(list);
     let want = crate::native::ambient::pack_rgb9e5(crate::native::ambient::TINT.map(|c| c * 0.3));
+    // The host's own memory the light is copied from is in no pool: the pool table is looked at
+    // first, and a dead test's pool left in it there would be read instead.
+    with_title(|t| {
+        let src = crate::native::ambient::filled(t, 32 * 32, want).unwrap();
+        // SAFETY: the host's own memory, `32 * 32` words.
+        let words = unsafe { std::slice::from_raw_parts(src as *const u32, 32 * 32) };
+        assert!(words.iter().all(|&v| v == want), "the source holds the constant");
+        assert!(t.host.memory().mapping_at(src).is_none(), "the source {src:#x} lies in a pool: {:?}", t.host.memory().mapping_at(src).map(|m| (m.pool, m.at, m.len)));
+    });
+    run_title_list(list);
     with_title(|t| {
         let tex = t.texture_of(object as usize).unwrap();
         let mut out = vec![0u8; 32 * 32 * 4];
@@ -2422,7 +2444,7 @@ fn an_unordered_view_of_a_depth_texture_writes_a_colour_twin() {
 /// unchanged, bit for bit.
 #[test]
 fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
-    let Some(pool) = pool(9218, 16) else { return };
+    let Some(pool) = pool(9505, 16) else { return };
     let heap = crate::descriptor::test_heap(false, 4);
     let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     with_title(|t| {
@@ -2977,7 +2999,7 @@ fn budget_title() -> Option<(Title<victory_metal::metal::Metal>, Pool)> {
     let info = PoolInfo { id: 9141, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-    Some((t, Pool { mem }))
+    Some((t, Pool { _told: super::Told(None), mem }))
 }
 
 fn budget_texture(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, at: usize, flags: u32, byte: u8) -> usize {
@@ -3002,7 +3024,7 @@ fn the_memory_trace_lists_the_largest_targets_and_their_title_memory_once() {
     let info = PoolInfo { id: 9142, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-    let pool = Pool { mem };
+    let pool = Pool { _told: super::Told(None), mem };
     // 1024x1024 RGBA8 (DXGI 28): 4 MiB each; flags 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.
     let mut make = |at: usize, flags: u32| {
         let res = crate::resource::test_texture_at(pool.va(at), (1024, 1024), 1, 28, Swizzle::LINEAR.0, flags);
@@ -3078,6 +3100,35 @@ fn over_budget_only_textures_nothing_uses_are_given_up_and_come_back() {
     let mut out = vec![0u8; 16 * 16 * 4];
     t.host.backend.read_texture(&tex, 0, 0, &mut out, 16 * 4, 0);
     assert!(out.iter().all(|&b| b == 0x11));
+}
+
+/// The limit is on the bytes the backend holds: copies whose title textures are far larger (levels
+/// left off) stay under it, and one byte over it the least recently used goes.
+#[test]
+fn the_budget_limits_what_the_backend_holds_not_the_title_sizes() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let first = budget_texture(&mut t, &pool, 0, 0, 0x11);
+    let second = budget_texture(&mut t, &pool, 0x4000, 0, 0x22);
+    t.sync_textures();
+    let held = t.budget.live;
+    let mut sum = 0;
+    for key in [first, second] {
+        let tex = t.texture_of(key).unwrap();
+        sum += t.host.backend.texture_bytes(&tex);
+    }
+    assert!(held > 1 && held == sum);
+    for key in [first, second] {
+        t.set_title_size(key, 1 << 30);
+    }
+    t.set_texture_budget(held);
+    t.keep_to_budget();
+    assert!(t.host.knows(first) && t.host.knows(second), "at the limit: nothing is given up");
+    assert!(!t.names_wanted(), "not over budget");
+    t.set_texture_budget(held - 1);
+    assert!(t.names_wanted(), "over budget");
+    t.keep_to_budget();
+    assert_eq!([first, second].iter().filter(|&&k| t.host.knows(k)).count(), 1, "one is enough");
+    assert!(t.budget.live < held, "what went is no longer counted");
 }
 
 /// The fallback when a record naming an evicted texture is mirrored outside the scan of a
@@ -3274,7 +3325,19 @@ fn views_of_one_texture_share_one_copy_counted_once() {
     }
     let a = t.texture_of(key).unwrap();
     assert!(std::rc::Rc::ptr_eq(&a, &t.texture_of(key).unwrap()), "one host texture");
-    assert_eq!(t.budget.live, info.size as u64, "counted once, all mips");
+    let held = t.host.backend.texture_bytes(&a);
+    // The title's size has row padding the host copy has not: the six levels' texels are the least.
+    let texels: u64 = (0..6).map(|m| (32u64 >> m).pow(2)).sum();
+    assert!(held >= texels * 4, "all mips: {held}");
+    assert_eq!(t.budget.live, held, "counted once, as the backend holds it");
+}
+
+#[test]
+fn a_copy_counts_what_the_backend_holds_or_the_title_size() {
+    use crate::native::textures::held_bytes;
+    // Levels left off: the host texture is smaller than the title's.
+    assert_eq!(held_bytes(4 << 20, 64 << 20), 4 << 20);
+    assert_eq!(held_bytes(0, 64 << 20), 64 << 20);
 }
 
 /// Views of memory the title placed itself are keyed by address and resource description, not
@@ -3318,7 +3381,7 @@ fn textures_over_one_memory_each_hold_a_copy_of_their_own() {
     }
     let (ta, tb, tc) = (t.texture_of(a as usize).unwrap(), t.texture_of(b as usize).unwrap(), t.texture_of(kc).unwrap());
     assert!(!std::rc::Rc::ptr_eq(&ta, &tb) && !std::rc::Rc::ptr_eq(&ta, &tc), "three host textures");
-    let counted = (ia.size + ib.size + ic.size) as u64;
+    let counted: u64 = [&ta, &tb, &tc].into_iter().map(|t_| t.host.backend.texture_bytes(t_)).sum();
     assert_eq!(t.budget.live, counted);
     let under = distinct_bytes(vec![(ia.memory as usize, ia.size), (ib.memory as usize, ib.size), (ic.memory as usize, ic.size)]);
     assert_eq!(under, ia.size as u64, "all three lie in the first one's 16 KiB");
@@ -3572,6 +3635,8 @@ fn a_placed_compressed_view_over_plain_texels_the_gpu_writes_gets_them_copied() 
     with_title(|t| {
         assert!(t.alias_copies.get(&(object as usize)).is_some_and(|(v, _)| v.contains(&key)), "a copy pair");
         assert!(!std::rc::Rc::ptr_eq(&t.texture_of(key).unwrap(), &t.texture_of(object as usize).unwrap()), "no shared texture");
+        // Syncs without a submission (other tests' here) leave the copy due.
+        (0..8).for_each(|_| t.sync_dirty());
     });
     run_title_list(crate::list::test_list(false, std::ptr::null()));
     let read = || {

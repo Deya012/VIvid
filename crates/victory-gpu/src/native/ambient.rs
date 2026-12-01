@@ -95,7 +95,7 @@ pub(crate) fn unpack_rgb9e5(v: u32) -> [f32; 3] {
 /// Memory of the host's own holding `words` copies of `value`, aligned to 16 KiB at both ends (a
 /// wrap of host memory covers whole 16 KiB pages), registered with the host as an own buffer the
 /// first time: its address. One per size and value, kept for the run.
-fn filled(t: &MetalTitle, words: usize, value: u32) -> Option<u64> {
+pub(crate) fn filled(t: &MetalTitle, words: usize, value: u32) -> Option<u64> {
     const PAGE: usize = 1 << 14;
     static MADE: Mutex<Vec<(usize, u32, u64)>> = Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());

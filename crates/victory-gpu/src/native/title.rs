@@ -265,7 +265,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) heap_read: HashMap<usize, u64>,
     /// Resource objects the GPU writes whose texture placed views over the same memory cannot
     /// show (block-compressed views of plain texels of the block's size): the views' keys, and
-    /// the submission (`sync_serial`) through which the object's texture is copied into theirs
+    /// how many more submissions copy the object's texture into theirs
     /// ([`Self::alias_copies`]).
     pub(super) alias_copies: HashMap<usize, (Vec<usize>, u64)>,
     /// Placed copies another placement covered, mapped to the displacing key; given up once safe

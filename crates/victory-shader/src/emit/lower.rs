@@ -817,6 +817,10 @@ struct Lower<'a> {
     /// The results of first-lane reads each host half makes by itself
     /// ([`first_lane::read_alone`], [`first_lane::index_waterfalls`]).
     first_alone: HashSet<Value>,
+    /// On the native host, the first-lane reads each half of a console wave makes by itself
+    /// ([`first_lane::read_per_half`]), and the blocks every thread of the group runs once.
+    read_per_half: HashSet<Value>,
+    every_thread: Vec<bool>,
     /// Pixel: an ordered section (POPS), whose UAVs the host makes
     /// rasterizer-ordered views.
     pops: bool,
@@ -1464,6 +1468,11 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::new()
         };
+        // On the native host: the first-lane reads each half makes by itself, and the blocks every
+        // thread runs together once (a title barrier's block is one some lanes may have left
+        // before: an exchange there finds a lane's, or a half's, slot unwritten).
+        let mut read_per_half = HashSet::new();
+        let mut every_thread = Vec::new();
         let mut split_barriers = Set::default();
         let mut pred = predicate::PredicatePlan::empty(Vec::new());
         if let StageIo::Cs(cs) = x.native.io {
@@ -1516,6 +1525,13 @@ impl<'a> Lower<'a> {
                 || halves::needs_first_lane(x, &mut alike_cache, &first_alone);
             let wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
+            if x.wave32_host && x.native.wave64 && group > 32 && first_lane::first_lane_vgpr_reads(x).next().is_some() {
+                every_thread = if group <= 64 { wave_blocks(p, x.st) } else { once_blocks(p) };
+                first_lane::out_of_step(x, &mut every_thread);
+                let alike = alike_cache.get_or_insert_with(|| halves::lane_uniform(x));
+                read_per_half = first_lane::read_per_half(x, alike, &every_thread);
+                console_lanes |= first_lane::first_lane_vgpr_reads(x).any(|r| !read_per_half.contains(&r.2));
+            }
             let one_wave = group <= wave;
             let one_wave_lds = (x.narrow_waves || x.st.literal) && one_wave && group > 32 && s.lds_dwords > 0;
             let step_plan = if x.st.literal {
@@ -1786,6 +1802,8 @@ impl<'a> Lower<'a> {
                 HashSet::new()
             },
             first_alone,
+            read_per_half,
+            every_thread,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
                 if db_shader_control & 1 << 16 != 0),
             depth_before_shader: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
@@ -13494,6 +13512,18 @@ impl<'a> Lower<'a> {
                     }
                     let a = s(self, 0)?;
                     let r = self.first_lane_across(a, guard)?;
+                    return self.write_i(inst, r, None);
+                }
+                // The native 32-lane host's halves: the same, through its own exchange.
+                if self.our_halves()
+                    && is_vec
+                    && !inst.writes.first().is_some_and(|w| self.read_per_half.contains(&w.1))
+                {
+                    let a = s(self, 0)?;
+                    if !self.every_thread[self.cur_ir] {
+                        return Err(DIVERGENT_EXCHANGE);
+                    }
+                    let r = self.wide_first_lane(a, guard)?;
                     return self.write_i(inst, r, None);
                 }
                 let a = s(self, 0)?;

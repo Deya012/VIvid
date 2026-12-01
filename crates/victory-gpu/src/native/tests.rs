@@ -30,6 +30,8 @@ mod rect_tests;
 mod scaled_vertex_tests;
 #[path = "shader_tests.rs"]
 mod shader_tests;
+#[path = "first_lane_attack_tests.rs"]
+mod first_lane_attack_tests;
 #[path = "split_wave_tests.rs"]
 mod split_wave_tests;
 #[path = "stale_tests.rs"]
@@ -159,7 +161,40 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// A pool of `pages` pages that the title sees at `alias`; GPU buffers wrap `primary`.
 struct Pool {
+    /// First: the pool leaves the process's table before its memory goes.
+    _told: Told,
     mem: Alias,
+}
+
+/// A pool told to the process's pool table (`glue::pool_observer`), taken out of it when dropped:
+/// the table is looked at before the host's own memory, so a dead test's pool left there answered
+/// for whatever the process put at its addresses next (a copy read it instead of its source).
+/// `None` for a pool of a host of the test's own.
+struct Told(Option<PoolInfo>);
+
+impl Told {
+    /// Tells the table of a pool of `id` shown at `mem`'s alias. Each id is one test's: a second
+    /// pool under an id replaces the first in the table, so a second taker fails here, even with
+    /// one test thread (after BareMetalVI 8aefb16a1 and c8cf43398, Lautaro Cherro, GPL-3.0+).
+    fn new(id: usize, mem: &Alias) -> Told {
+        use super::memory::PoolObserver as _;
+        static TAKEN: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        assert!(TAKEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id), "pool id {id} is another test's");
+        let info = PoolInfo { id, base: mem.primary as usize, len: mem.len, memory_entry: None };
+        let observer = super::glue::pool_observer();
+        observer.pool_created(&info);
+        observer.mapped(mem.alias as usize, mem.len, &info, 0);
+        Told(Some(info))
+    }
+}
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        use super::memory::PoolObserver as _;
+        if let Some(info) = &self.0 {
+            super::glue::pool_observer().pool_released(info);
+        }
+    }
 }
 
 impl Pool {
@@ -175,7 +210,7 @@ impl Pool {
         };
         h.memory().pool_created(&info);
         h.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-        Pool { mem }
+        Pool { _told: Told(None), mem }
     }
 
     /// The title's address of byte `at`.
@@ -1879,7 +1914,7 @@ fn a_released_pool_leaves_the_residency_set() {
         };
         h.memory().pool_created(&info);
         h.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-        Pool { mem }
+        Pool { _told: Told(None), mem }
     };
     second.write(0, &(0..64u32).collect::<Vec<_>>());
     dispatch(&second);

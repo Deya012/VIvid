@@ -88,6 +88,8 @@ pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`victory_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use victory_metal::gfx::stop_gpu;
+#[cfg(target_os = "macos")]
+pub use victory_metal::save_pipeline_archives;
 
 /// The window's visibility, for its presents (`victory_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]

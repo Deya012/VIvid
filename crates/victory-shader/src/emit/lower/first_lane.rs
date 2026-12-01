@@ -39,9 +39,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::Parts;
+use super::{Atom, Bool, LaneExit, Parts};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Reg, VCC, Value};
+
+const EXEC_HI: u8 = EXEC + 1;
 
 /// The results (the SGPR value written) of the `v_readfirstlane_b32` reads
 /// of a wave64 program each host half can make by itself (module notes).
@@ -192,8 +194,30 @@ impl Analysis<'_, '_> {
             ]
             .iter()
             .any(|n| name.contains(n));
-        if !plain || self.exec(inst) != Some(exec) || !matches!(f.dst, Some(Operand::Vector { .. }))
-        {
+        if !plain || self.exec(inst) != Some(exec) {
+            return false;
+        }
+        // Only a write of the named destination from the named sources: a relative move, a swap
+        // or an implicit operand reads or writes registers the operands do not name.
+        let Some(Operand::Vector { reg: to, dwords }) = f.dst else {
+            return false;
+        };
+        let to = |r: u8| (to..to.saturating_add(dwords.max(1))).contains(&r);
+        let named = |r: Reg| match r {
+            Reg::S(EXEC) | Reg::S(EXEC_HI) => true,
+            Reg::S(c) | Reg::V(c) => f.src.iter().any(|op| match (*op, r) {
+                (Operand::Scalar { code, dwords }, Reg::S(_)) => {
+                    (code..code.saturating_add(dwords.max(1))).contains(&c)
+                }
+                (Operand::Vector { reg, dwords }, Reg::V(_)) => {
+                    (reg..reg.saturating_add(dwords.max(1))).contains(&c)
+                }
+                _ => false,
+            }),
+            Reg::Scc => false,
+        };
+        let old = |r: Reg| matches!(r, Reg::V(c) if to(c));
+        if !inst.writes.iter().all(|w| old(w.0)) || !inst.reads.iter().all(|&(r, _)| named(r) || old(r)) {
             return false;
         }
         // A multiply-accumulate adds to its old destination: an operand too.
@@ -575,4 +599,126 @@ pub(super) fn index_waterfalls(x: &Parts) -> HashSet<Value> {
         }
     }
     out
+}
+
+/// The results of the `v_readfirstlane_b32` reads of VGPRs each half of a console wave the native
+/// host splits may make by itself (a waterfall's aside, the lane's own): of a value the same in
+/// every lane of the wave (`alike`), where every lane runs the read (`every`, by block) or no lane
+/// that did not run it, or that ran another turn of its loop, sees the result. The console's SGPR
+/// is the wave's: a lane that skipped the read by a branch sees what the others read.
+pub(super) fn read_per_half(x: &Parts, alike: &HashSet<Value>, every: &[bool]) -> HashSet<Value> {
+    let p = x.p;
+    let mut out = HashSet::new();
+    let reads: Vec<_> = first_lane_vgpr_reads(x).collect();
+    if reads.is_empty() {
+        return out;
+    }
+    let n = p.blocks.len();
+    let mut uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut joined: HashSet<Value> = HashSet::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            joined.extend(phi.args.iter().copied());
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.reads {
+                uses.entry(v).or_default().push((b, i));
+            }
+        }
+    }
+    let after = |b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = p.blocks[b].exit.successors();
+        while let Some(q) = stack.pop() {
+            if !std::mem::replace(&mut seen[q], true) {
+                stack.extend(p.blocks[q].exit.successors());
+            }
+        }
+        seen
+    };
+    for (b, source, result) in reads {
+        if !alike.contains(&source) {
+            continue;
+        }
+        if every[b] {
+            out.insert(result);
+            continue;
+        }
+        let from = after(b);
+        // Outside a loop through `b`: a lane there may have left it at another turn.
+        let out_of_loop = |q: usize| from[b] && q != b && !after(q)[b];
+        let mut work = vec![result];
+        let mut done: HashSet<Value> = HashSet::new();
+        let mut inside = true;
+        while let Some(v) = work.pop() {
+            if !done.insert(v) {
+                continue;
+            }
+            inside &= !joined.contains(&v);
+            for &(q, i) in uses.get(&v).into_iter().flatten() {
+                inside &= !out_of_loop(q);
+                // A VGPR is the lane's that ran the write; a scalar is again the wave's.
+                let writes = &p.blocks[q].insts[i].writes;
+                work.extend(writes.iter().filter(|w| !matches!(w.0, Reg::V(_))).map(|w| w.1));
+            }
+            if !inside {
+                break;
+            }
+        }
+        if inside {
+            out.insert(result);
+        }
+    }
+    out
+}
+
+/// The block, source and result of each `v_readfirstlane_b32` read of a VGPR, but a descriptor
+/// waterfall's.
+pub(super) fn first_lane_vgpr_reads<'a>(x: &'a Parts) -> impl Iterator<Item = (usize, Value, Value)> + 'a {
+    x.p.blocks.iter().enumerate().flat_map(move |(b, block)| {
+        block.insts.iter().filter_map(move |inst| {
+            let Fields::Valu(f) = &inst.fields else { return None };
+            let Some(&Operand::Vector { reg, .. }) = f.src.first() else { return None };
+            let &(_, result) = inst.writes.first()?;
+            (inst.name() == "v_readfirstlane_b32" && !x.res.waterfall.reads.contains(&result))
+                .then_some((b, inst.read(Reg::V(reg))?, result))
+        })
+    })
+}
+
+/// Takes out of `every` (the blocks every thread runs once) those a title barrier some lanes run
+/// more or less often than others leads to: in a per-lane loop or branch, where the console's wave
+/// runs it as one. There the lanes' group barriers no longer pair, and an exchange between the
+/// halves would meet the other half's title barrier.
+pub(super) fn out_of_step(x: &Parts, every: &mut [bool]) {
+    let p = x.p;
+    let n = p.blocks.len();
+    let after: Vec<Vec<bool>> = (0..n)
+        .map(|b| {
+            let mut seen = vec![false; n];
+            let mut stack = p.blocks[b].exit.successors();
+            while let Some(q) = stack.pop() {
+                if !std::mem::replace(&mut seen[q], true) {
+                    stack.extend(p.blocks[q].exit.successors());
+                }
+            }
+            seen
+        })
+        .collect();
+    let per_lane = |m: Bool| x.st.bools.support(m).iter().any(|a| !matches!(a, Atom::Uniform(_)));
+    let apart: Vec<usize> = (0..n)
+        .filter(|&b| {
+            !every[b]
+                && p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier")
+                && (per_lane(x.st.reach[b])
+                    || (0..n).any(|q| {
+                        after[b][q]
+                            && after[q][b]
+                            && matches!(x.st.exits[q], LaneExit::Branch { when, .. } if per_lane(when))
+                    }))
+        })
+        .collect();
+    for (b, e) in every.iter_mut().enumerate() {
+        *e &= !apart.iter().any(|&q| after[q][b]);
+    }
 }

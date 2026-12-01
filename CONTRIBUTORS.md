@@ -124,6 +124,12 @@ authorship over it.
 - Yusuf Al-Khawaldeh
 - Назар
 
+## Ported since, with the commit it came from
+
+- **Pipeline archives written once and in small parts** ([BareMetalVI](https://github.com/BareMetalVI/BareMetalVI), GPL-3.0-or-later): 22255ea90 and a059669a3 by Sandile-0511, 7cfebf6da by Olima34, f118355b9 and e0df95d20 by Marcus, 57f3d7f38 by debug30157, 3db86068a and 6ee2c121d on its dev branch.
+- **Unique pool ids in the tests**, after BareMetalVI 8aefb16a1 and c8cf43398 by Lautaro Cherro.
+- **First-lane tests**, five Metal tests from BareMetalVI 7f8e703ef and 5e6e317d5 by debug30157; the fix is ours.
+
 ## The base project's history (157 people)
 
 Their commits are kept in this repository's history.

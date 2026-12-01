@@ -8,8 +8,10 @@
 //! also makes the host lane the console's). What stays inside 32 lanes is
 //! the host's own: DPP rows and quads, `ds_swizzle` (its masks keep bit 5),
 //! `ds_bpermute_b32`, `v_mbcnt`, `v_writelane`, and lane-bit tests of numeric masks.
-//! In the per-lane fast path `v_readfirstlane` reads per half, so a value that
-//! differs between halves is where it differs from a console-wide first lane.
+//! In the per-lane fast path `v_readfirstlane` reads per half only a value the same in
+//! every lane of the console wave ([`lane_uniform`]), in a block every lane runs; any other
+//! is the whole EXEC's first lane, read across the halves ([`Lower::wide_first_lane`]), or
+//! refused where they cannot meet.
 //!
 //! What reaches across halves uses group-shared memory between barriers:
 //! masks read as data, named lane reads, and whole-wave reductions. In a
@@ -37,17 +39,15 @@
 //! live wave there together, and the host's group barrier for it already
 //! relies on that (not past a branch on an SCC from a `v_readfirstlane`,
 //! unless of an LDS word read alike in a barrier phase: `barrier_reads`).
-//! An SCC computed from a `v_readfirstlane` is not uniform here: each half
-//! reads its own first lane. Elsewhere (in a branch of EXEC, a
+//! An SCC computed from a `v_readfirstlane` still counts as not uniform here
+//! (`split_scc`): some are read per half. Elsewhere (in a branch of EXEC, a
 //! per-lane loop) the translation is refused. Cost: two barriers and a
 //! shared-memory round trip per such operation, 4 bytes per thread of
 //! group-shared memory in all, and `WaveSize(32)` in place of 64.
 //!
 //! Lanes the group lacks (a group whose lanes are not a multiple of 64)
 //! write no exchange slot: their ballot bits are 0, a missing upper half
-//! adds nothing to a reduction, and a lane read of one gives 0. An SCC
-//! computed from a `v_readfirstlane` is not uniform outside console flow:
-//! each half reads its own first lane.
+//! adds nothing to a reduction, and a lane read of one gives 0.
 //!
 //! LDS shared by one console wave gets barriers between accesses in console
 //! flow. The existing narrow-wave barrier analysis is retained elsewhere.
@@ -502,6 +502,12 @@ impl Lower<'_> {
             return Ok(self.s.m.select(c, any, flo, z));
         }
         let (lo, hi) = (word(self, EXEC)?, word(self, EXEC + 1)?);
+        Ok(self.first_set_lane(lo, hi))
+    }
+
+    /// The console lane of the lowest bit set in `lo`, `hi` (0 when none is).
+    fn first_set_lane(&mut self, lo: V, hi: V) -> V {
+        let (c, i32t) = (self.cur, self.s.t.i32);
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
         let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
         let (z, k32, k63) = (self.s.m.i32(0), self.s.m.i32(32), self.s.m.i32(63));
@@ -510,7 +516,22 @@ impl Lower<'_> {
         let fhi = self.s.m.select(c, none_hi, z, fhi);
         let low = self.s.m.cmp(c, pred::NE, lo, z);
         let r = self.s.m.select(c, low, flo, fhi);
-        Ok(self.s.m.bin(c, Bin::And, r, k63))
+        self.s.m.bin(c, Bin::And, r, k63)
+    }
+
+    /// `x` of the console wave's first lane that is `on` (`None`: every lane is), in the per-lane
+    /// flow of a console wave the native host splits: the lane from the whole wave's ballot, its
+    /// value through the exchange, so both halves get the same. Lane 0's with no lane on, as the
+    /// console reads it.
+    pub(super) fn wide_first_lane(&mut self, x: V, on: Option<V>) -> Result<V, Why> {
+        let lane = match on {
+            Some(on) => {
+                let (lo, hi) = self.wide_ballot(self.cur, self.cur_ir, on)?;
+                self.first_set_lane(lo, hi)
+            }
+            None => self.s.m.i32(0),
+        };
+        self.wide_read_lane(x, lane)
     }
 
     /// Extend a host wave's result over the console's 64 lanes. A prefix
@@ -1632,6 +1653,16 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
         .flat_map(|b| &b.insts)
         .any(|inst| matches!(&inst.fields, Fields::Ds { gds: false, .. }) && ds_writes(inst));
     let lds_hazard = writes_lds.then(|| lds_write_hazards(p, &ds_writes));
+    let on_cycle = |b: usize| {
+        let mut seen = vec![false; p.blocks.len()];
+        let mut stack = p.blocks[b].exit.successors();
+        while let Some(q) = stack.pop() {
+            if !std::mem::replace(&mut seen[q], true) {
+                stack.extend(p.blocks[q].exit.successors());
+            }
+        }
+        seen[b]
+    };
     let writes_gds = p
         .blocks
         .iter()
@@ -1646,9 +1677,11 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
     // `global_load_dword*` at that address loads is covered by the table.
     let is_code = |site: Site| matches!(addr_of.get(&site), Some(Address { param: CODE, .. }));
     let mut tid_aliases: HashSet<Value> = wave_tid.into_iter().collect();
-    for block in &p.blocks {
-        for inst in &block.insts {
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            // Under a guard the other lanes keep their old value.
             if inst.name() == "v_mov_b32"
+                && st.guards[b][i].is_none()
                 && let Fields::Valu(v) = &inst.fields
                 && v.dpp.is_none()
                 && v.sdwa.is_none()
@@ -1983,6 +2016,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                         writes_gds
                     } else {
                         lds_hazard.as_ref().is_some_and(|h| h[b][i])
+                            // Each turn of a loop can read another value, and lanes that leave
+                            // it at different turns hold different ones.
+                            || writes_lds && !wave_all[b] && on_cycle(b)
                     };
                     let operands_alike =
                         reads_alike(inst, &next, &next_s, st.guards[b][i].is_some());
