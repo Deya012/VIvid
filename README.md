@@ -38,7 +38,7 @@
   <img src="docs/images/progress.svg" alt="The port is about 55 percent done by our own estimate: boot and menus 95, native arm64 85, shaders 97, story mode 80, stability 75, memory 70, scenery 60, characters 45, light 40, speed 10." width="100%">
 </p>
 
-<p align="center"><sub>1 December 2026. Our own estimates, except shaders, which are counted. The current download uses Rosetta 2; the native arm64 build lands here next.</sub></p>
+<p align="center"><sub>1 December 2026. Our own estimates, except shaders, which are counted. The current download uses Rosetta 2; the native arm64 build is not published.</sub></p>
 
 ## 👀 See it
 
@@ -111,14 +111,14 @@ An Xbox pad, a DualShock 4 or a DualSense connected to the Mac works too, alongs
 | --- | --- |
 | 🎨 **Graphics** | The console's Direct3D 12 calls become Metal calls. No MoltenVK, no D3DMetal |
 | 🦀 **Runtime** | Windows and Xbox system calls, files, threads, sound and input, rewritten in Rust |
-| ⚡ **Game code** | Recompiled on your Mac to native arm64. No Rosetta |
+| ⚡ **Game code** | Native arm64 in our tests; Rosetta 2 in the current download |
 | ✨ **Shaders** | Console shaders translated on your Mac, then converted to Metal by Apple's converter |
 
 ## 🚀 What's next
 
 - [x] Boot, menus, sound, controllers
 - [x] The prologue, with the player in control
-- [x] **Native arm64, without Rosetta**: it works, 30 minutes at a time on a 16 GB Mac
+- [x] **Native arm64, without Rosetta**: it runs, 30 minutes at a time in our tests on a 16 GB Mac
 - [x] The prison yard's scenery, as an option
 - [ ] The native arm64 download, and its speed measured against Rosetta
 - [ ] **The light**: dark rooms, then faces, hair and the remaining spikes
