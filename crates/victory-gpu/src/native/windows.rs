@@ -81,8 +81,8 @@ impl Live {
         let n = count(len) as usize;
         let windows = self.pools.entry(pool).or_insert_with(|| vec![false; n]);
         let mut made = 0;
-        for w in first as usize..=(last as usize).min(n.saturating_sub(1)) {
-            made += u64::from(!std::mem::replace(&mut windows[w], true));
+        for w in windows.iter_mut().take((last as usize).saturating_add(1)).skip(first as usize) {
+            made += u64::from(!std::mem::replace(w, true));
         }
         if made > 0 {
             self.runs.insert(pool, runs_of(windows));

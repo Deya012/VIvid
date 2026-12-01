@@ -793,28 +793,6 @@ impl MeshOutputs {
     pub fn bytes(&self) -> u32 {
         4 * (self.vertex_components * self.vertices + self.primitive_components * self.primitives)
     }
-
-    /// The outputs of a mesh shader being lowered: its declared counts and
-    /// the components of the signature elements that have a register.
-    pub(crate) fn of(
-        outputs: &[container::SigElement],
-        prims: &[container::SigElement],
-        vertices: u32,
-        primitives: u32,
-    ) -> Self {
-        let components = |els: &[container::SigElement]| {
-            els.iter()
-                .filter(|e| e.row.is_some())
-                .map(|e| u32::from(e.cols))
-                .sum()
-        };
-        MeshOutputs {
-            vertices,
-            primitives,
-            vertex_components: components(outputs),
-            primitive_components: components(prims),
-        }
-    }
 }
 
 /// Output bytes as Apple's Metal counts them for a translated mesh shader
@@ -1032,6 +1010,7 @@ fn link(mesh: &[u8], pixel: Option<&[u8]>, options: Options)
 
 /// The mesh program of `ms_in` linked to the pixel program of `ps_in` (`None`: depth only),
 /// refused where the linked mesh outputs still exceed [`METAL_MESH_OUTPUT_BYTES`].
+#[cfg(test)]
 fn link_prepared(
     ms_in: &EmitInput<'_>,
     ps_in: Option<&EmitInput<'_>>,

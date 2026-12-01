@@ -1570,6 +1570,21 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatched(root, pso, d).map_err(|e| {
+            // SAFETY: a plain query. A lost device fails whatever call comes next with no reason.
+            match unsafe { self.device.GetDeviceRemovedReason() } {
+                Ok(()) => e,
+                Err(reason) => format!("{e} (device removed: {reason:?})"),
+            }
+        })
+    }
+
+    fn dispatched(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+    ) -> Result<Vec<Vec<u32>>, String> {
         let _guard = self.lock_warp();
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -2218,7 +2233,7 @@ fn wait_done(dev: &ID3D12Device, fence: &ID3D12Fence) -> Result<(), String> {
     unsafe {
         while fence.GetCompletedValue() < 1 {
             if let Err(e) = dev.GetDeviceRemovedReason() {
-                return Err(format!("device removed: {e}"));
+                return Err(format!("device removed: {e:?}"));
             }
             if start.elapsed() > GPU_DEADLINE {
                 return Err(format!(
@@ -2227,6 +2242,10 @@ fn wait_done(dev: &ID3D12Device, fence: &ID3D12Fence) -> Result<(), String> {
                 ));
             }
             std::thread::yield_now();
+        }
+        // A lost device completes every fence (at `u64::MAX`).
+        if let Err(e) = dev.GetDeviceRemovedReason() {
+            return Err(format!("device removed: {e:?}"));
         }
     }
     Ok(())

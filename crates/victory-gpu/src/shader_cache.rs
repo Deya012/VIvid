@@ -21,8 +21,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
-use victory_shader::{HwStage, RootType};
+use victory_shader::emit::HostShader;
 
 mod encoding;
 use encoding::{decode, encode, seal, unseal};
@@ -194,13 +193,13 @@ pub fn native_read(path: &std::path::Path) -> Option<Result<HostShader, String>>
 }
 
 /// Writes `translation` as an entry at `path`, as [`cached`] would.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn write_entry(path: &std::path::Path, translation: &Result<HostShader, String>) {
     std::fs::write(path, seal(encode(translation))).unwrap();
 }
 
 /// A translation to write and read back in tests.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn sample_translation() -> HostShader {
     tests::shader()
 }
@@ -439,6 +438,8 @@ fn cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use victory_shader::emit::{StaticSampler, UserData};
+    use victory_shader::{HwStage, RootType};
 
     /// What a prewarm that writes to disk relies on: the path [`native_path`] names is the one
     /// [`cached`] wrote, and [`native_read`] gives back what was translated, or the refusal.

@@ -63,9 +63,8 @@ use round_mode::round16;
 pub(super) use round_mode::round16_after;
 // `lower` (below) is the console-flow entry the native host and the tests call;
 // `retry::lower` is the whole-wave retry around `lower_pruned`.
-pub(crate) use retry::lower_limited;
 #[cfg(all(test, windows))]
-pub(crate) use retry::{lower_literal, lower_pruned};
+pub(crate) use retry::{lower_limited, lower_literal, lower_pruned};
 
 type Why = &'static str;
 
@@ -308,6 +307,7 @@ pub(crate) struct Parts<'a> {
     pub copy_params: [u8; 32],
     /// A size query on a writable image asks for level 0, not an undefined
     /// level ([`Options::uav_size_level0`](super::Options)).
+    #[allow(dead_code, reason = "the readers of 5b5fff29 (#488) were dropped by the merge 9c25653b")]
     pub uav_size_level0: bool,
 }
 

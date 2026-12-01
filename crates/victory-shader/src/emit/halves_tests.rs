@@ -175,6 +175,12 @@ fn lower_halves_limited(
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, native).expect("io::raise");
     let parts = lower::Parts {
+            mesh_fit: Default::default(),
+            wave32_host: false,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
             native,
             p: &p,
             st: &st,
@@ -209,6 +215,8 @@ fn lower_halves_limited(
 #[cfg(windows)]
 fn shader(l: lower::Lowered) -> super::HostShader {
     super::HostShader {
+        splits: l.splits,
+        table_entries: l.table_entries,
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,
@@ -3075,6 +3083,12 @@ fn thread_ticket_relabels_2d_and_partial_tail_groups_bijectively() {
         let io = io::raise(&p, prog).expect("io");
         super::with_thread_ticket(ticket, || {
             lower::lower(&lower::Parts {
+                mesh_fit: Default::default(),
+                wave32_host: false,
+                zero_copy_memory: false,
+                rect_list: false,
+                copy_params: [0; 32],
+                bvh_no_hit: false,
                 halves_rendezvous: false,
                 native: prog,
                 p: &p,
@@ -3420,6 +3434,12 @@ fn lane_masks_in_divergent_code_meet_between_halves() {
     let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &n).expect("io::raise");
     let off = lower::lower(&lower::Parts {
+        mesh_fit: Default::default(),
+        wave32_host: false,
+        zero_copy_memory: false,
+        rect_list: false,
+        copy_params: [0; 32],
+        bvh_no_hit: false,
         uav_size_level0: false,
         native: &n,
         p: &p,
