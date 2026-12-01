@@ -295,6 +295,8 @@ fn program() -> HostShader {
     ];
     let (shader, memory) = lowered(&w, 10, layout, used);
     assert_eq!(memory, 11, "every access through the pointer is title memory");
+    assert!(shader.memory && shader.memory_writes && shader.view_addresses);
+    assert!(shader.root_uavs.is_empty(), "the root UAV is read as title memory");
     shader
 }
 
@@ -350,8 +352,6 @@ fn lowered(
         view_marks: false,
     })
     .expect("lower");
-    assert!(l.memory && l.memory_writes && l.view_addresses);
-    assert!(l.root_uavs.is_empty(), "the root UAV is read as title memory");
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
@@ -1545,7 +1545,8 @@ fn raw_root_srv_without_used_resource_lowers() {
 /// Multi-byte writes into title memory that cross a 256 MiB region boundary
 /// or a 4 GiB boundary look up their last byte's region and page in the
 /// page table rather than offsetting the first page's entry or adding the
-/// low dword alone (`Lower::memory`).
+/// low dword alone (`Lower::memory`). The dwords past the boundary go to the
+/// page they lie in (`Lower::tail_store`): nowhere when it is unmapped.
 #[test]
 fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
     let mut w = vec![v_mov_b32(0, ZERO)];
@@ -1667,24 +1668,27 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
             continue;
         };
         let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
-        let cases: [(&str, u64, Vec<usize>); 3] = [
+        let cases: [(&str, u64, [u32; 4], Vec<usize>); 3] = [
             (
                 "4 GiB boundary",
                 0x1_FFFF_FFF8,
+                [1, 2, 3, 4],
                 vec![4096, 2 * ENTRIES + 0xFFF],
             ),
             (
                 "256 MiB boundary into unmapped region at block capacity",
                 0x1_0FFF_FFF8,
+                [1, 2, 0, 0],
                 vec![0x11, 512 * ENTRIES + 0xFFF],
             ),
             (
                 "same-page write inside 0x1_FFFF_0000",
                 0x1_FFFF_FF00,
+                [1, 2, 3, 4],
                 vec![2 * ENTRIES + 0xFFF],
             ),
         ];
-        for (case, addr, want_bits) in cases {
+        for (case, addr, stored, want_bits) in cases {
             let mut ud = vec![0u32; shader.user_data_dwords() as usize];
             for u in &shader.user_data {
                 if u.root == RootType::Constants {
@@ -1721,7 +1725,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
             let off = ((addr as u32) & 0xFFFF) as usize / 4;
             assert_eq!(
                 &out[0][off..off + 4],
-                &[1, 2, 3, 4],
+                &stored,
                 "{label} ({case}): store data"
             );
             let marked: Vec<usize> = (0..out[1].len() * 32)
@@ -2359,6 +2363,12 @@ pub(super) fn mark_roots(shader: &HostShader, marks: Vec<u32>, bitmap: Root) -> 
         roots.push((at - 1, Root::View { srv: true, data: vec![0; 64] }));
     }
     roots
+}
+
+/// The view addresses of a compute shader without title memory or marks.
+fn address_root(shader: &HostShader, addresses: Vec<u32>) -> (u32, Root) {
+    assert!(shader.view_addresses && !shader.view_marks && !shader.memory && !shader.memory_writes);
+    (marks_param(&[shader]) - 1, Root::View { srv: true, data: addresses })
 }
 
 /// Bit indices set in a little-endian 32-bit bitmap word slice.
@@ -3673,8 +3683,8 @@ fn wave_coalesced_memory_bit_marks_equal_per_lane_on_the_gpu() {
 /// descriptors, loads the four dwords of the entry and keeps only the size fields of dwords 1-3,
 /// guarded by the null test of dword 1. A buffer's table dword 1 is 0, so the translator serves
 /// 0 for it whenever the entry's dword 3 says it is no texture (a null entry, a buffer): such an
-/// entry reads as 0 and the program takes its null branch instead of a size of 0. Bit 0 of an
-/// image's dword 1 says nothing but the marker.
+/// entry reads as 0 and the program takes its null branch instead of a size of 0. A program that
+/// keeps any other bit is refused (`gfx_refusal_tests`).
 #[test]
 fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
     let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
@@ -3685,13 +3695,14 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
     w.extend(s_load(2, 16, 2, 0)); // s[16:19]: dwords 0-3 of the entry
     w.push(S_WAITCNT_ALL);
     w.extend([0xBF00_8011]); // s_cmp_eq_i32 s17, 0 (a null entry)
-    w.extend([0x8514_8011]); // s_cselect_b32 s20, 0, s17
-    w.push(v_mov_b32(1, 20));
-    w.extend(buffer_store_dword(1, 8, 0));
-    w.push(v_mov_b32(1, 18));
-    w.extend(buffer_store_dword(1, 8, 4));
-    w.push(v_mov_b32(1, 19));
-    w.extend(buffer_store_dword(1, 8, 8));
+    w.extend([0x8517_8081]); // s_cselect_b32 s23, 1, 0
+    w.extend([0x8714_FF11, 0xC000_0001]); // s_and_b32 s20, s17, the width's low bits
+    w.extend([0x8715_FF12, 0x3FFF_FFFF]); // s_and_b32 s21, s18, the width and height
+    w.extend([0x8716_FF13, 0xF00F_FFFF]); // s_and_b32 s22, s19, the swizzle, levels and type
+    for (s, at) in [(20, 0), (21, 4), (22, 8), (23, 12)] {
+        w.push(v_mov_b32(1, s));
+        w.extend(buffer_store_dword(1, 8, at));
+    }
     w.push(S_ENDPGM);
     let layout = vec![
         RootParam {
@@ -3735,13 +3746,14 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
     ];
     let (shader, _memory) = lowered(&w, 4, layout, used);
     assert!(shader.view_addresses);
-    // Heap index 1 holds a 64x32 image, index 2 a null entry, index 3 a buffer (address only).
+    // Heap index 1 holds a 64x32 image, index 2 a null entry, index 3 a buffer (address only, its
+    // high half not 0: it still reads as null).
     let texel = [[0.0f32; 4]];
     let mut view_addresses = vec![0u32; 8 * 4];
     view_addresses[8..16].copy_from_slice(&[
         0xAAAA_1111, 0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0, 0, 0, 0,
     ]);
-    view_addresses[24..32].copy_from_slice(&[0x1234_5678, 0, 0, 0, 0, 0, 0, 0]);
+    view_addresses[24..32].copy_from_slice(&[0x1234_5678, 0x1234, 0, 0, 0, 0, 0, 0]);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -3757,9 +3769,9 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
             ud[u.index as usize] = 0;
         }
         for (index, want) in [
-            (1, [0xC000_0001, 0x0007_C00F, 0x9000_0FAC]),
-            (2, [0, 0, 0]),
-            (3, [0, 0, 0]),
+            (1, [0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0]),
+            (2, [0, 0, 0, 1]),
+            (3, [0, 0, 0, 1]),
         ] {
             ud[0] = index;
             let out = host
@@ -3769,8 +3781,7 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
                     &Dispatch {
                         roots: vec![
                             (0, Root::Constants(ud.clone())),
-                            (1, Root::View { srv: true, data: vec![0; 12] }),
-                            (2, Root::View { srv: true, data: view_addresses.clone() }),
+                            address_root(&shader, view_addresses.clone()),
                         ],
                         views: &[View::RawUav(9), View::Texture(64, 32, &texel), View::NullPair],
                         samplers: &[],
@@ -3778,7 +3789,7 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
-            assert_eq!(out[0][..3], want, "{label}: index {index}");
+            assert_eq!(out[0][..4], want, "{label}: index {index}");
         }
         ran += 1;
     }
@@ -3786,10 +3797,9 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
 }
 
 /// A buffer descriptor's dwords 0 and 1 read as data (#407): dword 0 is the view's address, of
-/// which the table holds the low half, and dword 1 holds its high half in bits 0-15 with the
-/// binding's stride above them (bits 16-29), as the console's `V#` puts them and as the programs
-/// that rebuild a resource descriptor from these words expect (`s_and_b32 dword1, 0xc000ffff`
-/// then a store through it). The stride comes from the binding, not from the descriptor.
+/// which the table holds the low half, and dword 1 its high half in bits 0-15, the only bits the
+/// table has of it: a program that keeps the stride or swizzle above them is refused
+/// (`gfx_refusal_tests`), so this one masks them off.
 #[test]
 fn buffer_descriptor_address_words_read_as_data() {
     let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
@@ -3801,7 +3811,8 @@ fn buffer_descriptor_address_words_read_as_data() {
     w.push(S_WAITCNT_ALL);
     w.push(v_mov_b32(1, 16));
     w.extend(buffer_store_dword(1, 8, 0));
-    w.push(v_mov_b32(1, 17));
+    w.extend([0x8714_FF11, 0xFFFF]); // s_and_b32 s20, s17, 0xffff
+    w.push(v_mov_b32(1, 20));
     w.extend(buffer_store_dword(1, 8, 4));
     w.push(S_ENDPGM);
     let layout = vec![
@@ -3869,8 +3880,7 @@ fn buffer_descriptor_address_words_read_as_data() {
                 &Dispatch {
                     roots: vec![
                         (0, Root::Constants(ud)),
-                        (1, Root::View { srv: true, data: vec![0; 8] }),
-                        (2, Root::View { srv: true, data: view_addresses.clone() }),
+                        address_root(&shader, view_addresses.clone()),
                     ],
                     views: &[View::RawUav(9), View::NullPair, View::NullPair],
                     samplers: &[],
@@ -3878,8 +3888,7 @@ fn buffer_descriptor_address_words_read_as_data() {
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: {e}"));
-        // The address low half, then its high half beside the binding's stride of 16 bytes.
-        assert_eq!(out[0][..2], [0xAABB_CCDD, 0x1234 | 16 << 16], "{label}");
+        assert_eq!(out[0][..2], [0xAABB_CCDD, 0x1234], "{label}");
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
@@ -3985,16 +3994,16 @@ fn a_view_descriptors_tail_dwords_are_the_arrays_fields() {
                 ud[u.index as usize] = 0;
             }
             ud[0] = index as u32;
+            let mut roots = vec![(0, Root::Constants(ud))];
+            if shader.view_addresses {
+                roots.push(address_root(shader, vec![0; 8 * 4]));
+            }
             let out = host
                 .dispatch(
                     root,
                     pso,
                     &Dispatch {
-                        roots: vec![
-                            (0, Root::Constants(ud)),
-                            (1, Root::View { srv: true, data: vec![0; 12] }),
-                            (2, Root::View { srv: true, data: vec![0; 12] }),
-                        ],
+                        roots,
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],
