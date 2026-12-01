@@ -71,6 +71,11 @@ impl TitleGuard {
     }
 
     fn may_reclaim_memory(&self) -> bool {
+        // Nor on the thread that runs posted submissions under those kinds, which the title may be
+        // waiting for with a lock that hook takes.
+        if host_thread::on_host_thread() {
+            return false;
+        }
         // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
         // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
         matches!(
@@ -364,6 +369,10 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
     Some(f(&mut list))
 }
 
+#[path = "glue_host.rs"]
+mod host_thread;
+pub(crate) use host_thread::drain as drain_host;
+
 // --- queues and fences ---
 
 /// `ExecuteCommandLists`.
@@ -372,6 +381,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    // `VICTORY_NATIVE_HOST_THREAD`: the segments are copied now and the rest is posted.
+    if host_thread::post_submit(queue, lists) {
+        return;
+    }
+    submit_from(queue, lists, None);
+}
+
+/// [`submit`] of `lists`, or of what was copied of them (`copied`, on the host thread, with `lists`
+/// empty): the same steps in the same order.
+fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::UnderTitle<host_thread::Copied>>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     static ORDER: Mutex<()> = Mutex::new(());
@@ -399,7 +418,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let mut probes = None;
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+                named = match &copied {
+                    Some(c) => t.keep_named(c.0.segments.iter().map(|(l, _)| l)),
+                    None => t.keep_named(segments(t).iter().map(|(l, _)| l)),
+                };
             }
             if super::textures::switch::on(super::textures::switch::TABLE_TEXTURE_INDICES) {
                 t.keep_table_textures(segments(t).iter().map(|(l, _)| l));
@@ -430,7 +452,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     with_title_kind(Metric::HoldSubmit, |t| {
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
-        let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
+        let (copied, drew) = match copied.take() {
+            Some(c) => (Some(c.0.segments), c.0.drew),
+            None => (None, take_drew()),
+        };
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
@@ -438,7 +463,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.let_named_go(named);
             return;
         }
-        let segments = segments(t);
+        let segments = copied.unwrap_or_else(|| segments(t));
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -454,27 +479,33 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
-    let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.signal_queue(queue as usize, fence as usize, initial, value);
+    let (queue, initial, fence) = (queue as usize, crate::fence::initial(fence), fence as usize);
+    host_thread::post_queue_op(move || {
+        with_title_kind(Metric::HoldFence, |t| {
+            let _ = t.ensure_queue(queue);
+            t.signal_queue(queue, fence, initial, value);
+        });
     });
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
-    let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.wait_queue(queue as usize, fence as usize, initial, value);
+    let (queue, initial, fence) = (queue as usize, crate::fence::initial(fence), fence as usize);
+    host_thread::post_queue_op(move || {
+        with_title_kind(Metric::HoldFence, |t| {
+            let _ = t.ensure_queue(queue);
+            t.wait_queue(queue, fence, initial, value);
+        });
     });
 }
 
 pub(crate) fn queue_released(queue: This) {
+    drain_host();
     with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue as usize));
 }
 
 /// `ID3D12Fence::Signal`.
 pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
+    drain_host();
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         t.signal_cpu(fence as usize, initial, value);
@@ -496,6 +527,7 @@ pub(crate) fn fence_poll(fence: This) {
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
 pub(crate) fn fence_released(fence: This) {
+    drain_host();
     with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
 }
 
@@ -506,15 +538,124 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
     loop {
-        match with_title_kind(Metric::HoldFence, |t| t.try_wait(fence as usize, initial, value)) {
-            Some(true) => return true,
+        #[cfg(test)]
+        fence_block_tests::TURNS.set(fence_block_tests::TURNS.get() + 1);
+        // Nothing held that a pump could let go: block on the GPU's event, a few milliseconds at a
+        // time, as another thread may hold work meanwhile. Else poll.
+        let step = with_title_kind(Metric::HoldFence, |t| match t.try_wait(fence as usize, initial, value) {
+            true => None,
+            false => Some(if fence_block() { t.blocker(fence as usize, initial, value) } else { None }),
+        });
+        let left = timeout.saturating_sub(start.elapsed());
+        match step {
+            Some(None) => return true,
             None => return false,
-            Some(false) => {}
+            Some(Some(_)) if left.is_zero() => return false,
+            Some(Some(Some(block))) => {
+                block((left.as_millis() as u64).clamp(1, 4));
+            }
+            Some(Some(None)) => std::thread::sleep(std::time::Duration::from_micros(200)),
         }
-        if start.elapsed() >= timeout {
-            return false;
+    }
+}
+
+/// `VICTORY_FENCE_BLOCK=1`: a CPU wait for a fence blocks on the GPU's event while nothing is held
+/// (from BareMetalVI 4fee2f37a, lakshan, where it is always on). Off by default.
+fn fence_block() -> bool {
+    #[cfg(test)]
+    if fence_block_tests::FORCED.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FENCE_BLOCK").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+mod fence_block_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use victory_backend::backend::ComputeBackend;
+
+    thread_local! {
+        /// Turns `fence_wait` made on this thread, and the switch forced on for it.
+        pub(super) static TURNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn fence() -> usize {
+        let mut f = std::ptr::null();
+        crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f);
+        f as usize
+    }
+
+    /// Waits for `value` of a fence whose event is signalled after `ms`, as the GPU does: whether it
+    /// came, how long it took and how many turns.
+    fn waited(ms: u64, value: u64, timeout: Duration) -> Option<(bool, Duration, u32)> {
+        with_title(|_| ())?;
+        let f = fence();
+        with_title(|t| t.fence(f, 0).map(|_| ())).unwrap().unwrap();
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            with_title(|t| {
+                let f = t.fence(f, 0).unwrap();
+                t.host.backend.signal(&f, 1);
+            });
+        });
+        TURNS.set(0);
+        let start = Instant::now();
+        let came = fence_wait(f as This, value, timeout);
+        let took = start.elapsed();
+        let turns = TURNS.get();
+        signaller.join().unwrap();
+        Some((came, took, turns))
+    }
+
+    /// Blocking, a wait of 100 ms takes the title lock about 25 times, not hundreds, still looks at
+    /// the title every few milliseconds, and ends when the value comes.
+    #[test]
+    fn a_blocking_wait_takes_the_lock_seldom_and_ends_with_the_signal() {
+        FORCED.set(true);
+        // Other tests share the title, and work they hold makes a wait poll: the best of ten.
+        let mut turns = u32::MAX;
+        for _ in 0..10 {
+            let Some((came, took, n)) = waited(100, 1, Duration::from_secs(10)) else { return };
+            assert!(came && took >= Duration::from_millis(90) && took < Duration::from_secs(5), "{took:?}");
+            turns = turns.min(n);
+            if turns <= 40 {
+                break;
+            }
         }
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        FORCED.set(false);
+        assert!((3..=40).contains(&turns), "{turns} turns");
+    }
+
+    #[test]
+    fn a_blocking_wait_that_never_comes_ends_at_its_timeout() {
+        FORCED.set(true);
+        let Some((came, took, _)) = waited(1, 2, Duration::from_millis(60)) else { return };
+        FORCED.set(false);
+        assert!(!came && took >= Duration::from_millis(55) && took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// Work held back may be let go by a pump alone: nothing to block on.
+    #[test]
+    fn a_wait_with_work_held_polls() {
+        if with_title(|_| ()).is_none() {
+            return;
+        }
+        let (q, gate, f) = (crate::queue::test_queue(false) as usize, fence(), fence());
+        with_title(|t| {
+            t.ensure_queue(q).unwrap();
+            t.pump();
+            t.wait_queue(q, gate, 0, 1);
+            t.signal_queue(q, f, 0, 1);
+            assert!(t.blocker(f, 0, 1).is_none(), "blocked with work held");
+        });
+        assert!(!fence_wait(f as This, 1, Duration::from_millis(5)));
+        assert!(fence_signal(gate as This, 1));
+        FORCED.set(true);
+        assert!(fence_wait(f as This, 1, Duration::from_secs(10)));
+        FORCED.set(false);
     }
 }
 
@@ -551,6 +692,11 @@ static DROPPED_OPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Textures a recorded draw or clear writes, made the GPU's ([`Title::gpu_written`]) at the next
 /// submission.
 static DREW: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// What recorded work drew into since the last submission that took it.
+fn take_drew() -> std::collections::BTreeSet<usize> {
+    std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 /// Counts texture `key` for the frame trace: `which` 0 drawn or copied into, 1 cleared, 2 a draw
 /// into it dropped. Drawn and cleared, it is also the GPU's from the next submission on ([`DREW`]).
@@ -971,6 +1117,7 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
+    drain_host();
     let Some(&resource) = planes.first() else { return };
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
@@ -1029,6 +1176,7 @@ pub fn last_frame() -> Option<(usize, usize, Vec<u8>)> {
 /// A buffer resource object `res` of `len` bytes at title address `addr`.
 /// `own`: its memory is the host's (committed, or in a heap), not title memory a pool holds.
 pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
+    drain_host();
     with_title_kind(Metric::HoldResource, |t| match own {
         true => t.host.register_own_buffer(res as usize, addr, len),
         false => t.host.register_buffer(res as usize, addr, len),
@@ -1039,6 +1187,7 @@ pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
 /// title makes thousands of variants (device slot 0x1b8) a minute and a new one often gets a freed
 /// one's address (which drew text with the old variant's blend state: glyphs as boxes).
 pub(crate) fn pipeline_released(pipeline: This) {
+    drain_host();
     let key = pipeline as usize;
     with_title_kind(Metric::HoldResource, |t| {
         t.pipelines.remove(&key);
@@ -1049,6 +1198,7 @@ pub(crate) fn pipeline_released(pipeline: This) {
 }
 
 pub(crate) fn resource_released(res: This) {
+    drain_host();
     with_title_kind(Metric::HoldResource, |t| {
         t.host.release_resource(res as usize);
         t.texture_released(res as usize);
@@ -1061,6 +1211,8 @@ pub(crate) fn resource_released(res: This) {
 /// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
 /// the title's `XMemFree` hook).
 pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
+    // A posted submission may still read it: no wrap of it is live yet.
+    drain_host();
     if !super::host::has_live_own_wraps() {
         drop(raw);
         return;
@@ -1078,6 +1230,7 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
 /// A title texture object: its host texture is made, and filled from title memory when work is
 /// next submitted.
 pub(crate) fn texture_created(res: This) {
+    drain_host();
     if let Some(info) = crate::resource::texture_info(res) {
         with_title_kind(Metric::HoldResource, |t| t.texture_created(res as usize, info));
     }
@@ -1244,6 +1397,7 @@ pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool
 }
 
 pub(crate) fn heap_released(start: u64) {
+    drain_host();
     HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3629,7 +3783,13 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 /// gathered on the GPU (`DrawCall::IndexedRects`), not dropped. Off by default: no run has shown
 /// what it draws.
 fn indexed_rects() -> bool {
-    env_set!("VICTORY_INDEXED_RECTS")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| indexed_rects_from(std::env::var("VICTORY_INDEXED_RECTS").ok().as_deref()))
+}
+
+/// `VICTORY_INDEXED_RECTS`'s value as a switch: only `1` turns it on.
+pub(super) fn indexed_rects_from(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// How an indexed draw is drawn.

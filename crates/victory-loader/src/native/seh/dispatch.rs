@@ -401,6 +401,11 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
             // VICTORY_DUMP_THREADS=0: at a breakpoint (the title's asserts). An access violation
             // waits for `unhandled`: the title's handlers take some and go on.
             super::super::dump::report_at_fault(r.code, false);
+            if r.code == 0xc000_0005
+                && let Some(note) = super::FAULT_NOTE.get()
+            {
+                note(&c.gpr);
+            }
             // Debugging aid: VICTORY_PEEK=rva,rva,... prints those qwords of
             // the faulting image.
             if let (Ok(list), Some(base)) = (

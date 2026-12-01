@@ -256,6 +256,13 @@ fn an_indexed_rectangle_list_draws_the_rectangles_its_indices_name() {
         l.draw_indexed_rects(6, 0, 3, None).unwrap()
     });
     check(&short, &[1], [0, 0], "direct, more indices than the buffer holds");
+    // Past the buffer's end the index is 0, as D3D12 reads it: corners 4, 5 and 3.
+    r.f.put(wide + 0x40, &[1u32, 2]);
+    let past = r.picture(true, |l| {
+        with(l, wide + 0x40, 8, true);
+        l.draw_indexed_rects(3, 0, 3, None).unwrap()
+    });
+    check(&past, &[1], [0, 0], "direct, the last index past the buffer");
     let record = |at: usize, count: Option<(u64, u32)>| {
         r.picture(true, |l| {
             with(l, narrow, 16, false);
@@ -273,6 +280,55 @@ fn an_indexed_rectangle_list_draws_the_rectangles_its_indices_name() {
     });
     check(&two, &[0, 1], [0, 0], "two records");
     assert_eq!(r.f.get(records, 15), words, "the title's records are unchanged");
+}
+
+/// An indirect record's corners take the room its count asks for, not the whole index buffer's
+/// (98,304 corners here, 1.5 MB a record). A record the GPU grows past that room is drawn in part
+/// and says so: the next one gets the whole buffer and draws all.
+#[test]
+fn a_record_takes_the_room_of_its_count_not_of_its_index_buffer() {
+    let Some(r) = Rig::new() else { return };
+    let vertices: Vec<Vertex> = (0..2).flat_map(|n| [0, 1, 2].map(|k| corners(n)[k])).collect();
+    r.f.put(AT, &vertices);
+    let (record, grown, indices) = (AT + 0x1000, AT + 0x1100, AT + 0x1_0000);
+    let va = |at: usize| VA_A + (at - AT) as u64;
+    const N: usize = 98_304;
+    // The first rectangle over and over, and the second once, 600 rectangles in.
+    let mut ix: Vec<u16> = (0..N).map(|k| (k % 3) as u16).collect();
+    ix[1800..1803].copy_from_slice(&[3, 4, 5]);
+    r.f.put(indices, &ix);
+    r.f.put(grown, &[1803u32]);
+    let set = || r.f.put(record, &[6u32, 1, 0, 0, 0]);
+    let draw = |l: &mut NativeList<Metal>| {
+        l.set_index_buffer_sized(va(indices), (N * 2) as u32, false);
+        l.draw_indexed_rects(0, 0, 0, Some((va(record), None))).unwrap()
+    };
+    let shown = |out: &[u8]| [px(out, 3, 6)[3], px(out, 11, 6)[3]];
+    let bytes = || r.t.host.backend.rect_gather_bytes();
+    set();
+    let before = bytes();
+    assert_eq!(shown(&r.picture(true, draw)), [255, 0], "the two rectangles of the record are the first one");
+    assert!(bytes() - before <= 16 << 10, "{} bytes for two rectangles", bytes() - before);
+    // The GPU grows the record after the host sized its buffer.
+    let grow = |l: &mut NativeList<Metal>| {
+        l.copy_buffer_region(va(record), va(grown), 4);
+        draw(l)
+    };
+    assert_eq!(shown(&r.picture(true, grow)), [255, 0], "in part: the room was for 256 rectangles");
+    set();
+    let before = bytes();
+    assert_eq!(shown(&r.picture(true, grow)), [255, 255], "said so: the next has room for all");
+    assert!(bytes() - before > 1 << 20);
+}
+
+/// `VICTORY_INDEXED_RECTS` is off unless it is `1`.
+#[test]
+fn indexed_rects_are_on_for_1_alone() {
+    use crate::native::glue::indexed_rects_from;
+    assert!(indexed_rects_from(Some("1")));
+    for off in [None, Some("0"), Some(""), Some("no"), Some("11")] {
+        assert!(!indexed_rects_from(off), "{off:?}");
+    }
 }
 
 /// Which indexed draws are gathered: strips of one instance whose program uses no vertex ID, and

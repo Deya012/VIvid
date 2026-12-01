@@ -837,6 +837,11 @@ const PAGE: u64 = 64 << 10;
 ///
 /// shortcut: done ahead of work the queue still holds (counted in the frame
 /// line); queue it as an item like Signal if that count is not 0.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_copy_page_mappings() -> HRESULT {
+    copy_page_mappings(std::ptr::null(), 0, std::ptr::null(), 0, 0, 0)
+}
+
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
@@ -845,6 +850,9 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
+    // Pages are remapped now, on the CPU: what waits on the native host's thread runs first.
+    #[cfg(target_os = "macos")]
+    crate::native::glue::drain_host();
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };

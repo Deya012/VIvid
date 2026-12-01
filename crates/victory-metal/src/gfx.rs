@@ -3885,12 +3885,13 @@ kernel void gate(device const uint *count [[buffer(20)]],
 // (count, instances, first index, base vertex, first instance), unread for a direct draw.
 // Thread 0 of the first stream writes the strips' draw arguments (4, rectangles, 0, 0).
 struct RectGather { uint stride, out_at, vertex_bytes, cap, indices, wide, first; int base;
-                    uint direct, index_skip, vertex_skip, args; };
+                    uint direct, index_skip, vertex_skip, args, full; };
 kernel void gather_rects(device const uint *record [[buffer(20)]],
                          device const uchar *ix [[buffer(21)]],
                          device const uchar *vertices [[buffer(22)]],
                          device uchar *out [[buffer(23)]],
                          constant RectGather &g [[buffer(24)]],
+                         device atomic_uint *over [[buffer(25)]],
                          uint t [[thread_position_in_grid]]) {
     bool direct = g.direct != 0u;
     uint count = direct ? g.cap : record[0];
@@ -3901,10 +3902,15 @@ kernel void gather_rects(device const uint *record [[buffer(20)]],
     if (t == 0u && g.args != 0u) {
         device uint *a = (device uint *)out;
         a[0] = 4u; a[1] = rects; a[2] = 0u; a[3] = 0u; a[4] = 0u;
+        // The record asks for more than the buffer was sized for (`rect_capacity`).
+        if (!direct && record[1] == 1u && min(count, g.full) / 3u > rects) {
+            atomic_store_explicit(over, 1u, memory_order_relaxed);
+        }
     }
     if (t >= rects * 3u) { return; }
     ulong i = ulong(first) + t;
-    long v = -1;
+    // Past the index buffer D3D12 reads index 0.
+    long v = base;
     if (i < g.indices) {
         device const uchar *p = ix + g.index_skip + i * (g.wide != 0u ? 4u : 2u);
         uint index = uint(p[0]) | uint(p[1]) << 8;
@@ -3921,6 +3927,20 @@ kernel void gather_rects(device const uint *record [[buffer(20)]],
 /// The most indices an indexed rectangle list's gather reads (`DrawCall::IndexedRects`).
 /// shortcut: a list of more draws its first 65,536 rectangles; raise it if a title needs more.
 const RECT_GATHER_CAP: u32 = 3 << 16;
+/// The fewest corners an indirect record's buffer holds.
+const RECT_GATHER_MIN: u32 = 3 << 8;
+
+/// The corners to make room for: `full` is the most the draw can ask for (a direct draw's count, or
+/// what the index buffer holds). An indirect record's count is only known on the GPU, and a buffer
+/// for its whole index buffer is megabytes a record: `peek`, its count as memory has it now, gives
+/// the room, doubled. `over`: a record once asked for more than that, so every one gets `full`.
+fn rect_capacity(full: u32, peek: Option<u32>, over: bool) -> u32 {
+    match peek {
+        Some(n) if !over => n.max(RECT_GATHER_MIN / 2).saturating_mul(2).div_ceil(3).saturating_mul(3).min(full),
+        _ => full,
+    }
+}
+
 /// Where the gathered corners start in [`Metal::encode_rect_gather`]'s buffer: the strips' draw
 /// arguments come first.
 const RECT_GATHER_ARGS: usize = 32;
@@ -3957,6 +3977,12 @@ impl Metal {
             .map_err(Clone::clone)
     }
 
+    /// The bytes of the buffers made for indexed rectangle lists' corners so far (tests).
+    #[doc(hidden)]
+    pub fn rect_gather_bytes(&self) -> u64 {
+        self.rect_gather_bytes.get()
+    }
+
     /// Gathers the corners of indexed rectangle-list draw `d` (`DrawCall::IndexedRects`) into a
     /// buffer of its own: the strips' draw arguments at 0, then each stream's corners, rectangle
     /// `r`'s three at `3 * r` (the stride a strip instance steps). `record`: the gated record of
@@ -3975,7 +4001,18 @@ impl Metal {
         if !direct && record.is_none() {
             return Err("an indirect indexed rectangle list without its gated record".into());
         }
-        let cap = (if direct { index_count } else { indices }).min(RECT_GATHER_CAP) / 3 * 3;
+        let full = (if direct { index_count } else { indices }).min(RECT_GATHER_CAP) / 3 * 3;
+        let over = self.rect_over.get_or_init(|| self.dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared));
+        let over = over.as_ref().ok_or("no buffer for an indexed rectangle list's overflow")?;
+        // SAFETY: a shared buffer of our own, zeroed when made; the GPU stores whole dwords in it.
+        let was_over = unsafe { over.contents().as_ptr().cast::<u32>().read_volatile() } != 0;
+        if was_over {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("metal: an indirect indexed rectangle list outgrew its buffer and was drawn in part: whole index buffers from now on"));
+        }
+        // SAFETY: the caller resolved the record's words at `title`, inside a live buffer.
+        let peek = d.indirect.map(|(_, title)| unsafe { title.cast::<u32>().read_unaligned() });
+        let cap = rect_capacity(full, peek, was_over);
         let (ib, ib_title) = d.index_buffer.ok_or("an indexed rectangle list without an index buffer")?;
         // (slot, corner bytes, buffer, title address, where its corners go)
         let mut streams = Vec::new();
@@ -3989,6 +4026,7 @@ impl Metal {
             .dev
             .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModePrivate)
             .ok_or("no buffer for an indexed rectangle list's corners")?;
+        self.rect_gather_bytes.set(self.rect_gather_bytes.get() + bytes as u64);
         for b in std::iter::once(ib).chain(streams.iter().map(|s| s.2)) {
             if self.names(b, set_on_queue) {
                 e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
@@ -4004,12 +4042,13 @@ impl Metal {
             e.setBuffer_offset_atIndex(Some(record.unwrap_or(&out)), 0, 20);
             e.setBuffer_offset_atIndex(Some(&ib.buf), ib_off & !3, 21);
             e.setBuffer_offset_atIndex(Some(&out), 0, 23);
+            e.setBuffer_offset_atIndex(Some(&**over), 0, 25);
         }
         // With no stream, one thread writes the arguments alone.
         let each = if streams.is_empty() { vec![(0, 0, ib, ib_title, bytes)] } else { streams.clone() };
         for (j, &(_, stride, b, title, at)) in each.iter().enumerate() {
             let vb_off = title as usize - b.base as usize;
-            let g: [u32; 12] = [
+            let g: [u32; 13] = [
                 stride as u32,
                 at as u32,
                 (b.buf.length() - (vb_off & !3)).min(u32::MAX as usize) as u32,
@@ -4022,6 +4061,7 @@ impl Metal {
                 (ib_off & 3) as u32,
                 (vb_off & 3) as u32,
                 u32::from(j == 0),
+                full,
             ];
             // SAFETY: as above; the bytes are copied before the call returns.
             unsafe {

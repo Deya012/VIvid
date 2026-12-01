@@ -611,6 +611,8 @@ fn build(wide: bool, memory: bool) -> HostShader {
     })
     .expect("lower");
     let shader = HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,

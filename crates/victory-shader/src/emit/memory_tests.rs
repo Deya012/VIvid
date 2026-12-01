@@ -158,6 +158,8 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         "the view's run-time stride"
     );
     let shader = HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -355,6 +357,8 @@ fn lowered(
     })
     .expect("lower");
     let shader = HostShader {
+        memory_misses: l.memory_misses,
+        rect_vertex_ids: l.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
@@ -576,6 +580,8 @@ fn four_dwords_at_a_pointer() -> HostShader {
     .expect("lower");
     assert!(l.memory);
     let shader = HostShader {
+        memory_misses: l.memory_misses,
+        rect_vertex_ids: l.rect_vertex_ids,
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,
@@ -877,6 +883,8 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         .collect();
     assert_eq!(marks, [(6, super::ROOT_SRV_VIEW), (7, super::ROOT_VIEW_OFFSET)]);
     let shader = HostShader {
+        memory_misses: l.memory_misses,
+        rect_vertex_ids: l.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
@@ -1033,6 +1041,8 @@ fn writes_through_views_mark_their_pages() {
     .expect("lower");
     assert!(l.view_marks && !l.memory, "marks without the page table");
     let shader = HostShader {
+        memory_misses: l.memory_misses,
+        rect_vertex_ids: l.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
@@ -1296,6 +1306,8 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
     );
     assert!(!l.memory && !l.memory_writes, "title memory before the marks");
     let shader = HostShader {
+        memory_misses: l.memory_misses,
+        rect_vertex_ids: l.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
@@ -1617,6 +1629,8 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
     .expect("lower");
     assert!(l.memory && l.memory_writes);
     let shader = HostShader {
+        memory_misses: l.memory_misses,
+        rect_vertex_ids: l.rect_vertex_ids,
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,
@@ -1835,6 +1849,8 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     })
     .expect("vs lower");
     let vs_shader = HostShader {
+        memory_misses: vs_lowered.memory_misses,
+        rect_vertex_ids: vs_lowered.rect_vertex_ids,
         stage: HwStage::Vs,
         dxil: vs_lowered.dxil,
         user_data: vs_lowered.user_data,
@@ -1934,6 +1950,8 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         "a root view before the marks"
     );
     let ps_shader = HostShader {
+        memory_misses: ps_lowered.memory_misses,
+        rect_vertex_ids: ps_lowered.rect_vertex_ids,
         stage: HwStage::Ps,
         dxil: ps_lowered.dxil,
         user_data: ps_lowered.user_data,
@@ -2493,6 +2511,8 @@ fn lower_test_cs(native: &NativeProgram, view_marks: bool) -> (lower::Lowered, H
     })
     .expect("lower");
     let shader = HostShader {
+        memory_misses: l.memory_misses,
+        rect_vertex_ids: l.rect_vertex_ids,
         stage: HwStage::Cs,
         dxil: l.dxil.clone(),
         user_data: l.user_data.clone(),
@@ -2959,6 +2979,8 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
     })
     .expect("vs lower");
     let vs_shader = HostShader {
+        memory_misses: vs_lowered.memory_misses,
+        rect_vertex_ids: vs_lowered.rect_vertex_ids,
         stage: HwStage::Vs,
         dxil: vs_lowered.dxil,
         user_data: vs_lowered.user_data,
@@ -3082,6 +3104,8 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
     .expect("ps lower");
     assert!(ps_lowered.view_marks && ps_lowered.wave_ops);
     let ps_shader = HostShader {
+        memory_misses: ps_lowered.memory_misses,
+        rect_vertex_ids: ps_lowered.rect_vertex_ids,
         stage: HwStage::Ps,
         dxil: ps_lowered.dxil,
         user_data: ps_lowered.user_data,
@@ -3761,7 +3785,7 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
     assert!(shader.view_addresses);
     // Heap index 1 holds a 64x32 image, index 2 a null entry, index 3 a buffer (address only, its
     // high half not 0: it still reads as null).
-    let texel = [[0.0f32; 4]];
+    let texels = vec![[0.0f32; 4]; 64 * 32];
     let mut view_addresses = vec![0u32; 8 * 4];
     view_addresses[8..16].copy_from_slice(&[
         0xAAAA_1111, 0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0, 0, 0, 0,
@@ -3796,7 +3820,7 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
                             (0, Root::Constants(ud.clone())),
                             address_root(&shader, view_addresses.clone()),
                         ],
-                        views: &[View::RawUav(9), View::Texture(64, 32, &texel), View::NullPair],
+                        views: &[View::RawUav(9), View::Texture(64, 32, &texels), View::NullPair],
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
@@ -3932,6 +3956,8 @@ fn a_view_descriptors_tail_dwords_are_the_arrays_fields() {
             w.push(v_mov_b32(v, s));
             w.extend(buffer_store_dword(v, 8, at));
         }
+        // The texel is used: the load is not left out, with what it needs of the device.
+        w.extend(buffer_store_dword(2, 8, 12));
         w.push(S_ENDPGM);
         let layout = vec![
             RootParam {

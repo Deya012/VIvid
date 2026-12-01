@@ -664,6 +664,9 @@ fn work(scheduler: &'static Scheduler) {
         // leaves in its destination is undefined anyway.
         let result = std::panic::catch_unwind(|| execute(&job.request))
             .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
+        if result.is_err() {
+            note_load(&job.request, None);
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -855,6 +858,20 @@ impl Lane {
         }
     }
 
+    /// Drops what has not started.
+    fn cancel(&mut self) {
+        let held = self.held.iter().map(|(_, command)| command);
+        note_cancelled(self.reads.values());
+        note_cancelled(self.unsubmitted.iter().chain(held).filter_map(|c| match c {
+            Command::Read(r) => Some(r),
+            Command::Status(_) => None,
+        }));
+        self.unsubmitted.clear();
+        self.held.clear();
+        self.reads.clear();
+        self.statuses.clear(); // releases their arrays
+    }
+
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
         self.unsubmitted.len()
@@ -917,10 +934,7 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.held.clear();
-    lane.reads.clear();
-    lane.statuses.clear(); // releases their arrays
+    lane.cancel();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1024,6 +1038,9 @@ fn queue(this: QueueRef, command: Command) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
+            if let Command::Read(request) = &command {
+                note_cancelled([request]);
+            }
             return; // closed: dropped (a status releases its array)
         };
         // One slot stays free, as the console's count of empty slots says.
@@ -1090,6 +1107,72 @@ extern "system" fn submit(this: QueueRef) {
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
+}
+
+/// Tells the ledger (`VICTORY_TRACE_LOADS`) a read into an address ended: with the bytes it wrote
+/// there, or `None` when it failed.
+#[cfg_attr(windows, allow(unused_variables))]
+fn note_load(request: &Request, written: Option<&[u8]>) {
+    #[cfg(not(windows))]
+    {
+        use super::load_ledger::{End, HEAD};
+        let end = written.map_or(End::Failed, |w| End::Wrote(w.len() as u64));
+        note_end(request, end, || written.map_or(&[][..], |w| &w[..w.len().min(HEAD)]).to_vec());
+    }
+}
+
+/// Tells the ledger `reads` will not run: their queue closed.
+#[cfg_attr(windows, allow(unused_variables))]
+fn note_cancelled<'a>(reads: impl IntoIterator<Item = &'a Request>) {
+    #[cfg(not(windows))]
+    for request in reads {
+        note_end(request, super::load_ledger::End::Cancelled, Vec::new);
+    }
+}
+
+/// `head` reads title memory: before the lock, which a fault on it must find free.
+#[cfg(not(windows))]
+fn note_end(request: &Request, end: super::load_ledger::End, head: impl FnOnce() -> Vec<u8>) {
+    if request.options & PAGE_DESTINATION == 0
+        && let Some(ledger) = super::load_ledger::ledger()
+    {
+        let head = head();
+        let len = u64::from(request.destination_size);
+        let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.ended(request.destination as u64, len, end, head);
+    }
+}
+
+/// The reads into an address that wait or run, as (start, length, running), or `None` while the
+/// scheduler is locked.
+#[cfg(not(windows))]
+pub(super) fn pending_loads() -> Option<Vec<(u64, u64, bool)>> {
+    scheduler().map_or(Some(Vec::new()), |s| Some(pending_in(&*s.lanes.try_lock().ok()?)))
+}
+
+#[cfg(not(windows))]
+fn pending_in(lanes: &Lanes) -> Vec<(u64, u64, bool)> {
+    let mut out = Vec::new();
+    let mut add = |r: &Request, running| {
+        if r.options & PAGE_DESTINATION == 0 {
+            out.push((r.destination as u64, u64::from(r.destination_size), running));
+        }
+    };
+    for lane in lanes.lanes.values() {
+        for command in &lane.unsubmitted {
+            if let Command::Read(r) = command {
+                add(r, false);
+            }
+        }
+        for (_, command) in &lane.held {
+            if let Command::Read(r) = command {
+                add(r, false);
+            }
+        }
+        lane.reads.values().for_each(|r| add(r, false));
+        lane.running.values().for_each(|r| add(&r.request, true));
+    }
+    out
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
@@ -1351,7 +1434,13 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        return match fill(out) {
+            Ok(n) => {
+                note_load(request, Some(&out[..n.min(len)]));
+                Ok(())
+            }
+            Err(hr) => Err(hr),
+        };
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -2159,6 +2248,105 @@ mod tests {
             .load(Ordering::Relaxed);
         assert_eq!(refs, 1);
         void(queue, 0x40); // dropped before it runs: the test never starts it
+    }
+
+    /// The ledger's pending list: a read is there from its enqueue to its end, running once started;
+    /// one into pages is not.
+    #[cfg(not(windows))]
+    #[test]
+    fn pending_loads_are_the_reads_not_ended() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let at = |n: usize| std::ptr::without_provenance_mut::<c_void>(n);
+        let push = |l: &mut Lanes, options, n| {
+            let r = request(options, at(n), 16, std::ptr::null(), 0, 16);
+            let lane = l.lanes.get_mut(&0).unwrap();
+            lane.unsubmitted.push(Command::Read(r));
+        };
+        push(&mut l, 0, 0x1000);
+        push(&mut l, PAGE_DESTINATION, 0x2000);
+        assert_eq!(pending_in(&l), [(0x1000, 16, false)]);
+        l.submit(0);
+        assert_eq!(pending_in(&l), [(0x1000, 16, false)]);
+        let job = l.start().unwrap();
+        assert_eq!(pending_in(&l), [(0x1000, 16, true)]);
+        l.finish(&job, Ok(()));
+        assert_eq!(pending_in(&l), []);
+    }
+
+    /// Reads on the real workers reach the ledger: what landed, what ended short, what failed, and a
+    /// byte written over one that landed.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_ledger_knows_how_each_read_ended() {
+        use crate::modules::load_ledger::{Verdict, ledger};
+        let plain = pattern(64);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [[0u8; 100]; 3];
+        let at = out.each_mut().map(|b| b.as_mut_ptr());
+        let n = packed.len();
+        enqueue(queue, &request(ZLIB, at[0].cast(), 64, file, 0, n));
+        enqueue(queue, &request(ZLIB, at[1].cast(), 100, file, 0, n));
+        enqueue(queue, &request(ZLIB, at[2].cast(), 100, file, n as u64, 16));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        wait(array, 0);
+        let verdict = |buffer: usize, offset: usize| {
+            let read = |from: u64, len: usize| {
+                let mut v = vec![0; len];
+                victory_gpu::native::safe_read(from as *const u8, &mut v).then_some(v)
+            };
+            let ledger = ledger().unwrap().lock().unwrap();
+            ledger.verdict(at[buffer] as u64 + offset as u64, &[], read)
+        };
+        assert_eq!(verdict(0, 8), Verdict::Same);
+        assert_eq!((verdict(1, 63), verdict(1, 64)), (Verdict::Same, Verdict::Short));
+        assert_eq!(verdict(2, 8), Verdict::Failed);
+        // SAFETY: our buffer.
+        unsafe { at[0].add(8).write(!plain[8]) };
+        assert!(matches!(verdict(0, 8), Verdict::Changed(read, now) if read[8] != now[8]));
+    }
+
+    /// What a close drops is cancelled for the ledger, wherever it waited, and an older read of the
+    /// same memory no longer answers for it.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_read_dropped_with_its_queue_is_cancelled() {
+        use crate::modules::load_ledger::{Verdict, ledger};
+        let verdict = |at: *const u8| {
+            let read = |from: u64, len: usize| {
+                let mut v = vec![0; len];
+                victory_gpu::native::safe_read(from as *const u8, &mut v).then_some(v)
+            };
+            ledger().unwrap().lock().unwrap().verdict(at as u64, &[], read)
+        };
+        let (_dir, file) = file_with(&pattern(64));
+        let mut out = [[0u8; 64]; 5];
+        let at = out.each_mut().map(|b| b.as_mut_ptr());
+        let (first, array) = (new_queue(0), status_array(1));
+        enqueue(first, &request(0, at[0].cast(), 64, file, 0, 64));
+        enqueue_status(first, array, 0);
+        void(first, 0x30);
+        wait(array, 0);
+        assert_eq!(verdict(at[0]), Verdict::Same);
+        // Enqueued, not submitted; then enqueued on the closed queue.
+        let closed = new_queue(0);
+        enqueue(closed, &request(0, at[0].cast(), 64, file, 0, 64));
+        void(closed, 0x40);
+        assert_eq!(verdict(at[0]), Verdict::Cancelled);
+        enqueue(closed, &request(0, at[1].cast(), 64, file, 0, 64));
+        assert_eq!(verdict(at[1]), Verdict::Cancelled);
+        // In each place of a lane.
+        let mut lane = Lane::new(0, 64);
+        let r = |k: usize| request(0, at[k].cast(), 64, file, 0, 64);
+        lane.unsubmitted.push(Command::Read(r(2)));
+        lane.held.push((0, Command::Read(r(3))));
+        lane.reads.insert(1, r(4));
+        lane.cancel();
+        assert_eq!(at.map(|p| verdict(p))[2..], [const { Verdict::Cancelled }; 3]);
+        assert_eq!(lane.entries(), 0);
     }
 
     #[test]

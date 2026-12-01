@@ -310,9 +310,8 @@ impl Lanes<'_> {
     fn exec_out(&self, mut b: usize, idom: &[usize]) -> Option<Bool> {
         let known = |k: Key| self.masks.get(&k).or(self.other.get(&k)).copied();
         loop {
-            match self.exec_key(b)? {
-                Some(k) => return known(k),
-                None => {}
+            if let Some(k) = self.exec_key(b)? {
+                return known(k);
             }
             let up = idom[b];
             if up == b || up == usize::MAX {
@@ -625,7 +624,7 @@ impl Lanes<'_> {
             (Some(&(b, i)), Some(&(c, j))) => {
                 b == c && self.pair_of(&self.p.blocks[b], i) == Some((i, j))
             }
-            (None, None) => self.defs.get(&k.0).is_some() && self.defs.get(&k.0) == self.defs.get(&k.1),
+            (None, None) => self.defs.contains_key(&k.0) && self.defs.get(&k.0) == self.defs.get(&k.1),
             _ => false,
         }
     }

@@ -12,7 +12,7 @@ use victory_backend::resources::*;
 use victory_formats::texture::Swizzle;
 use victory_metal::mem::{Alias, page_size};
 
-fn pool(id: usize, pages: usize) -> Option<Pool> {
+pub(in crate::native) fn pool(id: usize, pages: usize) -> Option<Pool> {
     // Needs a device; the title is made on first use.
     with_title(|_| ())?;
     let mem = Alias::new(pages * page_size().max(16384)).unwrap();
@@ -53,7 +53,7 @@ fn tile(pool: &Pool, at: usize, layout: &victory_formats::texture::Layout) {
     pool.write(at, &bytes);
 }
 
-fn read_mip(key: usize, mip: usize, w: usize, h: usize) -> Vec<u8> {
+pub(in crate::native) fn read_mip(key: usize, mip: usize, w: usize, h: usize) -> Vec<u8> {
     with_title(|t| {
         let tex = t.texture_of(key).or_else(|| t.host.texture_at(key)).expect("a host texture");
         let mut out = vec![0u8; w * h * 4];
@@ -1153,6 +1153,8 @@ fn check_present_planes(
     };
     let (gate, done) = (fence(), fence());
     glue::queue_wait(q, gate, 1);
+    // What is submitted below goes to the title itself, past the host thread.
+    glue::drain_host();
     let bottom_color = [160u8, 40, 80, 0];
     let top_color = [32u8, 180, 64, 255];
     let half = [32u8, 180, 64, 128];
@@ -1652,6 +1654,8 @@ fn a_render_target_view_selects_its_mip_and_slice() {
         assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
         assert_eq!(slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x70)(queue, fence, 1), 0);
+        // `VICTORY_NATIVE_HOST_THREAD=1`: the wait below holds `TITLE`, which the posted work takes.
+        glue::drain_host();
         with_title(|title| {
             let fence = title.fence(fence as usize, 0).expect("native fence");
             assert!(title.host.backend.wait(&fence, 1, 2000), "native clear did not finish");
@@ -1869,6 +1873,8 @@ fn an_indirect_dispatch_mesh_x_draws_the_groups_its_record_holds() {
         assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
         assert_eq!(slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x70)(queue, fence, 1), 0);
+        // `VICTORY_NATIVE_HOST_THREAD=1`: the wait below holds `TITLE`, which the posted work takes.
+        glue::drain_host();
         with_title(|t| {
             let fence = t.fence(fence as usize, 0).expect("native fence");
             assert!(t.host.backend.wait(&fence, 1, 2000), "the mesh draw did not finish");
@@ -2161,6 +2167,8 @@ fn check_rectangular_color_clear(
         let value = case_index as u64 + 1;
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
         assert_eq!(slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x70)(queue, fence, value), 0);
+        // `VICTORY_NATIVE_HOST_THREAD=1`: the wait below holds `TITLE`, which the posted work takes.
+        glue::drain_host();
         with_title(|title| {
             let fence = title.fence(fence as usize, 0).expect("native fence");
             assert!(title.host.backend.wait(&fence, value, 2000), "native clear did not finish");

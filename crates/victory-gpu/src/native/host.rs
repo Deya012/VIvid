@@ -224,6 +224,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     quick_mirrored: Cell<u64>,
     table_clean: bool,
     clean_tables: table_clean::CleanTables,
+    /// Table entries [`Self::remirror_tables`] looked at, for tests.
+    #[cfg(test)]
+    table_entries_read: Cell<u64>,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
     mirror_cache_limit: usize,
@@ -816,7 +819,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
-            clean_tables: Default::default(),
+            #[cfg(test)]
+            table_entries_read: Cell::new(0),
+            clean_tables: {
+                let tables = table_clean::CleanTables::default();
+                tables.ranges.set(std::env::var("VICTORY_TABLE_CLEAN_RANGES").as_deref() == Ok("1"));
+                tables
+            },
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             #[cfg(target_os = "macos")]
@@ -2329,7 +2338,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// [`Self::with_pool_windows`], in place, without looking at what is in memory.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn force_pool_windows(&mut self) {
         self.pool_windows = true;
         // Looked just now: [`Self::look_at_windows`] waits.
@@ -2337,7 +2346,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Every window of pool `pool` (of `len` bytes) is live.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn make_live(&self, pool: usize, len: u64) {
         self.live.borrow_mut().mark(pool, len, 0, windows::count(len) - 1);
     }
@@ -3745,7 +3754,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let dependencies = table_clean::Dependencies {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
-            if self.clean_tables.contains(table, dependencies) {
+            // As it was without the ranges: no vector for a table found clean.
+            let mut gaps = Vec::new();
+            let clean = if self.clean_tables.ranges.get() {
+                gaps = self.clean_tables.gaps(table, dependencies);
+                gaps.is_empty()
+            } else {
+                self.clean_tables.contains(table, dependencies)
+            };
+            if clean {
+                if self.clean_tables.ranges.get() {
+                    self.clean_tables.recycle(gaps);
+                }
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -3755,10 +3775,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            if gaps.is_empty() {
+                gaps = self.clean_tables.whole(table);
+            }
             let mut complete = true;
+            let mut whole_all = true;
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
+            // A system call a read: one for the table is less than one a part.
+            if !loads && gaps.len() > 1 {
+                gaps.clear();
+                gaps.push((*at, end));
+            }
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors {
+                let read: usize = gaps.iter().map(|g| g.1.saturating_sub(g.0)).sum();
+                frame_time::count(Metric::TableEntriesSkipped, (end.saturating_sub(*at) - read) as u64);
+            }
+            // Each part of the table not known clean is read on its own.
+            let mut part = 0;
+            while let Some(&(first, last)) = gaps.get(part) {
+            part += 1;
+            let (at, end) = (&first, last);
             let mut span = Vec::new();
             let whole = loads || {
                 span.resize(end.saturating_sub(*at) * step, 0u8);
@@ -3869,9 +3908,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 mirror_entry(index, record, Quick::General, res_gen);
             }
+            whole_all &= whole;
+            #[cfg(test)]
+            self.table_entries_read.set(self.table_entries_read.get() + end.saturating_sub(*at) as u64);
+            // A UAV mirrored here created a twin, or a mapping changed: the entries after it are checked
+            // against what they are now, as they are in a table read whole.
+            if last < table.2 && dependencies != (table_clean::Dependencies {
+                memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
+            }) {
+                gaps.truncate(part);
+                gaps.push((last, table.2));
+            }
+            }
+            self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
-            if complete && whole && dependencies == (table_clean::Dependencies {
+            if complete && whole_all && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
             super::descriptor_trace::record(h.start, checked, changed);

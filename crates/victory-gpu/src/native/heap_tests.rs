@@ -466,6 +466,117 @@ fn a_draw_ors_into_a_3d_unordered_view() {
     assert_eq!(set, [((5 * h + 1) * w + 1, 16)], "only texel (1, 1, 5) holds the bit");
 }
 
+/// What the host makes of a title texture of `dxgi` for unordered access.
+fn title_desc(dxgi: u32, dimension: victory_formats::texture::Dimension, (w, h, d): (u32, u32, u32), mips: u32, flags: u32) -> TextureDesc {
+    use victory_formats::texture::{Desc, Layout, Swizzle};
+    let layout = Layout::new(&Desc { dimension, width: w, height: h, depth: d, mips, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR }).unwrap();
+    let info = crate::native::textures::TextureInfo {
+        dimension, format: dxgi, width: w, height: h, depth_or_layers: d, flags, size: layout.size as usize, layout, memory: std::ptr::null(),
+    };
+    info.desc().unwrap()
+}
+
+/// [`PS_ATOMIC_3D`] (its image dimension `dim` in the MIMG word) through unordered view `uav` of a
+/// texture made as `desc`: `(level, layer, texel, value)` of every texel that is not 0 after.
+fn atomic_or_through(desc: &TextureDesc, mimg: u32, uav: [u32; 10]) -> Option<Vec<(usize, usize, usize, u32)>> {
+    let mut words = PS_ATOMIC_3D.to_vec();
+    let at = words.iter().position(|&x| x == 0xF064_1110).unwrap();
+    words[at] = mimg;
+    let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, &words));
+    let mut t = title()?;
+    let heap = Heap::new(&t);
+    let texture = t.host.texture(desc).unwrap();
+    let volume = desc.dim == TexDim::D3;
+    let each = |f: &mut dyn FnMut(usize, usize, usize, usize, usize)| {
+        for mip in 0..desc.mips {
+            let (w, h) = ((desc.width >> mip).max(1), (desc.height >> mip).max(1));
+            let (layers, d) = if volume { (1, (desc.depth_or_layers >> mip).max(1)) } else { (desc.depth_or_layers, 1) };
+            for layer in 0..layers {
+                f(mip, layer, w, h, d);
+            }
+        }
+    };
+    each(&mut |mip, layer, w, h, d| t.host.backend.upload_texture(&texture, mip, layer, &vec![0; w * h * d * 4], w * 4, w * h * 4));
+    let key = 0x4EA9_0003;
+    t.host.register_texture(key, &texture);
+    let slot = heap._records.as_ptr() as u64 + 64;
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    let state = Graphics::guess_base().for_draw(vec![], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "no target") else { panic!("{:?}", t.shaders) };
+    let mut list = NativeList::default();
+    list.set_render_targets(&[], None);
+    list.set_viewport(Some(Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }));
+    list.set_heaps(Some(&heap.heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let mut set = Vec::new();
+    each(&mut |mip, layer, w, h, d| {
+        let mut out = vec![0u8; w * h * d * 4];
+        t.host.backend.read_texture(&texture, mip, layer, &mut out, w * 4, w * h * 4);
+        for (i, c) in out.chunks(4).enumerate() {
+            let v = u32::from_le_bytes(c.try_into().unwrap());
+            if v != 0 {
+                set.push((mip, layer, i, v));
+            }
+        }
+    });
+    Some(set)
+}
+
+/// The OR lands in the texel, slice and level the shader and the R32_UINT view name, whether the
+/// title made the texture R32_UINT or R32_TYPELESS (made R32_FLOAT on the host, it landed in slice
+/// 0: Metal makes only R32_UINT atomic): a volume, a level of one, an array from a later layer, a
+/// level of one, a plain texture.
+#[test]
+fn a_draw_ors_through_r32_uint_views_of_typeless_textures_levels_and_layers() {
+    use victory_formats::texture::Dimension::{Tex2d, Tex3d};
+    let (d2, d3, array) = (0xF064_1108, 0xF064_1110, 0xF064_1128);
+    for dxgi in [42u32, 39] {
+        let cases: [(&str, _, (u32, u32, u32), u32, u32, [u32; 10], (usize, usize, usize, u32)); 6] = [
+            ("volume", Tex3d, (27, 15, 192), 1, d3, [42, 8, 0, 0, u32::MAX, 0, 0, 0, 0, 0], (0, 0, (5 * 15 + 1) * 27 + 1, 16)),
+            ("volume level 1", Tex3d, (16, 12, 16), 2, d3, [42, 8, 1, 0, u32::MAX, 0, 0, 0, 0, 0], (1, 0, (5 * 6 + 1) * 8 + 1, 16)),
+            ("array", Tex2d, (16, 8, 8), 1, array, [42, 5, 0, 0, 8, 0, 0, 0, 0, 0], (0, 5, 17, 16)),
+            ("array from layer 2", Tex2d, (16, 8, 8), 1, array, [42, 5, 0, 2, 6, 0, 0, 0, 0, 0], (0, 7, 17, 16)),
+            ("array level 1", Tex2d, (16, 8, 8), 2, array, [42, 5, 1, 0, 8, 0, 0, 0, 0, 0], (1, 5, 9, 16)),
+            ("plain", Tex2d, (16, 8, 1), 1, d2, [42, 4, 0, 0, 0, 0, 0, 0, 0, 0], (0, 0, 17, 16)),
+        ];
+        for (what, dimension, size, mips, mimg, uav, want) in cases {
+            let desc = title_desc(dxgi, dimension, size, mips, 4);
+            assert_eq!(desc.mips, mips as usize);
+            let Some(set) = atomic_or_through(&desc, mimg, uav) else { return };
+            assert_eq!(set, [want], "format {dxgi}, {what}");
+        }
+    }
+}
+
+/// A typeless texture for unordered access still reads as floats through a R32_FLOAT view, and only
+/// it is made R32_UINT: not a render target, not one the title only reads, not a R32_FLOAT one.
+#[test]
+fn a_typeless_unordered_texture_is_made_r32_uint_and_reads_as_float() {
+    use victory_formats::texture::Dimension::Tex2d;
+    let made = |dxgi, flags| title_desc(dxgi, Tex2d, (8, 8, 1), 1, flags).format;
+    assert_eq!([made(39, 4), made(39, 5), made(39, 0), made(41, 4), made(42, 4)], [Format::R32Uint, Format::R32Float, Format::R32Float, Format::R32Float, Format::R32Uint]);
+    let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, PS_HEAP));
+    let Some(mut t) = title() else { return };
+    let heap = Heap::new(&t);
+    let texture = t.host.texture(&title_desc(39, Tex2d, (8, 8, 1), 1, 4)).unwrap();
+    t.host.backend.upload_texture(&texture, 0, 0, &0.5f32.to_le_bytes().repeat(64), 32, 256);
+    let key = 0x4EA9_0004;
+    t.host.register_texture(key, &texture);
+    let slot = heap._records.as_ptr() as u64 + 32;
+    let mut srv = [0u32; 10];
+    // DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, the default channels, one level.
+    (srv[0], srv[1], srv[2], srv[5]) = (41, 4, 0x1688, 1);
+    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    let pixels = draw(&mut t, &heap, &vs, &ps, |l| l.draw_instanced(3, 1, 0, 0).unwrap());
+    assert!(pixels.iter().all(|p| p[0].abs_diff(128) <= 1), "{:?}", pixels[0]);
+}
+
 /// The title's hair strands (compute 603fc8be4bf3c3ca) and alpha prepasses keep the larger of two
 /// 64-bit keys in an R32G32_UINT texture (`image_atomic_umax` of two dwords): a smaller key in the
 /// texel is replaced, a larger one stays, and no other texel changes.

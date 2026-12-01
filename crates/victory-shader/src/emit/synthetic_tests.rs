@@ -105,6 +105,8 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
     };
     let lowered = lowered(&native)?;
     Ok(HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
@@ -1101,6 +1103,8 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         HostShader {
+            memory_misses: l.memory_misses,
+            rect_vertex_ids: l.rect_vertex_ids,
             stage: native.stage,
             dxil: l.dxil,
             user_data: l.user_data,

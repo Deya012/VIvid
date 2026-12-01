@@ -41,6 +41,10 @@ mod dispatch;
 #[cfg(target_arch = "x86_64")]
 pub mod signal;
 
+/// Called at a first-chance access violation with the general registers, in `CONTEXT` order
+/// (diagnostics; nothing calls it where the dispatch is not built).
+pub static FAULT_NOTE: std::sync::OnceLock<fn(&[u64; 16])> = std::sync::OnceLock::new();
+
 #[cfg(target_arch = "x86_64")]
 pub use dispatch::{
     backtrace,

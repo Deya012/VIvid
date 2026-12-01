@@ -138,6 +138,7 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        memory_misses: false,
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
@@ -165,6 +166,8 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         view_marks: false,
     })?;
     Ok(HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: lowered.splits,
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,

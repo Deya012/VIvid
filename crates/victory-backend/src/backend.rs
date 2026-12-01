@@ -267,4 +267,10 @@ pub trait ComputeBackend {
     fn completed(&self, fence: &Self::Fence) -> u64;
     /// Block until the fence reaches `value`; false on timeout.
     fn wait(&self, fence: &Self::Fence, value: u64, timeout_ms: u64) -> bool;
+    /// A closure that blocks the calling thread for up to so many milliseconds until work already
+    /// submitted signals `value` (true when it did), used after the caller let go of the backend and
+    /// its lock. `None` when there is nothing to block on: the caller polls.
+    fn blocker(&self, _fence: &Self::Fence, _value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        None
+    }
 }

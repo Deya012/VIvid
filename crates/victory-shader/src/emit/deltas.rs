@@ -262,6 +262,7 @@ mod tests {
         let io = crate::io::raise(&p, &native).unwrap();
         super::super::lower::lower_pruned(
             &super::super::lower::Parts {
+                memory_misses: false,
                 native: &native,
                 p: &p,
                 st: &st,

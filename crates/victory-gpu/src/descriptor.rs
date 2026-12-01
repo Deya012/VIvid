@@ -614,7 +614,7 @@ static VIEW_HEAPS: std::sync::RwLock<Vec<(u64, usize)>> = std::sync::RwLock::new
 /// The sweep runs once the table holds this many live entries: a run that never gets there
 /// keeps every view, as before.
 const SWEEP_FROM: usize = 1 << 19;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 /// A view recorded this recently is kept even if no heap names it: it may be on its way from
 /// the title's own memory into a heap.
 const SWEEP_AFTER: u32 = 60;

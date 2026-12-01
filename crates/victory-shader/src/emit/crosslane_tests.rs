@@ -401,6 +401,7 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        memory_misses: false,
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
@@ -430,6 +431,8 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
     .expect("lower");
 
     let shader = HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: lowered.splits,
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,

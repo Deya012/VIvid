@@ -135,6 +135,8 @@ fn lowered() -> lower::Lowered {
 fn shader() -> HostShader {
     let lowered = lowered();
     HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: lowered.splits,
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,

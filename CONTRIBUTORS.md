@@ -135,6 +135,10 @@ authorship over it.
 - **Indexed rectangle lists** (off), BareMetalVI pull request 420 (5da708402) by lakshan, after bulbulogludemir.
 - **EXEC halves in skipped branches**, BareMetalVI 0aa36568f by lakshan.
 - **Mouse** (off), BareMetalVI pull request 638 (73e40e495, 110e314ec) by Lautaro Cherro.
+- **Partial table reads** (off), BareMetalVI 32d825ea9 (pull request 681) by LakshanSivakumar, with one fix of ours.
+- **Submission thread** (off), BareMetalVI 602650a23 by Demir Bulbuloglu; its bound is 09ee364f0's, by lakshan.
+- **Blocking fence wait** (off), BareMetalVI 4fee2f37a by lakshan.
+- **WaitOnAddress test**, after BareMetalVI b24616842 by Olima34.
 
 ## The base project's history (157 people)
 

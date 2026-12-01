@@ -169,6 +169,8 @@ fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderErro
     })?;
 
     let shader = HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
@@ -1849,6 +1851,8 @@ fn lower_cs32_with(
     })
     .expect("lower");
     let shader = HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
@@ -2911,18 +2915,12 @@ fn relative_moves_reach_only_what_their_clamped_index_can() {
         assert_eq!(got, want, "{backend}: a {a:#x} b {b:#x}");
     });
     // v_mov_b32 v6, v2
-    let refused = try_build_valu_cs(&body(vop1(0x001, 6, vgpr(2))));
+    // The index may reach the descriptor in v12 to v15, whichever of its dwords is named first.
+    let refused = try_build_valu_cs(&body(vop1(0x001, 6, vgpr(2)))).err();
     assert!(
-        matches!(
-            refused,
-            Err(crate::ShaderError::Unsupported {
-                what: "a descriptor's address or format read as data: a buffer's base address \
-                       (dword 0)",
-                ..
-            })
-        ),
-        "{:?}",
-        refused.err()
+        matches!(refused, Some(crate::ShaderError::Unsupported { what, .. })
+            if what.starts_with("a descriptor's address or format read as data: a buffer's")),
+        "{refused:?}"
     );
 }
 
@@ -3227,6 +3225,8 @@ fn halves_go_through_a_table_as_they_are_and_name_their_views() {
     .expect("lower");
     assert_eq!(lowered.half_views, [(1, 0), (1, 8)]);
     let shader = HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -3549,6 +3549,8 @@ fn a_format_load_read_as_halves_loads_the_integer() {
         })
         .expect("lower");
         HostShader {
+            memory_misses: l.memory_misses,
+            rect_vertex_ids: l.rect_vertex_ids,
             stage: HwStage::Cs,
             dxil: l.dxil,
             user_data: l.user_data,

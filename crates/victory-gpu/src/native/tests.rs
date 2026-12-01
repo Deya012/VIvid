@@ -44,7 +44,7 @@ mod stale_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
 #[path = "texture_tests.rs"]
-mod texture_tests;
+pub(in crate::native) mod texture_tests;
 #[path = "tile_wave_tests.rs"]
 mod tile_wave_tests;
 #[path = "title_tests.rs"]
@@ -167,7 +167,7 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// A pool of `pages` pages that the title sees at `alias`; GPU buffers wrap `primary`.
-struct Pool {
+pub(in crate::native) struct Pool {
     /// First: the pool leaves the process's table before its memory goes.
     _told: Told,
     mem: Alias,
@@ -221,7 +221,7 @@ impl Pool {
     }
 
     /// The title's address of byte `at`.
-    fn va(&self, at: usize) -> u64 {
+    pub(in crate::native) fn va(&self, at: usize) -> u64 {
         self.mem.alias as u64 + at as u64
     }
 

@@ -2026,6 +2026,110 @@ fn a_twin_created_during_a_table_scan_invalidates_later_shared_stamps() {
     crate::descriptor::forget(key);
 }
 
+/// `VICTORY_TABLE_CLEAN_RANGES`: the entries after such a twin's unordered view are checked again though
+/// a table read before found them clean: those bytes are the ones this table's draw reads.
+#[test]
+fn a_twin_made_in_a_part_of_a_table_has_the_clean_entries_after_it_read_again() {
+    use crate::descriptor::View;
+    for ranges in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        (h.cache_mirrors, h.record_loads) = (true, true);
+        h.clean_tables.ranges.set(ranges);
+        let records = vec![0u32; 8 * 8];
+        let start = records.as_ptr() as u64;
+        let key = start as usize;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+        let texture = h.texture(&desc).unwrap();
+        h.register_texture(key, &texture);
+        h.register_depth(key, &texture, &desc);
+        for i in 1..3 {
+            crate::descriptor::record(start + i * 32, View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+        }
+        crate::descriptor::record(start, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+        let _scope = h.clean_tables.begin(true);
+        let table = |at: usize, width: usize| {
+            let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
+            h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+        };
+        // The shader views alone, then a table of the unordered view and them.
+        table(1, 2);
+        assert_eq!(heap.heap.borrow()[&1], (*texture, u32::MAX), "ranges: {ranges}");
+        table(0, 3);
+        assert_ne!(heap.heap.borrow()[&0], (*texture, u32::MAX), "the twin");
+        for i in 1..3 {
+            assert_eq!(heap.heap.borrow()[&i], heap.heap.borrow()[&0], "entry {i}, ranges: {ranges}");
+        }
+        crate::descriptor::forget(key);
+    }
+}
+
+/// Tables that overlap within one preparation, the title writing between preparations: the host that
+/// keeps clean entries as ranges ends as the one that reads every table whole, and reads less.
+/// After BareMetalVI (GPL-3.0, LakshanSivakumar, 32d825ea9).
+#[test]
+fn overlapping_tables_in_a_preparation_match_whole_table_reads() {
+    use crate::descriptor::View;
+    const N: usize = 300;
+    const A: u64 = 0x7000_0000;
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    // The ranges, the whole tables found clean, and no table kept.
+    let hosts: Vec<_> = [(true, true), (true, false), (false, false)].into_iter().map(|(clean, ranges)| {
+        let mut h = NativeHost::new(Recording::default());
+        (h.record_loads, h.cache_mirrors, h.table_clean) = (true, true, clean);
+        h.clean_tables.ranges.set(ranges);
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        h.memory.mapped(A as usize, 65536, &pool, 0);
+        (h, heap)
+    }).collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for step in 0..400 {
+        for _ in 0..1 + next() % 12 {
+            let i = next() % N;
+            let handle = start + (i * 32) as u64;
+            if next() % 6 == 0 {
+                records[i * 8..][..3].fill(0);
+            } else {
+                crate::descriptor::record(handle, View::Constant(A + (next() % 128 * 256) as u64, 256));
+            }
+        }
+        let tables: Vec<_> = (0..2 + next() % 8).map(|_| (next() % N, 1 + next() % 40)).collect();
+        for (h, heap) in &hosts {
+            let _scope = h.clean_tables.begin(h.table_clean);
+            for &(at, width) in &tables {
+                let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
+                h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+            }
+        }
+        let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
+            let entries: Vec<_> = (0..N).map(|i| (heap.heap.borrow().get(&i).copied(), heap.mirrored.borrow().get(&i).map(|s| s.record))).collect();
+            (entries, h.backend.writes.get())
+        };
+        for other in &hosts[1..] {
+            assert!(state(&hosts[0]) == state(other), "step {step}: ranges differ from whole-table reads");
+        }
+    }
+    let entries = |h: &NativeHost<Recording>| h.table_entries_read.get();
+    let read: Vec<u64> = hosts.iter().map(|(h, _)| entries(h)).collect();
+    // Two tables half over each other: the second's other half alone.
+    let (h, heap) = &hosts[0];
+    let _scope = h.clean_tables.begin(true);
+    for (at, want) in [(0, 16), (8, 24), (4, 24)] {
+        let binding = Binding { table_entries: vec![(0, 16)], ..Binding::default() };
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+        assert_eq!(entries(h) - read[0], want, "table at {at}");
+    }
+    assert!(read[0] < read[1] && read[1] <= read[2], "entries read: {read:?}");
+}
+
 fn table_clean_now(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, first: usize, end: usize) -> bool {
     h.clean_tables.contains((heap.start, first, end), table_clean::Dependencies {
         memory: h.memory.generation(), resources: h.resources_epoch.get(), spans: h.spans_made.get(),
@@ -2034,8 +2138,15 @@ fn table_clean_now(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, firs
 
 #[test]
 fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
+    for ranges in [false, true] {
+        clean_tables_follow(ranges);
+    }
+}
+
+fn clean_tables_follow(ranges: bool) {
     use crate::descriptor::{View, record};
     let h = NativeHost::new(Recording::default());
+    h.clean_tables.ranges.set(ranges);
     let records = [0u32; 256];
     let start = records.as_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, 32).unwrap();
@@ -2109,8 +2220,15 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
 
 #[test]
 fn clean_tables_retry_mapping_failures_pending_resources_and_span_refresh() {
+    for ranges in [false, true] {
+        clean_tables_retry(ranges);
+    }
+}
+
+fn clean_tables_retry(ranges: bool) {
     use crate::descriptor::{View, record};
     let h = NativeHost::new(Recording::default());
+    h.clean_tables.ranges.set(ranges);
     let records = [0u32; 128];
     let start = records.as_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, 16).unwrap();

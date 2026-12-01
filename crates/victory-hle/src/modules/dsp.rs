@@ -701,8 +701,13 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// The tests that activate streams: the dump switch is the process's, and
+    /// another test's stream would take the number the dump test expects.
+    static STREAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
+        let _streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: no other test reads VICTORY_GUESS_DSP.
         unsafe { std::env::set_var("VICTORY_GUESS_DSP", "1") };
         let mut base = vec![0u8; 0x10_0000];
@@ -837,6 +842,7 @@ mod tests {
 
     #[test]
     fn dump_captures_the_titles_ir_blocks_and_output() {
+        let _streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("victory-dsp-dump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // The dump captures whatever the stream actually wrote, so this

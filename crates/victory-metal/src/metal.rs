@@ -58,6 +58,10 @@ pub struct Metal {
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// Set by the kernel below when a record asks for more corners than its buffer holds.
+    pub(crate) rect_over: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+    /// The bytes of gathered corners' buffers made so far.
+    pub(crate) rect_gather_bytes: std::cell::Cell<u64>,
     /// The kernel that gathers an indexed rectangle list's corners (`DrawCall::IndexedRects`).
     pub(crate) rect_gather:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
@@ -344,6 +348,16 @@ impl Fence {
 
     /// Returns the `(MTLSharedEvent, raw)` a GPU or CPU wait for `want` must wait on, or `None`
     /// when `want` is already satisfied with no pending rewind or repeat at or below `want`.
+    /// The event and value that stand for `want` now, for a CPU wait in short slices: unlike
+    /// [`Self::encode_wait`], not kept as a wait of the GPU's that a later epoch must still let go.
+    fn event_of(&self, want: u64) -> Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> {
+        let mut s = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        s.gc_and_completed();
+        let ep = s.epochs.back()?;
+        let raw = want.saturating_add(ep.offset);
+        (ep.event.signaledValue() < raw).then(|| (ep.event.clone(), raw))
+    }
+
     pub(crate) fn encode_wait(
         &self,
         want: u64,
@@ -519,6 +533,8 @@ impl Metal {
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
+            rect_over: Default::default(),
+            rect_gather_bytes: Default::default(),
             rect_gather: Default::default(),
             gate_stats,
             cb_pipes: Default::default(),
@@ -1076,10 +1092,44 @@ impl ComputeBackend for Metal {
         };
         event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
     }
+
+    fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        let (event, raw) = fence.event_of(value)?;
+        Some(Box::new(move |ms| event.waitUntilSignaledValue_timeoutMS(raw, ms)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A blocker sleeps until another thread signals the fence, gives up when nothing does, leaves
+    /// no wait of the GPU's behind, and there is none for a value already reached.
+    #[test]
+    fn a_blocker_waits_for_the_fences_event_and_leaves_no_wait_behind() {
+        let Ok(metal) = Metal::new() else { return };
+        let fence = std::sync::Arc::new(Sent(metal.create_fence(0).unwrap()));
+        struct Sent<T>(T);
+        // SAFETY: the event may be signalled from any thread, and the state is behind a mutex.
+        unsafe impl<T> Send for Sent<T> {}
+        unsafe impl<T> Sync for Sent<T> {}
+        let start = std::time::Instant::now();
+        assert!(!metal.blocker(&fence.0, 5).unwrap()(30), "nothing signals it");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(25));
+        assert!(fence.0.1.lock().unwrap().epochs.iter().all(|e| e.waiters.is_empty()), "a wait of the GPU's stays");
+        let block = metal.blocker(&fence.0, 5).unwrap();
+        let start = std::time::Instant::now();
+        let other = fence.clone();
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let other = other;
+            other.0.0.setSignaledValue(5);
+        });
+        assert!(block(5_000), "woken by the signal");
+        let waited = start.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(50) && waited < std::time::Duration::from_secs(2), "{waited:?}");
+        signaller.join().unwrap();
+        assert!(metal.blocker(&fence.0, 5).is_none(), "already reached");
+    }
+
     use super::*;
     use crate::backend::{Dispatch, RootArgs};
     use crate::mem::{Region, page_size};

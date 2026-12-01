@@ -311,6 +311,8 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
     })
     .map_err(e)?;
     Ok(HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,

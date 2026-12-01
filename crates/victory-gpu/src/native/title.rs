@@ -432,6 +432,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.fence_value(key, initial) >= value
     }
 
+    /// What blocks a thread until work already submitted signals `value` of fence `key`
+    /// (`ComputeBackend::blocker`), when nothing is held that a pump could let go.
+    pub fn blocker(&mut self, key: usize, initial: u64, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        if !self.held.is_empty() {
+            return None;
+        }
+        let f = self.fence(key, initial).ok()?;
+        self.host.backend.blocker(&f, value)
+    }
+
     /// `ExecuteCommandLists` on title queue `queue`: the lists' segments join what the queue holds
     /// and whatever may run goes to the GPU.
     pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {

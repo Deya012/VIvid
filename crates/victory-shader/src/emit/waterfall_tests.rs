@@ -98,6 +98,8 @@ fn build_with(words: &[u32], buffers: bool, nonuniform: u32) -> HostShader {
     assert_eq!(lowered.nonuniform_handles, nonuniform);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
+        memory_misses: lowered.memory_misses,
+        rect_vertex_ids: lowered.rect_vertex_ids,
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
