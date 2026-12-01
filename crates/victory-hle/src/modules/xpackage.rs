@@ -340,8 +340,13 @@ mod tests {
 
         let this: This = &OBJECT;
         let register = method::<Register>(&OBJECT, 0x48);
-        assert_eq!(VTABLE.0[0x50 / 8], unregister_progress as *const ());
         let unregister = method::<Unregister>(&OBJECT, 0x50);
+        // The slot is implemented: `missing` would pass for `true`, its E_NOTIMPL ends in 01, so
+        // look at the whole word. (Not by address: a function can have several in an optimized
+        // build, one per codegen unit that takes it.)
+        type Raw = extern "system" fn(This, *const c_void, u64, bool) -> HRESULT;
+        let raw = method::<Raw>(&OBJECT, 0x50);
+        assert_ne!(raw(this, monitor(), 1, false), xasync::E_NOTIMPL);
         for wait in [false, true] {
             let mut token = 0;
             assert_eq!(

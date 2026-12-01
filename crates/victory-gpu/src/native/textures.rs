@@ -61,11 +61,16 @@ pub(super) mod switch {
     /// `VICTORY_REMIRROR=1`: a texture made again is shown again by every entry that showed it
     /// ([`super::Title::realize`]).
     pub const REMIRROR: u32 = 8;
-    const NAMES: [(&str, u32); 4] = [
+    /// `VICTORY_TABLE_TEXTURE_INDICES=1`: before a submission's draws, the textures they name by
+    /// heap index in a raw buffer of a bound table, at a byte offset their root constants give,
+    /// are made, shown and read (`bake.rs`).
+    pub const TABLE_TEXTURE_INDICES: u32 = 16;
+    const NAMES: [(&str, u32); 5] = [
         ("VICTORY_PLACED_SHARE", SHARE),
         ("VICTORY_COPY_FULL", COPY_FULL),
         ("VICTORY_BAKE_SOURCES", BAKE_SOURCES),
         ("VICTORY_REMIRROR", REMIRROR),
+        ("VICTORY_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
     ];
 
     #[cfg(test)]
@@ -3275,10 +3280,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The host's own tables that grow over a run, for the trace: what to compare from one line
     /// to the next while the malloc zones grow.
     fn host_tables(&self) -> String {
-        let mib = |b: u64| b >> 20;
         let (listed, showing) = self.host.shown_counts();
         let (views, distinct, free, swept, stale_swept) = crate::descriptor::view_counts();
         let (compute, render) = self.libraries.sizes();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut line = format!(
             "heap entries listed under textures {listed} for {showing} showing one; views {views} (distinct {distinct}, free {free}, swept {swept}, named after their sweep {stale_swept}); pipelines made compute {compute} render {render}; shader containers {}",
             crate::pipeline::shaders_registered(),
@@ -3286,6 +3291,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         {
             use std::sync::atomic::Ordering::Relaxed;
+            let mib = |b: u64| b >> 20;
             let (blocks, in_use, allocated) = victory_platform::mem::malloc_statistics();
             line += &format!(
                 "; archive additions {}; thread pool objects {} submits {}; malloc in use {} MiB in {blocks} blocks, allocated {} MiB; footprint {} MiB",

@@ -63,9 +63,8 @@ use round_mode::round16;
 pub(super) use round_mode::round16_after;
 // `lower` (below) is the console-flow entry the native host and the tests call;
 // `retry::lower` is the whole-wave retry around `lower_pruned`.
-pub(crate) use retry::lower_limited;
 #[cfg(all(test, windows))]
-pub(crate) use retry::{lower_literal, lower_pruned};
+pub(crate) use retry::{lower_limited, lower_literal, lower_pruned};
 
 type Why = &'static str;
 
@@ -158,6 +157,10 @@ pub(crate) struct Lowered {
     pub root_srv_bytes: Vec<(u8, u32)>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::rect_vertex_ids`].
+    pub rect_vertex_ids: bool,
+    /// See [`super::HostShader::memory_misses`].
+    pub memory_misses: bool,
     /// Reads title memory at computed addresses (the page table).
     pub memory: bool,
     /// Writes there (the written-pages bitmap).
@@ -302,12 +305,15 @@ pub(crate) struct Parts<'a> {
     pub wave32_host: bool,
     /// See [`Options::zero_copy_memory`](super::Options).
     pub zero_copy_memory: bool,
+    /// See [`Options::memory_misses`](super::Options).
+    pub memory_misses: bool,
     /// See [`Options::rect_list`](super::Options).
     pub rect_list: bool,
     /// See [`Options::copy_params`](super::Options).
     pub copy_params: [u8; 32],
     /// A size query on a writable image asks for level 0, not an undefined
     /// level ([`Options::uav_size_level0`](super::Options)).
+    #[allow(dead_code, reason = "the readers of 5b5fff29 (#488) were dropped by the merge 9c25653b")]
     pub uav_size_level0: bool,
 }
 
@@ -339,6 +345,33 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
 // linked layout).
 
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
+    let lowered = lower_flows(parts, guessed, keep, options);
+    // A program of one console wave whose votes (`structure::votes`) the per-lane flow cannot
+    // take: console flow, where every branch is the whole wave's, if it was only the votes.
+    match lowered {
+        Err(ShaderError::Unsupported { .. })
+            if !parts.st.votes.is_empty()
+                && !parts.st.lockstep
+                && (console::eligible(parts) || console::one_wave32(parts)) =>
+        {
+            let before = crate::structure::per_lane(parts.p).and_then(|st| {
+                let mut parts = parts.clone();
+                parts.st = &st;
+                lower_flows(&parts, guessed, keep, options)
+            });
+            let st = crate::structure::structure_console(parts.p);
+            let console = before.and(st).and_then(|st| {
+                let mut parts = parts.clone();
+                parts.st = &st;
+                lower_program(&parts, guessed, true, keep, options.per_vertex_center, false)
+            });
+            console.or(lowered)
+        }
+        r => r,
+    }
+}
+
+fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
         return lower_program_limited(parts, guessed, keep, &options);
@@ -856,6 +889,8 @@ struct Lower<'a> {
     /// Mesh: SCC of a uniform compare ANDed with EXEC ([`Self::uniform_and_exec`]): the
     /// compare's result value.
     uniform_scc: Map<Value, Value>,
+    /// [`Lower::mesh_any`], by mask.
+    mesh_votes: Map<Value, V>,
     /// Mesh: SCC of EXEC ANDed with (or without) a lane function of uniform atoms
     /// ([`Self::uniform_with_exec`]): the function, and whether SCC is its complement.
     uniform_bits: Map<Value, UniformBit>,
@@ -1522,6 +1557,7 @@ impl<'a> Lower<'a> {
                             .any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
                     })
                 }
+                || !x.st.votes.is_empty()
                 || halves::needs_first_lane(x, &mut alike_cache, &first_alone);
             let wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
@@ -1644,7 +1680,12 @@ impl<'a> Lower<'a> {
             // the value can differ between the halves: meshlets packed several to a group give
             // each lane its own meshlet's counts). Where every thread runs the block once, the
             // two halves exchange their first lanes through group-shared memory (`halves.rs`).
-            if x.native.wave64 && insts().any(|i| i.name() == "v_readfirstlane_b32") {
+            if !x.st.votes.is_empty() {
+                once = once_blocks(p);
+            }
+            if x.native.wave64
+                && (!x.st.votes.is_empty() || insts().any(|i| i.name() == "v_readfirstlane_b32"))
+            {
                 once = once_blocks(p);
                 s.xchg_dwords = ms.threads.next_multiple_of(64);
             }
@@ -1823,6 +1864,7 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             mask_scc: Map::default(),
             uniform_scc: Map::default(),
+            mesh_votes: Map::default(),
             uniform_bits: Map::default(),
             balloting: Set::default(),
             def_block: p
@@ -2708,6 +2750,15 @@ impl<'a> Lower<'a> {
             self.lower_blocks(&order, self.s.entry)?;
             self.fill_phis()?;
         }
+        // Before the expansion, whose strips use the host's vertex ID themselves.
+        let rect_vertex_ids = self.x.rect_list
+            && self.x.native.stage == HwStage::Vs
+            && if self.guessed {
+                self.rect_vertex_id().is_some()
+            } else {
+                let id = self.s.inputs.iter().position(|e| e.kind == 1);
+                id.is_some_and(|id| self.s.m.loads_input(id as u32))
+            };
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;
         }
@@ -2730,7 +2781,8 @@ impl<'a> Lower<'a> {
             .collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let memory = self.s.memory.is_some();
-        let memory_writes = self.s.memory_dirty.is_some();
+        let memory_misses = self.s.memory_dirty.is_some() && self.x.zero_copy_memory;
+        let memory_writes = self.s.memory_dirty.is_some() && !memory_misses;
         let view_addresses = self.s.view_addresses.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         let splits = self
@@ -2821,6 +2873,8 @@ impl<'a> Lower<'a> {
             root_uavs,
             root_srv_bytes,
             half_views,
+            rect_vertex_ids,
+            memory_misses,
             memory,
             memory_writes,
             view_addresses,
@@ -3744,6 +3798,9 @@ impl<'a> Lower<'a> {
             let was_ok = self.mask_ok;
             self.mask_ok = true;
             let res = (|| -> Result<V, Why> {
+                if self.s.mesh.is_some() {
+                    return self.mesh_any(lo);
+                }
                 let mut word = self.i32_of(lo)?;
                 if let Some(hi) = hi {
                     let h = self.i32_of(hi)?;
@@ -6779,6 +6836,7 @@ impl<'a> Lower<'a> {
                 let zero = self.s.m.i32(0);
                 Ok(self.s.m.cmp(at, pred::NE, bits, zero))
             }
+            Atom::Vote(v) => self.wave_vote(v, at),
             Atom::Uniform(v) if self.x.st.literal && !self.group_scalars.contains(&v) => {
                 Err("an SCC value that may differ between 32-lane halves")
             }
@@ -6907,6 +6965,31 @@ impl<'a> Lower<'a> {
             Atom::Constant(_) => Err("a constant lane mask"),
             Atom::Dispatched => Ok(self.dispatched()),
         }
+    }
+
+    /// Whether the console's mask with low dword `v` is not 0 ([`Atom::Vote`]): its number, as
+    /// for a mask read as data.
+    fn wave_vote(&mut self, v: Value, at: usize) -> Result<V, Why> {
+        if self.s.mesh.is_some() {
+            return self.mesh_any(v);
+        }
+        let was_ok = std::mem::replace(&mut self.mask_ok, true);
+        let words = (|| {
+            let lo = self.i32_of(v)?;
+            let hi = match self.x.native.wave64 {
+                true => Some(self.i32_of(self.mask_high(v).ok_or(MASK_WIDTH)?)?),
+                false => None,
+            };
+            Ok((lo, hi))
+        })();
+        self.mask_ok = was_ok;
+        let (lo, hi): (V, Option<V>) = words?;
+        let word = match hi {
+            Some(hi) => self.s.m.bin(at, Bin::Or, lo, hi),
+            None => lo,
+        };
+        let z = self.s.m.i32(0);
+        Ok(self.s.m.cmp(at, pred::NE, word, z))
     }
 
     /// The bit of lane `lane` in the mask `lo`, `hi`.
@@ -8836,6 +8919,10 @@ impl<'a> Lower<'a> {
                     self.uniform_scc.insert(scc, u);
                 } else if let Some(r) = self.uniform_with_exec(inst) {
                     self.uniform_bits.insert(scc, r);
+                } else if !self.x.st.votes.is_empty()
+                    && let Some(r) = pair(EXEC).or_else(|| dst_code.and_then(pair))
+                {
+                    self.mask_scc.insert(scc, r);
                 }
             }
             return Err(LANE_MASK);
@@ -10382,6 +10469,9 @@ impl<'a> Lower<'a> {
     ) -> (V, V) {
         let e = self.memory_entry(lo, hi, write);
         if self.x.zero_copy_memory {
+            if self.x.memory_misses {
+                self.mark_miss(&e, lo, hi, write, active);
+            }
             return (e.handle, e.offset);
         }
         let c = self.cur;
@@ -10433,6 +10523,31 @@ impl<'a> Lower<'a> {
         }
         self.memory_offsets.insert(e.offset);
         (e.handle, e.offset)
+    }
+
+    /// [`super::Options::memory_misses`]: marks the page of `(hi:lo)` ([`super::MISS_BITS`]) if
+    /// entry `e` is the null view.
+    fn mark_miss(&mut self, e: &MemoryEntry, lo: V, hi: V, write: bool, active: Option<V>) {
+        let c = self.cur;
+        let guard = match active {
+            Some(a) => self.s.m.bin(c, Bin::And, e.miss, a),
+            None => e.miss,
+        };
+        let bitmap = self.s.memory_dirty_handle();
+        let at = self.begin_guarded(Some(guard));
+        let c = self.cur;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let (k16, k256) = (k(self, 16), k(self, 256));
+        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
+        let top = self.s.m.bin(c, Bin::Shl, hi, k16);
+        let page = self.s.m.bin(c, Bin::Or, top, low);
+        let first = k(self, if write { super::MISS_WRITES } else { 0 });
+        let page = self.s.m.bin(c, Bin::Or, page, first);
+        let inside = self.s.m.cmp(c, pred::IULT, hi, k256);
+        let high = k(self, super::MISS_HIGH + u32::from(write));
+        let bit = self.s.m.select(c, inside, page, high);
+        self.mark_memory_bit(bitmap, bit);
+        self.end_guarded(at, &[]);
     }
 
     /// Bitmap bit for a page-table lookup: `l1` in block 0 when the 256 MiB
@@ -15587,7 +15702,8 @@ impl<'a> Lower<'a> {
     /// fixpoint: each instruction reading the join is an AND or NAND with EXEC (or an `s_orn2`
     /// by EXEC) with no lane of the edge in that EXEC as the edge brings it, or an `s_andn2` by
     /// EXEC with every lane of the edge in it (those lanes' bits of the result are 0, or 1,
-    /// whatever the join holds for them), in the join's block or where neither runs again; and each
+    /// whatever the join holds for them), in the join's block or where neither runs again (never
+    /// a back edge's: what the edge knows is of the trip before, the read of this one); and each
     /// later join that takes it is on an edge those lanes do not take from the block, or is in
     /// the set itself (a register the console compiler reuses on a path those lanes skip, as a
     /// nested if's else part writes it again before any read; a loop passing it round).
@@ -15688,12 +15804,53 @@ impl<'a> Lower<'a> {
                     _ => None,
                 }
             };
+            // The EXEC an instruction sees, by its low dword's value, which stands for the pair in
+            // every rule below. In a wave64 program only where the two halves are of one write, the
+            // start's, or joins of one block that bring such pairs: a block that sets only
+            // `exec_hi` keeps the low value while it gives the upper lanes back.
+            let mut exec_writes: Map<Value, Option<Value>> = Map::default();
+            for inst in p.blocks.iter().flat_map(|blk| &blk.insts) {
+                if let Some(lo) = inst.write(Reg::S(EXEC)) {
+                    exec_writes.insert(lo, inst.write(Reg::S(EXEC + 1)));
+                }
+            }
+            let start = |c| p.inputs.iter().find(|x| x.0 == Reg::S(c)).map(|x| x.1);
+            let one_exec = |lo: Value, hi: Value| -> bool {
+                let mut seen = Set::default();
+                let mut todo = vec![(lo, hi)];
+                while let Some((lo, hi)) = todo.pop() {
+                    if !seen.insert((lo, hi)) {
+                        continue;
+                    }
+                    let of_one = match (self.phi_at.get(&lo), self.phi_at.get(&hi)) {
+                        (Some(&(lb, l)), Some(&(hb, h))) => {
+                            let (l, h) = (&p.blocks[lb].phis[l], &p.blocks[hb].phis[h]);
+                            todo.extend(l.args.iter().copied().zip(h.args.iter().copied()));
+                            lb == hb && l.reg == Reg::S(EXEC) && h.reg == Reg::S(EXEC + 1)
+                        }
+                        _ => match exec_writes.get(&lo) {
+                            Some(&of) => of == Some(hi),
+                            None => start(EXEC) == Some(lo) && start(EXEC + 1) == Some(hi),
+                        },
+                    };
+                    if !of_one {
+                        return false;
+                    }
+                }
+                true
+            };
+            let exec_of = |inst: &Inst| -> Option<Value> {
+                let lo = inst.read(Reg::S(EXEC))?;
+                (!p.wave64 || one_exec(lo, inst.read(Reg::S(EXEC + 1))?)).then_some(lo)
+            };
             // Whether the edge from `q` into `b` is the one a `s_cbranch_execz` takes
             // (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR) with `exec` the EXEC it
-            // tests: that edge brings it empty.
+            // tests: that edge brings it empty. Not a back edge: the next trip may make the same
+            // value again, with lanes in it, before it is read.
             let execz_empties = |q: usize, b: usize, exec: Value| -> bool {
                 let insts = &p.blocks[q].insts;
-                if let Exit::Branch { taken, .. } = p.blocks[q].exit
+                if self.rpo[q] < self.rpo[b]
+                    && let Exit::Branch { taken, .. } = p.blocks[q].exit
                     && taken == b
                     && let [.., cmp, branch] = &insts[..]
                     && branch.name() == "s_cbranch_scc1"
@@ -15773,15 +15930,15 @@ impl<'a> Lower<'a> {
                         // names was made before the join on this trip round any loop, and is
                         // not made again before the read without the lane passing the join
                         // again (which gives it another value). A back edge's condition names
-                        // values of the trip before, which the trip after may make again.
+                        // values of the trip before, which the trip after may make again (in the
+                        // join's own block too): below, no read is proven for one.
                         let anywhere = bb == b || !on_cycle(b) && !on_cycle(bb);
                         let same_trip = per_lane && !anywhere && dominates(b, bb);
-                        let Some(exec) =
-                            inst.read(Reg::S(EXEC)).filter(|_| anywhere || same_trip)
+                        let Some(exec) = exec_of(inst).filter(|_| anywhere || same_trip)
                         else {
                             return false;
                         };
-                        read_execs.push((exec, keeps_exec, same_trip));
+                        read_execs.push((exec, keeps_exec));
                         true
                     });
                     if !eligible {
@@ -15789,7 +15946,10 @@ impl<'a> Lower<'a> {
                     }
                     for n in 0..blk.preds.len() {
                         let forward = self.rpo[blk.preds[n]] < self.rpo[b];
-                        let off = read_execs.iter().all(|&(exec, keeps_exec, same_trip)| {
+                        let off = read_execs.iter().all(|&(exec, keeps_exec)| {
+                            if !forward {
+                                return false;
+                            }
                             let joined = self
                                 .phi_at
                                 .get(&exec)
@@ -15800,9 +15960,6 @@ impl<'a> Lower<'a> {
                             // ANDed with it keeps no lane, whatever the join brings there.
                             if keeps_exec && execz_empties(blk.preds[n], b, exec) {
                                 return true;
-                            }
-                            if same_trip && !forward {
-                                return false;
                             }
                             let Some(&m) = st.masks.get(&exec) else { return false };
                             let mut lanes = self.lane_edge(blk.preds[n], b);
@@ -15816,8 +15973,14 @@ impl<'a> Lower<'a> {
                 }
             }
             let mut relay_cache: Map<(usize, usize, usize), bool> = Map::default();
+            // Whether no lane that came into `b` along edge `n` leaves it for `e`. Not along a back
+            // edge (`never_both`'s condition: every edge into a block on no cycle is a forward
+            // one): its condition is of the trip before, the exit's of this one.
             let mut dead_relay = |b: usize, n: usize, e: usize| -> bool {
                 *relay_cache.entry((b, n, e)).or_insert_with(|| {
+                    if self.rpo[p.blocks[b].preds[n]] >= self.rpo[b] {
+                        return false;
+                    }
                     let mut path = self.lane_edge(p.blocks[b].preds[n], b);
                     path.extend(self.lane_edge(b, e));
                     !st.bools.meet(&path)
@@ -15829,10 +15992,11 @@ impl<'a> Lower<'a> {
             // read only in `e`, each time ANDed (or NANDed, or `s_orn2`ed) with an EXEC that, on
             // this edge of `b`, is the one an execz skip into `b` found empty. Like the direct case
             // that is sound: such a read does not depend on the other operand when EXEC is empty.
-            // One hop and same-block reads only: nothing is followed further.
+            // One hop and same-block reads only: nothing is followed further, and neither edge is
+            // a back edge (`execz_empties`).
             let relayed_to_empty_exec = |b: usize, n: usize, reg: Reg, e: usize, i: usize, k: usize| -> bool {
                 if p.blocks[e].preds[k] != b
-                    || e == b
+                    || self.rpo[b] >= self.rpo[e]
                     || p.blocks[b].exit != Exit::Jump(e)
                     || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
                 {
@@ -15848,7 +16012,7 @@ impl<'a> Lower<'a> {
                         let inst = &p.blocks[bb].insts[ii];
                         bb == e
                             && keeps_exec_read(inst, p.blocks[e].phis[i].reg) == Some(true)
-                            && inst.read(Reg::S(EXEC)).is_some_and(|x| {
+                            && exec_of(inst).is_some_and(|x| {
                                 let y = self
                                     .phi_at
                                     .get(&x)
@@ -16213,7 +16377,8 @@ impl<'a> Lower<'a> {
                     .support(when)
                     .iter()
                     .all(|a| {
-                        matches!(a, Atom::Uniform(v) if uniform_scc(*v)) || matches!(a, Atom::Any(_))
+                        matches!(a, Atom::Uniform(v) if uniform_scc(*v))
+                            || matches!(a, Atom::Any(_) | Atom::Vote(_))
                     }),
                 _ => true,
             })
@@ -16474,8 +16639,8 @@ impl<'a> Lower<'a> {
             let mut uniforms = Vec::new();
             for &(f, _) in std::iter::once(&(reach_b, true)).chain(&edge) {
                 for a in st.bools.support(f) {
-                    if let Atom::Uniform(v) = a {
-                        if !uniform_scc(v) {
+                    if let Atom::Uniform(v) | Atom::Vote(v) = a {
+                        if matches!(a, Atom::Uniform(_)) && !uniform_scc(v) {
                             return false;
                         }
                         if let Some(u) = st.bools.literal(a)
@@ -16564,7 +16729,7 @@ impl<'a> Lower<'a> {
         // Where the whole wave leaves by edge `n`, no other path runs before the join.
         let per_lane = matches!(st.exits[preds[n]], LaneExit::Branch { when, taken, not_taken }
             if taken != not_taken
-                && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_))));
+                && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_) | Atom::Vote(_))));
         let on_n = self.lane_edge(preds[n], b);
         // Whether a lane of edge `n` that `part` holds for, brought `x` (`None`: a value not
         // known, which differs wherever there is such a lane), differs from another edge's mask.
@@ -19766,6 +19931,7 @@ impl<'a> Lower<'a> {
             let v = match atom {
                 Atom::Lane(v)
                 | Atom::Uniform(v)
+                | Atom::Vote(v)
                 | Atom::Phi(v)
                 | Atom::Quad(v)
                 | Atom::Opaque(v) => Some(v),
@@ -19918,7 +20084,7 @@ impl<'a> Lower<'a> {
     fn uniform_atom(&self, a: Atom) -> bool {
         let st = &self.x.st;
         match a {
-            Atom::Uniform(_) => true,
+            Atom::Uniform(_) | Atom::Vote(_) => true,
             Atom::Lane(v) => self.def_inst(v).is_some_and(|i| {
                 i.reads.iter().all(|&(r, x)| match r {
                     Reg::V(_) => false,
@@ -21008,7 +21174,7 @@ pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
                 .bools
                 .support(st.reach[b])
                 .iter()
-                .all(|a| matches!(a, Atom::Uniform(v) if !split.contains(v)));
+                .all(|a| matches!(a, Atom::Uniform(v) if !split.contains(v)) || matches!(a, Atom::Vote(_)));
     }
     once
 }
@@ -21164,6 +21330,7 @@ mod native_tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -21229,6 +21396,7 @@ mod native_tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -21592,6 +21760,7 @@ mod native_tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -22796,6 +22965,7 @@ mod native_tests {
             narrow_waves,
             wave32_host,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -23044,6 +23214,7 @@ mod native_tests {
                 narrow_waves: false,
                 wave32_host: true,
                 zero_copy_memory: false,
+                memory_misses: false,
                 rect_list: false,
                 copy_params: [0; 32],
                 bvh_no_hit: false,
@@ -23134,6 +23305,7 @@ mod native_tests {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
         })

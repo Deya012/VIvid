@@ -43,6 +43,7 @@ pub fn options() -> Options {
     Options {
         wave32_host: true,
         zero_copy_memory: true,
+        memory_misses: super::misses::on(),
         bvh_no_hit: !builder_runs(),
         no_if_convert: std::env::var_os("VICTORY_NO_IF_CONVERT").is_some_and(|v| v == "1"),
         no_sync_loops: std::env::var_os("VICTORY_NO_SYNC_LOOPS").is_some_and(|v| v == "1"),

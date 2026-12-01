@@ -16,13 +16,21 @@
 //! covered-clear nor the budget gives them up meanwhile. A word that only looks like an index
 //! makes one texture more resident than needed; an index the shader computes otherwise (from a
 //! buffer, a texture) is not seen.
+//!
+//! `VICTORY_TABLE_TEXTURE_INDICES=1` (port of BareMetalVI 34754a79a, Demir Bulbuloglu, #230/#614):
+//! no guess, only the indices the translated shader is shown to load from a raw buffer of a bound
+//! table at a byte offset from a root constant ([`StageTextureIndex`]). The title's G-buffer draws
+//! take their material textures that way, from a buffer too large to scan. Read once per
+//! submission, before its textures are synced ([`Title::keep_table_textures`]).
 
 use crate::native::host::DescriptorBackend;
-use crate::native::list::{NativeHeap, Root};
+use crate::native::list::{Cmd, NativeHeap, NativeList, Root};
+use crate::native::memory::PoolTable;
 use crate::native::title::Title;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use victory_backend::resources::{GraphicsBackend, PresentBackend};
+use victory_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
 
 /// Bytes of a root constant buffer read for candidate indices.
 const CBV_BYTES: usize = 4096;
@@ -81,7 +89,84 @@ pub(crate) fn candidates<B: GraphicsBackend>(root: &[Option<Root<B>>], count: us
     out
 }
 
+/// The heap index of a texture word. The translated handle is `(word << 5) >> 5`, which drops the
+/// five high bits.
+fn texture_index(word: u32) -> usize {
+    ((word << 5) >> 5) as usize
+}
+
+/// A dword of title memory.
+fn title_word(memory: &PoolTable, addr: u64) -> Option<u32> {
+    let mut word = [0; 4];
+    if let Some((_, at)) = memory.resolve(addr, 4) {
+        // SAFETY: the pool's own mapping is unmapped only by the host (`let_go_of_pools`), under
+        // the title lock the caller holds. Volatile: the title may be storing there.
+        word = unsafe { at.cast::<[u8; 4]>().read_volatile() };
+    } else if !crate::native::safe_read(addr as *const u8, &mut word) {
+        return None;
+    }
+    Some(u32::from_le_bytes(word))
+}
+
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// `VICTORY_TABLE_TEXTURE_INDICES=1`: before a submission of `lists` (with the work already
+    /// held) syncs its textures, those its draws name by heap index in raw table buffers
+    /// ([`crate::native::list::StageTextureIndex`]) are on the host (which queues their upload) and shown.
+    pub(crate) fn keep_table_textures<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>)
+    where
+        B: 'a,
+    {
+        if !super::switch::on(super::switch::TABLE_TEXTURE_INDICES) {
+            return;
+        }
+        let since = std::time::Instant::now();
+        let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
+        let mut all: Vec<&NativeList<B>> = lists.collect();
+        all.extend(held.iter().map(|l| &**l));
+        let memory = self.host.memory();
+        // By heap: the heap, the indices found (once each), the first draw's pipeline.
+        type Found<B> = (Rc<NativeHeap<B>>, HashSet<usize>, Rc<str>);
+        let mut by_heap: HashMap<u64, Found<B>> = HashMap::new();
+        // A table entry's buffer is decoded once a submission, and a word read once.
+        let mut buffers: HashMap<(u64, usize), Option<(u64, u32)>> = HashMap::new();
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        for list in all {
+            for cmd in &list.cmds {
+                let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), .. } = cmd else { continue };
+                for s in b.texture_indices.iter().chain(b.ps.iter().flat_map(|p| &p.texture_indices)) {
+                    let Some(Some(Root::Constants(words))) = root.get(usize::from(s.constants)) else { continue };
+                    let Some(Some(Root::Table(table, start))) = root.get(usize::from(s.table)) else { continue };
+                    if table.kind != HeapKind::Resource {
+                        continue;
+                    }
+                    let (Some(&word), Some(entry)) = (words.get(s.dword as usize), start.checked_add(s.entry as usize)) else { continue };
+                    let buffer = *buffers.entry((table.start, entry)).or_insert_with(|| {
+                        use crate::descriptor::View;
+                        let view = crate::descriptor::view_record(self.host.entry_record(table, entry))?;
+                        matches!(view, View::Shader(..) | View::Placed(false, ..)).then(|| self.host.view_buffer(&view)).flatten()
+                    });
+                    let Some((address, size)) = buffer else { continue };
+                    let offset = (word & s.mask).wrapping_add(s.byte_offset);
+                    if offset.checked_add(4).is_none_or(|end| end > size) {
+                        continue;
+                    }
+                    let Some(at) = address.checked_add(u64::from(offset)) else { continue };
+                    if !seen.insert((heap.start, at)) {
+                        continue;
+                    }
+                    let Some(index) = title_word(&memory, at).map(texture_index).filter(|&i| i < heap.count) else { continue };
+                    by_heap.entry(heap.start).or_insert_with(|| (heap.clone(), HashSet::new(), b.name.clone())).1.insert(index);
+                }
+            }
+        }
+        for (heap, indices, pipeline) in by_heap.into_values() {
+            let mut indices: Vec<usize> = indices.into_iter().collect();
+            indices.sort_unstable();
+            self.heap_draw_sources(&heap, &indices, &pipeline);
+        }
+        BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
     /// Before a draw whose shaders take views from `heap` at indices they compute
     /// ([`candidates`] of its root parameters): each texture an index names is on the host and
     /// shown by its entry, counted as read now. Counted in [`BAKE`]; a null or not yet uploaded
@@ -92,7 +177,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for &index in indices {
             let Some((key, placed)) = self.host.entry_texture(heap, index) else { continue };
             found.textures += 1;
-            let shown = heap.shows_at(index) == Some(key) && self.host.texture_at(key).is_some();
+            let shown = heap.shows_at(index) == Some(key)
+                && self.host.texture_at(key).is_some()
+                && self.host.entry_current(heap, index, key);
             if !shown {
                 found.null += 1;
                 let covered = self.host.is_covered(key);

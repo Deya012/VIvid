@@ -41,6 +41,7 @@ fn vertex_id_rectangles_complete_position_and_interpolants() {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: true,
         copy_params: [0; 32],
         bvh_no_hit: false,

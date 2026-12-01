@@ -687,7 +687,7 @@ fn a_placed_texture_goes_when_replaced_and_with_its_pool() {
 }
 
 /// Synthetic placed SRVs use the resource's format and expose its full mip/layer range.
-fn placed_srv(address: u64, words: &[u32; 14], handle: u64) -> usize {
+pub(super) fn placed_srv(address: u64, words: &[u32; 14], handle: u64) -> usize {
     let layers = words[7] & 0xffff;
     let mut view = [0u32; 16];
     (view[0], view[1], view[5]) = (words[8], if layers > 1 { 5 } else { 4 }, u32::MAX);
@@ -2992,7 +2992,7 @@ fn the_texture_budget_is_off_unless_set() {
 
 /// A title host of its own over a pool of its own, and a 16x16 RGBA8 texture of `flags` at `at`
 /// in it, filled with `byte` and made.
-fn budget_title() -> Option<(Title<victory_metal::metal::Metal>, Pool)> {
+pub(super) fn budget_title() -> Option<(Title<victory_metal::metal::Metal>, Pool)> {
     with_title(|_| ())?;
     let t = Title::new(victory_metal::metal::Metal::new().unwrap(), Default::default());
     let mem = Alias::new((256 << 10).max(page_size())).unwrap();
@@ -3424,7 +3424,7 @@ fn distinct_bytes_counts_overlaps_once() {
 
 /// A 16x16 (`size`) RGBA8 texture the title places at `at` in the budget pool (no object; a view
 /// names it), filled with `byte` and made.
-fn budget_placed(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, at: usize, size: u32, byte: u8) -> usize {
+pub(super) fn budget_placed(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, at: usize, size: u32, byte: u8) -> usize {
     let res = crate::resource::test_texture_at(pool.va(at), (size.into(), size), 1, 28, Swizzle::LINEAR.0, 0);
     let words = crate::resource::texture_desc(res).unwrap();
     let info = crate::resource::placed_info(pool.va(at), &words).unwrap();
@@ -3743,4 +3743,121 @@ fn a_placed_srgb_view_over_a_gpu_written_compressed_object_shares_its_texture() 
         });
         glue::resource_released(object);
     }
+}
+
+/// `VICTORY_TABLE_TEXTURE_INDICES=1` (BareMetalVI 34754a79a): before a submission, the textures its
+/// draws name in a raw table buffer are made, shown, queued for upload and kept, in either stage;
+/// a word next to them, one past the buffer, and a draw with other root constants name nothing.
+#[test]
+fn a_submission_prepares_the_textures_its_draws_name_in_a_table_buffer() {
+    use super::super::textures::switch;
+    use crate::native::list::{Binding, StageTextureIndex};
+    use std::rc::Rc;
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+    let place = |t: &mut Title<victory_metal::metal::Metal>, pool_at: usize, byte: u8, slot: u64| {
+        let key = budget_placed(t, &pool, pool_at, 32, byte);
+        let res = crate::resource::test_texture_at(pool.va(pool_at), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        let words = crate::resource::texture_desc(res).unwrap();
+        assert_eq!(placed_srv(pool.va(pool_at), &words, at + slot * 32), key);
+        assert!(t.host.mirror(at + slot * 32).unwrap());
+        (key, res)
+    };
+    let cover = |t: &mut Title<victory_metal::metal::Metal>, key: usize| {
+        let info = t.info_of(key).unwrap().clone();
+        t.host.cover_texture(key);
+        t.texture_released(key);
+        t.pending.insert(key, info);
+    };
+    // 40 and 41: covered; 42: evicted and 57, 58: covered, named by nothing the draw loads.
+    let (c40, r40) = place(&mut t, 0, 0x11, 40);
+    let (c41, r41) = place(&mut t, 0x2000, 0x22, 41);
+    let (c42, r42) = place(&mut t, 0x4000, 0x33, 42);
+    let (c57, r57) = place(&mut t, 0x6000, 0x44, 57);
+    let (c58, r58) = place(&mut t, 0x8000, 0x55, 58);
+    for key in [c40, c41, c57, c58] {
+        cover(&mut t, key);
+    }
+    let info = t.info_of(c42).unwrap().clone();
+    t.host.evict_texture(c42);
+    t.texture_released(c42);
+    t.pending.insert(c42, info);
+    // 45: shown, its texture made anew since (the entry shows the old one).
+    let (c45, r45) = place(&mut t, 0xa000, 0x66, 45);
+    let replacement = t.host.texture(&t.info_of(c45).unwrap().desc().unwrap()).unwrap();
+    t.host.register_texture(c45, &replacement);
+    assert!(!t.host.entry_current(&heap, 45, c45));
+
+    let mut bytes = vec![0u8; 4096];
+    for (off, index) in [(0x818, 40u32), (0x81c, 57), (0x820, 41 | 1 << 27), (0x824, 42), (0x828, 45), (4092, 58)] {
+        bytes[off..off + 4].copy_from_slice(&index.to_le_bytes());
+    }
+    pool.write(0x10000, &bytes);
+    // Right past the buffer, in the same pool: a load there reads zero, not this.
+    pool.write(0x11000, &58u32.to_le_bytes());
+    let buffer = at as usize ^ 0x3311;
+    t.host.register_buffer(buffer, pool.va(0x10000), 4096);
+    crate::descriptor::record(at + 3 * 32, crate::descriptor::View::Shader(buffer, None));
+
+    let source = |byte_offset| StageTextureIndex { table: 0, entry: 3, constants: 4, dword: 1, mask: !3, byte_offset };
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &[
+                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+                VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+            ],
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let list = |constants: &[u32]| {
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_root_table(0, &heap, 0);
+        list.set_graphics_root_constants(4, constants);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            // The first stage, and the pixel stage's own.
+            texture_indices: vec![source(24), source(32)],
+            ps: Some(Rc::new(Binding { texture_indices: vec![source(36), source(40)], ..Default::default() })),
+            ..Default::default()
+        })));
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list
+    };
+    let named = list(&[0xaaaa, 0x801]);
+    {
+        let _off = switch::force_off(switch::TABLE_TEXTURE_INDICES);
+        t.keep_table_textures(std::iter::once(&named));
+        assert_eq!(heap.shows_at(40), None, "off: nothing is prepared");
+    }
+    let _on = switch::force(switch::TABLE_TEXTURE_INDICES);
+    // No second constant; an offset whose first load (4096 - 24 + 24) is the word past the buffer.
+    let short = list(&[0xaaaa]);
+    let past = list(&[0xaaaa, 4096 - 24]);
+    t.keep_table_textures([&short, &past].into_iter());
+    assert!([40, 41, 42, 57, 58].iter().all(|&i| heap.shows_at(i).is_none()), "nothing named, nothing made");
+
+    t.keep_table_textures(std::iter::once(&named));
+    t.sync_dirty_without_probe_deadline();
+    for (slot, key) in [(40, c40), (41, c41), (42, c42), (45, c45)] {
+        assert_eq!(heap.shows_at(slot), Some(key), "slot {slot} shows its texture");
+        assert!(t.host.entry_current(&heap, slot, key), "slot {slot} is current");
+        assert!(t.heap_read_lately(key), "slot {slot} is kept");
+    }
+    assert!([c40, c41, c42].iter().all(|&k| t.uploads_of(k) == 1), "uploaded with that submission");
+    assert_eq!((heap.shows_at(57), heap.shows_at(58)), (None, None), "words beside them name nothing");
+    for res in [r40, r41, r42, r45, r57, r58] {
+        glue::resource_released(res);
+    }
+    crate::descriptor::forget(buffer);
+    drop(views);
 }

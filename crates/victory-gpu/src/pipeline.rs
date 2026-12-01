@@ -1809,11 +1809,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Pipeline>(this, |_| {
+        #[cfg(target_os = "macos")]
         crate::native::glue::pipeline_released(this);
-    }
-    object::release_boxed::<Pipeline>(this)
+    })
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.

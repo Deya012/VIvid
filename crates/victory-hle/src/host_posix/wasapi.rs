@@ -252,6 +252,11 @@ struct State {
     /// Frames the title released and their peak since the last log line.
     released: u64,
     peak: f32,
+    /// Frames the device took as silence since the last log line because the queue was dry while
+    /// the stream ran: an audible cut. `fed`: the device has had frames of the title's since the
+    /// stream started; silence before them cuts nothing.
+    starved: u64,
+    fed: bool,
     logged: Instant,
     wav: Option<Wav>,
 }
@@ -267,6 +272,19 @@ pub struct Shared {
     staging: Mutex<(Vec<u8>, Option<usize>)>,
 }
 
+impl State {
+    fn push(&mut self, stereo: &[f32]) {
+        self.released += (stereo.len() / DEVICE_CHANNELS) as u64;
+        self.peak = stereo.iter().fold(self.peak, |p, s| p.max(s.abs()));
+        self.ring.push(stereo);
+    }
+
+    /// Stops the stream. The next start's silence is counted afresh.
+    fn stop(&mut self) {
+        (self.running, self.fed, self.starved) = (false, false, 0);
+    }
+}
+
 impl Shared {
     pub fn new(format: Format, buffer_frames: usize, period: usize) -> Arc<Shared> {
         Arc::new(Shared {
@@ -278,6 +296,8 @@ impl Shared {
                 position: 0,
                 released: 0,
                 peak: 0.0,
+                starved: 0,
+                fed: false,
                 logged: Instant::now(),
                 wav: std::env::var("VICTORY_WASAPI_WAV").ok().and_then(|p| Wav::create(&p)),
             }),
@@ -330,10 +350,7 @@ impl Shared {
 
     /// Queues stereo frames for the device.
     pub fn push(&self, stereo: &[f32]) {
-        let mut state = lock(&self.state);
-        state.released += (stereo.len() / DEVICE_CHANNELS) as u64;
-        state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
-        state.ring.push(stereo);
+        lock(&self.state).push(stereo);
     }
 
     /// One tick of the clock of a title's event: the event to set, if the
@@ -369,7 +386,11 @@ impl Shared {
             return None;
         }
         let frames = out.len() / DEVICE_CHANNELS;
-        state.ring.pull(out);
+        let real = state.ring.pull(out);
+        state.fed |= real > 0;
+        if state.fed {
+            state.starved += (frames - real) as u64;
+        }
         state.position += frames as u64;
         if let Some(wav) = &mut state.wav {
             let bytes: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -378,15 +399,16 @@ impl Shared {
             }
         }
         if state.logged.elapsed().as_secs() >= 1 {
-            if state.released > 0 {
+            if state.released > 0 || state.starved > 0 {
                 tracing::info!(
                     frames = state.released,
                     peak = state.peak,
                     padding = state.ring.frames(),
+                    starved = state.starved,
                     "WASAPI: render client released frames in the last second"
                 );
             }
-            (state.released, state.peak, state.logged) = (0, 0.0, Instant::now());
+            (state.released, state.peak, state.starved, state.logged) = (0, 0.0, 0, Instant::now());
             if let Some(wav) = &mut state.wav {
                 let _ = wav.header();
             }
@@ -986,7 +1008,7 @@ extern "win64" fn client_start(this: *mut Client) -> HRESULT {
 extern "win64" fn client_stop(this: *mut Client) -> HRESULT {
     match shared_of(this) {
         Ok(s) => {
-            lock(&s.state).running = false;
+            lock(&s.state).stop();
             S_OK
         }
         Err(e) => e,
@@ -1193,6 +1215,39 @@ mod tests {
         // SAFETY: the staging buffer holds the frames asked for.
         unsafe { std::ptr::copy_nonoverlapping(frames.as_ptr().cast::<u8>(), p, frames.len() * 4) };
         assert_eq!(shared.release(n, 0), S_OK);
+    }
+
+    #[test]
+    fn frames_the_device_takes_from_a_dry_queue_are_counted_while_the_stream_runs() {
+        let shared = Shared::new(STEREO_F32, 960, 480);
+        let mut out = vec![1.0; 2 * 240];
+        // Stopped: silence is not a cut.
+        shared.render(&mut out);
+        assert_eq!(lock(&shared.state).starved, 0);
+        lock(&shared.state).running = true;
+        write(&shared, &vec![0.5; 2 * 300]);
+        shared.render(&mut out);
+        assert_eq!(lock(&shared.state).starved, 0);
+        shared.render(&mut out);
+        assert_eq!(lock(&shared.state).starved, 180, "60 frames were left of 240 asked for");
+    }
+
+    #[test]
+    fn silence_before_the_first_frames_is_no_cut() {
+        let shared = Shared::new(STEREO_F32, 960, 480);
+        let mut out = vec![1.0; 2 * 240];
+        lock(&shared.state).running = true;
+        shared.render(&mut out);
+        assert_eq!(lock(&shared.state).starved, 0);
+        write(&shared, &vec![0.5; 2 * 240]);
+        shared.render(&mut out);
+        shared.render(&mut out);
+        assert_eq!(lock(&shared.state).starved, 240);
+        // Stopped and started again: nothing cut yet either.
+        lock(&shared.state).stop();
+        lock(&shared.state).running = true;
+        shared.render(&mut out);
+        assert_eq!(lock(&shared.state).starved, 0);
     }
 
     #[test]

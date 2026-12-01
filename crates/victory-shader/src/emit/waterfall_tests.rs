@@ -86,6 +86,7 @@ fn build_with(words: &[u32], buffers: bool, nonuniform: u32) -> HostShader {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,

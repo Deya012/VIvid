@@ -97,6 +97,7 @@ fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super:
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: true,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,

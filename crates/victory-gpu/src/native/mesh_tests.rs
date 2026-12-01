@@ -92,7 +92,7 @@ fn an_over_limit_mesh_keeps_its_dispatch_refusal_reason() {
 }
 
 /// An 8x8 RGBA8 target cleared to black, `pso` and `binding` set on a list.
-fn list_into(
+pub(super) fn list_into(
     t: &Title<Metal>,
     pso: &Rc<<Metal as GraphicsBackend>::RenderPipeline>,
     binding: Option<Rc<Binding>>,
@@ -108,7 +108,7 @@ fn list_into(
     (color, list)
 }
 
-fn pixels(t: &Title<Metal>, color: &Texture) -> Vec<[u8; 4]> {
+pub(super) fn pixels(t: &Title<Metal>, color: &Texture) -> Vec<[u8; 4]> {
     let mut p = [0; 8 * 8 * 4];
     t.host.backend.read_texture(color, 0, 0, &mut p, 8 * 4, 0);
     p.chunks(4).map(|c| c.try_into().unwrap()).collect()

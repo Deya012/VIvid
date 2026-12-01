@@ -43,6 +43,7 @@ fn both_bvh_instructions_emit_no_node_reads_in_no_hit_mode() {
             let options = Options {
                 wave32_host: true,
                 zero_copy_memory: true,
+                memory_misses: false,
                 ..Default::default()
             };
             let on = translate_with(&bytes, options).unwrap();

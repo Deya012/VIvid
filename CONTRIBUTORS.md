@@ -129,6 +129,12 @@ authorship over it.
 - **Pipeline archives written once and in small parts** ([BareMetalVI](https://github.com/BareMetalVI/BareMetalVI), GPL-3.0-or-later): 22255ea90 and a059669a3 by Sandile-0511, 7cfebf6da by Olima34, f118355b9 and e0df95d20 by Marcus, 57f3d7f38 by debug30157, 3db86068a and 6ee2c121d on its dev branch.
 - **Unique pool ids in the tests**, after BareMetalVI 8aefb16a1 and c8cf43398 by Lautaro Cherro.
 - **First-lane tests**, five Metal tests from BareMetalVI 7f8e703ef and 5e6e317d5 by debug30157; the fix is ours.
+- **Lifetimes**, after BareMetalVI 0fff97c87 and 9902eb869 by a-sheff (heaps and typed views, host-owned buffers), 6e3eaca4c by Anatole Dufour (the last Release), ad3d5c799 by Sheffy007 (released pools).
+- **R32_UINT texture atomics**, BareMetalVI 9258ab3a4 by Tarraga.
+- **Textures named by index in a table buffer** (off), BareMetalVI 34754a79a by Demir Bulbuloglu.
+- **Indexed rectangle lists** (off), BareMetalVI pull request 420 (5da708402) by lakshan, after bulbulogludemir.
+- **EXEC halves in skipped branches**, BareMetalVI 0aa36568f by lakshan.
+- **Mouse** (off), BareMetalVI pull request 638 (73e40e495, 110e314ec) by Lautaro Cherro.
 
 ## The base project's history (157 people)
 

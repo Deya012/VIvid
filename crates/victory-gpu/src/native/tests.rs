@@ -18,6 +18,11 @@ use victory_metal::metal::Metal;
 mod addr_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
+#[path = "edge_tests.rs"]
+mod edge_tests;
+#[allow(dead_code)]
+#[path = "g1_sim.rs"]
+mod g1_sim;
 #[path = "heap_tests.rs"]
 mod heap_tests;
 #[path = "legacy_fma_tests.rs"]
@@ -46,6 +51,8 @@ mod tile_wave_tests;
 mod title_tests;
 #[path = "volume_tests.rs"]
 mod volume_tests;
+#[path = "wave_vote_tests.rs"]
+mod wave_vote_tests;
 
 fn host() -> Option<Host> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()

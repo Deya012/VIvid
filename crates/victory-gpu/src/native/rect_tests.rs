@@ -202,3 +202,95 @@ fn stage_in_rectangle_lists_draw_from_a_first_vertex_and_from_gpu_records() {
     check(&denied, &[], [0, 0], "a count of 0");
     assert_eq!(r.f.get(records, 8), [6, 1, 0, 0, 3, 1, 3, 0], "the title's records are unchanged");
 }
+
+/// An indexed rectangle list of any indices (`DrawCall::IndexedRects`): the corners are gathered
+/// on the GPU in index order, so indices `[3, 4, 5, 0, 1, 2]` from first index 2 draw the second
+/// rectangle as strip instance 0 (blue 0) and the first as instance 1 (blue 255), the reverse of
+/// the stored order. (Blue is the program's vertex ID, which is the strip's and not the index:
+/// `glue::indexed_as` drops such a program; here it tells which instance drew.) 32-bit indices
+/// `[0, 1, 2]` from base vertex 3 draw the second rectangle. Indirect records do the same (base
+/// vertex -3 takes `[3, 4, 5]` to the first rectangle), two records of one `ExecuteIndirect` draw
+/// both, a count stops a record, and an instanced record draws nothing. Indices past the index
+/// buffer's end draw nothing of it.
+#[test]
+fn an_indexed_rectangle_list_draws_the_rectangles_its_indices_name() {
+    let Some(r) = Rig::new() else { return };
+    let vertices: Vec<Vertex> = (0..2).flat_map(|n| [0, 1, 2].map(|k| corners(n)[k])).collect();
+    r.f.put(AT, &vertices);
+    let check = |out: &[u8], rects: &[usize], blue: [u8; 2], what: &str| {
+        for y in 0..W {
+            for x in 0..W {
+                let want = expected(x, y, rects, blue[x / 8]);
+                assert!(near(px(out, x, y), want), "{what} pixel ({x},{y}): {:?}, expected {want:?}", px(out, x, y));
+            }
+        }
+    };
+    let (narrow, wide, records, counts) = (AT + 0x2000, AT + 0x2100, AT + 0x1000, AT + 0x1100);
+    r.f.put(narrow, &[7u16, 7, 3, 4, 5, 0, 1, 2]);
+    r.f.put(wide, &[0u32, 1, 2]);
+    r.f.put(counts, &[0u32]);
+    // `D3D12_DRAW_INDEXED_ARGUMENTS` over `narrow`: both from index 2; the first rectangle from
+    // base vertex -3; both, instanced.
+    let words = [6u32, 1, 2, 0, 0, 3, 1, 2, -3i32 as u32, 0, 6, 2, 2, 0, 0];
+    r.f.put(records, &words);
+    let va = |at: usize| VA_A + (at - AT) as u64;
+    let with = |l: &mut NativeList<Metal>, at: usize, bytes: u32, is_wide: bool| l.set_index_buffer_sized(va(at), bytes, is_wide);
+    let direct = r.picture(true, |l| {
+        with(l, narrow, 16, false);
+        l.draw_indexed_rects(6, 2, 0, None).unwrap()
+    });
+    check(&direct, &[0, 1], [255, 0], "direct, reversed");
+    // An index buffer at an odd multiple of two bytes: the kernel's offset is not a dword's.
+    let odd = r.picture(true, |l| {
+        with(l, narrow + 2, 14, false);
+        l.draw_indexed_rects(3, 1, 0, None).unwrap()
+    });
+    check(&odd, &[1], [0, 0], "direct, 2 bytes in");
+    let based = r.picture(true, |l| {
+        with(l, wide, 12, true);
+        l.draw_indexed_rects(3, 0, 3, None).unwrap()
+    });
+    check(&based, &[1], [0, 0], "direct, 32-bit, base vertex 3");
+    let short = r.picture(true, |l| {
+        with(l, wide, 12, true);
+        l.draw_indexed_rects(6, 0, 3, None).unwrap()
+    });
+    check(&short, &[1], [0, 0], "direct, more indices than the buffer holds");
+    let record = |at: usize, count: Option<(u64, u32)>| {
+        r.picture(true, |l| {
+            with(l, narrow, 16, false);
+            l.draw_indexed_rects(0, 0, 0, Some((va(at), count))).unwrap()
+        })
+    };
+    check(&record(records, None), &[0, 1], [255, 0], "indirect, reversed");
+    check(&record(records + 20, None), &[0], [0, 0], "indirect, base vertex -3");
+    check(&record(records, Some((va(counts), 0))), &[], [0, 0], "a count of 0");
+    check(&record(records + 40, None), &[], [0, 0], "indirect, two instances");
+    // Both records of one `ExecuteIndirect`: the second draws the first rectangle again, last.
+    let two = r.picture(true, |l| {
+        with(l, narrow, 16, false);
+        l.indirect_records(va(records), 20, 2, None, |l, at, c| l.draw_indexed_rects(0, 0, 0, Some((at, c)))).unwrap()
+    });
+    check(&two, &[0, 1], [0, 0], "two records");
+    assert_eq!(r.f.get(records, 15), words, "the title's records are unchanged");
+}
+
+/// Which indexed draws are gathered: strips of one instance whose program uses no vertex ID, and
+/// only with the option; every other rectangle list is dropped, every other draw is ordinary.
+#[test]
+fn only_strips_without_vertex_ids_are_gathered() {
+    use crate::native::glue::{IndexedAs::*, indexed_as};
+    assert_eq!(indexed_as(false, 4, Some(3), true, true), Indexed);
+    assert_eq!(indexed_as(true, 17, Some(1), false, true), Gather);
+    assert_eq!(indexed_as(true, 17, None, false, true), Gather);
+    for (strip, instances, ids, on) in
+        [(true, Some(1), false, false), (true, Some(2), false, true), (true, None, true, true), (false, Some(1), false, true)]
+    {
+        assert_eq!(indexed_as(strip, 17, instances, ids, on), Dropped, "{strip} {instances:?} {ids} {on}");
+    }
+    // The translation says which programs use them: the blue of `rect_vertex` is its vertex ID.
+    let of = |c: &[u8]| shaders::translate_rect(c).unwrap().rect_vertex_ids;
+    assert!(of(&synthetic::rect_vertex()));
+    assert!(!of(&synthetic::rect_vertex_plain()));
+    assert!(!shaders::translate(&synthetic::rect_vertex()).unwrap().rect_vertex_ids, "not a rectangle list");
+}

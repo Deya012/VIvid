@@ -30,6 +30,7 @@ pub(crate) fn pass_on() -> bool {
 }
 
 pub mod addr;
+pub mod misses;
 pub mod console_state;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;

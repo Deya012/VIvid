@@ -638,7 +638,7 @@ fn guessed_fragment_buffer_reads_the_pool_and_checks_record_bounds() {
 }
 
 /// A guessed vertex shader of the triangle over the whole target.
-const SCREEN_TRIANGLE: [u32; 13] = [
+pub(super) const SCREEN_TRIANGLE: [u32; 13] = [
     0x7D84_0081, // v_cmp_eq_u32 vcc, 1, v0
     0xD501_0001, 0x01A9_FEF3, 0x4040_0000, // v_cndmask_b32 v1, -1.0, 3.0, vcc
     0x7D84_0082, // v_cmp_eq_u32 vcc, 2, v0
@@ -1314,6 +1314,78 @@ fn a_shader_that_marks_pages_is_refused() {
     cs.memory_writes = true;
     assert!(matches!(t.compute_pipe(&cs, "marking"), Pipe::Refused));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.contains("marks the pages")));
+}
+
+/// `Options::memory_misses`: the pages a program asks for and does not find, and no others, are
+/// set in the bitmap, reads and writes apart, at their title addresses; what the program computes
+/// is as without it, and without it the translation binds no bitmap and is what it was.
+#[test]
+fn missed_pages_are_marked_at_their_addresses() {
+    use victory_shader::emit::{MISS_HIGH, MISS_WRITES, Options};
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let on = Options { memory_misses: true, ..shaders::options() };
+    let cs = translate(MISSES, 6, on);
+    assert!(cs.memory && cs.memory_misses && !cs.memory_writes);
+    let off = shader(MISSES, 6);
+    assert!(!off.memory_misses && off.dxil != cs.dxil);
+    // `take_new` of the bitmap, as bit numbers.
+    let new = |t: &Title<Metal>| -> Vec<u32> {
+        let mut m = t.host.misses.borrow_mut();
+        let Some(m) = &mut *m else { return Vec::new() };
+        let words = m.take_new();
+        (0..words.len() as u32 * 32).filter(|b| words[*b as usize / 32] >> (b % 32) & 1 != 0).collect()
+    };
+    let run = |t: &mut Title<Metal>, cs: &HostShader, src: u64, wild: u64| {
+        let ([a, b], [c, d], [e, g]) = (halves(src), halves(VA_A + 0x4_0000), halves(wild));
+        dispatch(t, cs, &[a, b, c, d, e, g], false);
+    };
+    let page = |va: u64| (va >> 16) as u32;
+    // Without the option nothing is bound, nothing marked.
+    run(&mut t, &off, VA_A + 0x8_0000, VA_A + 0x9_0000);
+    assert!(t.host.misses.borrow().is_none());
+    // Nothing missed: no bit.
+    run(&mut t, &cs, VA_A, VA_B);
+    assert_eq!(new(&t), []);
+    // The page after the mapping read, the next written; then regions of their own.
+    for (src, wild) in [(VA_A + 0x8_0000, VA_A + 0x9_0000), (0x55_0000_0040, 0x7F_FFFF_0000)] {
+        f.put(0, &[CANARY; POOL / 4]);
+        run(&mut t, &cs, src, wild);
+        assert_eq!(new(&t), [page(src), MISS_WRITES + page(wild)]);
+        assert_eq!(f.get(0x6_0000, 64), [0x55; 64]);
+        assert_eq!(f.get(0x6_0100, 64), [CANARY; 64]);
+        assert_eq!(f.get(0xA_0000, 64), [CANARY; 64]);
+    }
+    // Past 40 bits; and a lane's loads straddling two pages set both.
+    run(&mut t, &cs, 0x1FF_0000_0000, VA_B);
+    assert_eq!(new(&t), [MISS_HIGH]);
+    run(&mut t, &cs, 0x55_0002_FFC0, VA_B);
+    assert_eq!(new(&t), [page(0x55_0002_0000), page(0x55_0003_0000)]);
+    // The same miss again is not new.
+    run(&mut t, &cs, 0x55_0002_FFC0, VA_B);
+    assert_eq!(new(&t), []);
+}
+
+/// With pool windows, a page of a window that is not live is a miss at its address; once the
+/// window is live it is found.
+#[test]
+fn a_window_that_is_not_live_is_missed_until_it_is() {
+    use victory_shader::emit::Options;
+    let Some(mut t) = title() else { return };
+    t.host.force_pool_windows();
+    let f = Fixture::new(&t);
+    let cs = translate(MISSES, 6, Options { memory_misses: true, ..shaders::options() });
+    f.put(0x2_0000, &[7u32; 64]);
+    let ([a, b], [c, d]) = (halves(VA_A), halves(VA_A + 0x4_0000));
+    let missed = |t: &Title<Metal>| t.host.misses.borrow_mut().as_mut().unwrap().take_new().iter().map(|w| w.count_ones()).sum::<u32>();
+    dispatch(&mut t, &cs, &[a, b, c, d, c, d], false);
+    assert_eq!(f.get(0x6_0000, 64), [CANARY; 64], "the store into the window that is not live");
+    assert_eq!(missed(&t), 2, "the page read and the page written");
+    // A resolve for the GPU names the window.
+    t.host.make_live(f.info.id, POOL as u64);
+    dispatch(&mut t, &cs, &[a, b, c, d, c, d], false);
+    assert_eq!(f.get(0x6_0000, 64), [0x5C; 64]);
+    assert_eq!(missed(&t), 0);
 }
 
 /// `zero_copy_memory` is what removes the bitmap and its atomics; D3D12's translation has both.

@@ -59,7 +59,7 @@ pub(crate) fn signal_event(event: usize) {
 }
 
 struct TitleGuard {
-    guard: std::sync::MutexGuard<'static, Option<Shared>>,
+    guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
     held: Option<std::time::Instant>,
     kind: Metric,
 }
@@ -69,37 +69,70 @@ impl TitleGuard {
         self.kind = kind;
         self
     }
+
+    fn may_reclaim_memory(&self) -> bool {
+        // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
+        // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
+        matches!(
+            self.kind,
+            Metric::HoldSubmit
+                | Metric::HoldResource
+                | Metric::HoldList
+                | Metric::HoldFence
+                | Metric::HoldMirror
+                | Metric::HoldSync
+        )
+    }
 }
 
 impl std::ops::Deref for TitleGuard {
     type Target = Option<Shared>;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        self.guard.as_ref().expect("live TITLE guard")
     }
 }
 
 impl std::ops::DerefMut for TitleGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
+        self.guard.as_mut().expect("live TITLE guard")
     }
 }
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
-        TIMER_PENDING.store(self.guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+        let may_reclaim = self.may_reclaim_memory() && !std::thread::panicking();
+        let mut ready_memory = Vec::new();
+        if let Some(guard) = self.guard.as_mut() {
+            if may_reclaim && let Some(t) = guard.as_ref() {
+                ready_memory = t.0.host.take_ready_memory();
+            }
+            TIMER_PENDING.store(guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+        }
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
         }
-        // The original mutex guard unlocks after this accounting, at the same scope boundary.
+        // Unlocks `TITLE` before the deferred memory goes (`XMemFree` never runs under it).
+        drop(self.guard.take());
+        #[cfg(test)]
+        HELD_HERE.with(|h| h.set(false));
+        drop(ready_memory);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread holds `TITLE` (others of the suite may, at any time).
+    static HELD_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn lock() -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
-    TitleGuard { guard, held, kind: Metric::HoldOther }
+    #[cfg(test)]
+    HELD_HERE.with(|h| h.set(true));
+    TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther }
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -367,6 +400,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             if t.names_wanted() {
                 named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+            }
+            if super::textures::switch::on(super::textures::switch::TABLE_TEXTURE_INDICES) {
+                t.keep_table_textures(segments(t).iter().map(|(l, _)| l));
             }
             if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
@@ -1017,6 +1053,26 @@ pub(crate) fn resource_released(res: This) {
         t.host.release_resource(res as usize);
         t.texture_released(res as usize);
     });
+}
+
+/// Hands a dropping host-memory allocation to the native host if any live or pending `own_buffer`
+/// wrap overlaps its range; otherwise drops it immediately on the caller's thread.
+///
+/// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
+/// the title's `XMemFree` hook).
+pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
+    if !super::host::has_live_own_wraps() {
+        drop(raw);
+        return;
+    }
+    let returned = {
+        let mut guard = lock().kind(Metric::HoldResource);
+        match guard.as_mut() {
+            Some(t) => t.0.host.defer_or_return_memory(raw),
+            None => Some(raw),
+        }
+    };
+    drop(returned);
 }
 
 /// A title texture object: its host texture is made, and filled from title memory when work is
@@ -3569,13 +3625,53 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 /// no mesh pipeline it is dropped for the reason `graphics` gives, and counted in the frame line's
 /// `mesh=` as before.
 
+/// `VICTORY_INDEXED_RECTS=1`: an indexed rectangle list drawn as strips is drawn, its corners
+/// gathered on the GPU (`DrawCall::IndexedRects`), not dropped. Off by default: no run has shown
+/// what it draws.
+fn indexed_rects() -> bool {
+    env_set!("VICTORY_INDEXED_RECTS")
+}
+
+/// How an indexed draw is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IndexedAs {
+    /// Not a rectangle list.
+    Indexed,
+    /// A rectangle list, its corners gathered by its indices.
+    Gather,
+    /// A rectangle list the host cannot draw.
+    Dropped,
+}
+
+/// How an indexed draw of a pipeline drawn as rectangle strips (`strip`) or of another, under
+/// topology `topology`, is drawn. `instances`: a direct draw's (an indirect record's are only
+/// known on the GPU, where any but one draws nothing). `ids`: its vertex program uses console
+/// vertex IDs: those are the indices, which the strips do not have. A rectangle list that is not
+/// strips computes its corners from its IDs. Both stay dropped. `on`: [`indexed_rects`].
+pub(super) fn indexed_as(strip: bool, topology: u32, instances: Option<u32>, ids: bool, on: bool) -> IndexedAs {
+    if !strip && topology != 17 {
+        IndexedAs::Indexed
+    } else if strip && on && !ids && instances.is_none_or(|n| n == 1) {
+        IndexedAs::Gather
+    } else {
+        IndexedAs::Dropped
+    }
+}
+
+/// [`indexed_as`] of list `l`, about to draw.
+fn list_indexed_as(l: &MetalList, strip: bool, instances: Option<u32>) -> IndexedAs {
+    let ids = l.list.graphics_args().1.is_none_or(|b| b.rect_vertex_ids);
+    indexed_as(strip, l.topology, instances, ids, indexed_rects())
+}
+
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
     with_list(this, |t, l| {
         let made = graphics(t, l, false);
         trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
         if let Some(rect) = made {
-            if rect || l.topology == 17 {
+            let how = list_indexed_as(l, rect, Some(instances));
+            if how == IndexedAs::Dropped {
                 // Indexed expansion also needs the other two indices, not just a vertex ID.
                 dropped("an indexed rectangle-list draw");
                 if pass_on() {
@@ -3584,7 +3680,11 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                 trace_drop(l);
                 return;
             }
-            match l.list.draw_indexed_instanced(indices, instances, first, base, first_instance) {
+            let drawn = match how {
+                IndexedAs::Gather => l.list.draw_indexed_rects(indices, first, base, None),
+                _ => l.list.draw_indexed_instanced(indices, instances, first, base, first_instance),
+            };
+            match drawn {
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
                     trace_present_draw(t, l);
@@ -3600,7 +3700,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
 /// address `records + i * stride`, each read on the GPU; with a count buffer at title address
 /// `count`, record `i` runs only if `i` is below the count, also read on the GPU (D3D12 runs
 /// min(count, max) records). False when the host cannot run it; the caller logs
-/// that. Indexed rectangle lists drop here.
+/// that. Indexed rectangle lists drop here unless [`indexed_as`] gathers them.
 pub(crate) fn execute_indirect(
     this: This,
     command: crate::signature::Command,
@@ -3712,8 +3812,9 @@ pub(crate) fn execute_indirect(
             RECORDED.fetch_add(u64::from(max), Ordering::Relaxed);
             let mut start = std::time::Instant::now();
             with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false)).1 {
-                // shortcut: an indexed rectangle list is not drawn, as directly.
-                Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed => {
+                // shortcut: an indexed rectangle list is drawn only with `VICTORY_INDEXED_RECTS`
+                // and as strips, as directly.
+                Some(rect) if command == Command::DrawIndexed && list_indexed_as(l, rect, None) == IndexedAs::Dropped => {
                     dropped("an indirect rectangle-list draw");
                     if pass_on() {
                         pass_note_op(l, &format!("DROPPED-indirect-rect-list n={max}"), None, None);
@@ -3726,11 +3827,13 @@ pub(crate) fn execute_indirect(
                     let _timed = Defer(|| note_indirect(max, start, found));
                     trace_flow_draw(t, l, "encoded", &format!("indirect max {max} records {records:#x} now {:?}", flow_words(records)));
                     let indexed = command == Command::DrawIndexed;
+                    let gather = rect && indexed;
                     // The snapshots are after one record's draw: each is then its own command.
                     if flow_snapping() {
                         for i in 0..max {
                             let r = match count {
                                 // As a direct one: four-vertex instances, the record rewritten on the GPU.
+                                _ if gather => l.list.draw_indexed_rects(0, 0, 0, Some((at(i), count.map(|c| (c, i))))),
                                 _ if rect => l.list.draw_rects_indirect(at(i), count.map(|c| (c, i))),
                                 Some(c) => l.list.draw_indirect_counted(at(i), indexed, c, i),
                                 None => l.list.draw_indirect(at(i), indexed),
@@ -3748,6 +3851,7 @@ pub(crate) fn execute_indirect(
                     }
                     let r = l.list.indirect_records(at(0), stride, max, count, |l, r, c| match c {
                         // As a direct one: four-vertex instances, the record rewritten on the GPU.
+                        _ if gather => l.draw_indexed_rects(0, 0, 0, Some((r, c))),
                         _ if rect => l.draw_rects_indirect(r, c),
                         Some((c, i)) => l.draw_indirect_counted(r, indexed, c, i),
                         None => l.draw_indirect(r, indexed),
@@ -4439,4 +4543,87 @@ mod flow_tests {
         assert_eq!(top_values([6u64, 0, 6, 30, 6, 0, 7].into_iter()), "6x3 0x2 7x1 1ex1");
         assert_eq!(top_values(std::iter::empty()), "");
     }
+}
+
+/// Deferred host-memory reclamation through `glue::release_memory` and `TitleGuard::drop` must
+/// keep `RawMemory` alive while a Metal command buffer is in flight, and drop it on a title
+/// thread strictly *outside* `TITLE` (so `XMemFree` hooks never deadlock on `TITLE`).
+#[cfg(test)]
+#[test]
+fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
+    use victory_backend::backend::ComputeBackend;
+    use std::sync::atomic::AtomicU8;
+
+    let Some((queue, gate, done)) = with_title(|t| {
+        (
+            t.host.backend.create_queue().unwrap(),
+            t.host.backend.create_fence(0).unwrap(),
+            t.host.backend.create_fence(0).unwrap(),
+        )
+    }) else {
+        return;
+    };
+
+    let drop_state = Arc::new(AtomicU8::new(0));
+    let dropped_by = Arc::new(Mutex::new(None));
+    let raw = {
+        let (state, by) = (drop_state.clone(), dropped_by.clone());
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || {
+            *by.lock().unwrap() = Some(std::thread::current().id());
+            state.store(if HELD_HERE.with(|h| h.get()) { 2 } else { 1 }, Ordering::Release);
+        })
+    };
+    let own_addr = raw.address();
+    const OWN_KEY: usize = 0x7100_BEEF;
+
+    with_title_kind(Metric::HoldResource, |t| {
+        t.host.register_own_buffer(OWN_KEY, own_addr, 65536);
+        let mut list = super::list::NativeList::default();
+        list.copy_buffer_region(own_addr + 64, own_addr, 16);
+        t.host
+            .execute(&queue, &[&list], &[(&gate, 1)], &[(&done, 1)])
+            .unwrap();
+        t.host.release_resource(OWN_KEY);
+    });
+
+    // `release_memory` sees the in-flight wrap and defers `raw` without dropping it.
+    release_memory(raw);
+    assert_eq!(drop_state.load(Ordering::Acquire), 0, "RawMemory must stay alive while Metal CB is in flight");
+
+    // Signal the gate fence and wait for completion under `HoldOther` (which never reclaims
+    // deferred memory) so we can verify that `HoldTimer` never drops `RawMemory` even once GPU
+    // work has finished.
+    with_title(|t| {
+        t.host.backend.signal(&gate, 1);
+        assert!(t.host.backend.wait(&done, 1, 10_000), "Metal CB did not finish");
+    });
+
+    // Wait briefly for Metal's GCD command-buffer deallocator to finish while polling under
+    // `HoldTimer`: a timer-kind lock must NEVER drop `RawMemory`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let mut timer_guard = lock().kind(Metric::HoldTimer);
+        let ready = timer_guard
+            .as_mut()
+            .is_some_and(|t| !super::host::has_live_own_wraps() || t.0.host.has_ready_memory_for_test());
+        drop(timer_guard);
+        // Another test's title-thread lock may reclaim it: not this thread, under this kind.
+        assert_ne!(*dropped_by.lock().unwrap(), Some(std::thread::current().id()), "HoldTimer must never drop deferred RawMemory");
+        if ready || drop_state.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // Now a title-thread lock (`HoldResource`) must reclaim and drop `raw` strictly after
+    // releasing `TITLE`.
+    while drop_state.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        drop(lock().kind(Metric::HoldResource));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(
+        drop_state.load(Ordering::Acquire),
+        1,
+        "RawMemory::drop must run on a title thread strictly after releasing TITLE (2 = ran under TITLE!)"
+    );
 }

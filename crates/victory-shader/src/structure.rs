@@ -32,6 +32,8 @@ use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 use crate::resource::lane_of;
 
+mod votes;
+
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Bool(u32);
@@ -49,6 +51,9 @@ pub enum Atom {
     Lane(Value),
     /// An SCC value, the same in every lane.
     Uniform(Value),
+    /// Some lane of the console wave is in the mask whose low dword this is: VCC or EXEC at a
+    /// branch that takes the whole wave one way ([`Structured::votes`]). The same in every lane.
+    Vote(Value),
     /// Some lane of the console wave satisfies the predicate.
     Any(Bool),
     /// A lane mask joined at a block entry, by its low dword's phi.
@@ -403,6 +408,30 @@ impl Bools {
         r
     }
 
+    /// `b` with every atom whose variable `keep` does not hold existentially quantified: the
+    /// values of the kept atoms for which some lane meets `b`.
+    fn exists(&mut self, b: Bool, keep: &[bool], memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let lo = self.exists(lo, keep, memo);
+        let hi = self.exists(hi, keep, memo);
+        let r = if keep.get(v as usize).copied().unwrap_or(false) {
+            self.mk(v, lo, hi)
+        } else {
+            self.or(lo, hi)
+        };
+        memo.insert(b, r);
+        r
+    }
+
     /// `b` with every variable in `values` (sorted by variable) replaced by
     /// its value. Nothing below a node testing a later variable than the
     /// last of them changes.
@@ -515,6 +544,8 @@ pub struct Structured {
     pub execs: Vec<Vec<Option<Bool>>>,
     /// Made by [`lockstep`]: the lowering runs the console wave's one PC in every lane.
     pub lockstep: bool,
+    /// The blocks whose branch on a mask takes the console wave whole (see `votes.rs`).
+    pub votes: Vec<usize>,
 }
 
 impl Structured {
@@ -589,6 +620,13 @@ fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool)
     structure_with(program, helpers, console, lockstep, false)
 }
 
+/// [`structure`] with each branch on a lane mask the lane's own (see `votes.rs`).
+pub fn per_lane(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    l.no_votes = true;
+    structure_lanes(l, true)
+}
+
 fn structure_with(
     program: &Program,
     helpers: bool,
@@ -600,6 +638,10 @@ fn structure_with(
     l.console = console;
     l.lockstep = lockstep;
     l.limited = limited;
+    structure_lanes(l, helpers)
+}
+
+fn structure_lanes(mut l: Lanes, helpers: bool) -> Result<Structured, ShaderError> {
     if !helpers {
         l.kills.clear();
     }
@@ -611,7 +653,11 @@ fn structure_with(
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         if wrong.is_empty() {
-            return l.finish(&execs, kill_lanes, &cond);
+            let votes = if l.console || l.lockstep || l.no_votes { Vec::new() } else { l.votes(&cond, &execs) };
+            if votes.is_empty() {
+                return l.finish(&execs, kill_lanes, &cond);
+            }
+            l.wide.extend(votes);
         }
         l.unresolved.extend(wrong);
         l.reset();
@@ -699,6 +745,12 @@ struct Lanes<'a> {
     kills: HashSet<(usize, usize)>,
     /// [`lockstep`]: SCC of a mask operation is a wave-wide test, not the lane's bit.
     lockstep: bool,
+    /// No branch is made a test of the whole mask ([`per_lane`]).
+    no_votes: bool,
+    /// Blocks whose branch on a lane mask tests the console wave's whole mask (`votes.rs`).
+    wide: Set<usize>,
+    /// Blocks ending in a discard's "no lane is left" exit, which no lane takes.
+    forced: Set<usize>,
 }
 
 /// SCC value `scc` in block `at`, where the program shows it: SCC that a
@@ -826,6 +878,9 @@ impl<'a> Lanes<'a> {
             restored_const: Map::default(),
             kills: HashSet::new(),
             lockstep: false,
+            no_votes: votes::off(),
+            wide: Set::default(),
+            forced: Set::default(),
         };
         for block in blocks.iter().filter(|_| !literal) {
             if let Exit::Branch { taken, not_taken } = block.exit
@@ -1051,7 +1106,7 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let mut w = self.raw_when(last);
+                let mut w = self.raw_when(b, last);
                 // A discard's "no lane is left" exit: no lane takes it (the
                 // live mask keeps every lane, see `kills`).
                 if let Some(d) = self.discard_def(last)
@@ -1060,8 +1115,10 @@ impl<'a> Lanes<'a> {
                 {
                     if self.kill_exit(taken, live) {
                         w = Bool::FALSE;
+                        self.forced.insert(b);
                     } else if self.kill_exit(not_taken, live) {
                         w = Bool::TRUE;
+                        self.forced.insert(b);
                     }
                 }
                 self.when[b] = Some(w);
@@ -1421,6 +1478,7 @@ impl<'a> Lanes<'a> {
             guards,
             reach: cond.to_vec(),
             lockstep: self.lockstep,
+            votes: self.wide.into_iter().collect(),
         })
     }
 
@@ -2593,7 +2651,21 @@ impl<'a> Lanes<'a> {
     }
 
     /// The closing branch before simplification by its block's reach.
-    fn raw_when(&mut self, inst: &Inst) -> Bool {
+    fn raw_when(&mut self, b: usize, inst: &Inst) -> Bool {
+        let wide = self.wide.contains(&b);
+        let reg = match inst.name() {
+            n if n.starts_with("s_cbranch_exec") => Some(EXEC),
+            n if n.starts_with("s_cbranch_vcc") => Some(VCC),
+            _ => None,
+        };
+        if wide
+            && let Some(reg) = reg
+            && let Some((lo, hi)) = self.key(|r| inst.read(r), reg)
+        {
+            let born = self.born(lo).max(self.born(hi));
+            let any = self.b.atom(Atom::Vote(lo), born);
+            return if inst.name().ends_with("nz") { any } else { self.b.not(any) };
+        }
         let exec = self.exec(inst);
         match inst.name() {
             n @ ("s_cbranch_execz" | "s_cbranch_execnz") => {
@@ -2622,7 +2694,7 @@ impl<'a> Lanes<'a> {
                     return Bool::FALSE;
                 };
                 let set = match self.scc_votes.get(&scc).or(self.scc_lane.get(&scc)) {
-                    Some(&m) if !self.lockstep => m,
+                    Some(&m) if !self.lockstep && !wide => m,
                     _ => {
                         let born = self.born(scc);
                         self.b.atom(Atom::Uniform(scc), born)
@@ -3432,7 +3504,7 @@ mod tests {
             ],
             true,
         );
-        let s = structure(&p).unwrap();
+        let s = per_lane(&p).unwrap();
         assert!(!has_any_opaque(&s));
         let LaneExit::Branch { when, .. } = s.exits[0] else {
             panic!("{:?}", s.exits);
@@ -3443,6 +3515,15 @@ mod tests {
             s.bools.node(when),
             Some((Atom::Lane(cmp), Bool::FALSE, Bool::TRUE))
         );
+        // What is translated: the lanes may disagree, and the wave takes the branch by SCC whole.
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        let LaneExit::Branch { when, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        let scc = p.blocks[0].insts[3].write(Reg::Scc).unwrap();
+        assert_eq!(s.votes, [0]);
+        assert_eq!(s.bools.node(when), Some((Atom::Uniform(scc), Bool::TRUE, Bool::FALSE)));
 
         // Split s_cselect_b32 with matching SCC.
         let p = build(

@@ -73,6 +73,8 @@ pub(super) fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         root_srv_bytes,
         heap_index_sources,
         half_views,
+        rect_vertex_ids,
+        memory_misses,
     } = s;
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
@@ -122,7 +124,9 @@ pub(super) fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(*rect_vertex_ids) << 6
+            | u32::from(*memory_misses) << 7,
     );
     word(&mut out, splits.len() as u32);
     for &(a, b) in splits {
@@ -390,5 +394,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
+        rect_vertex_ids: memory & 64 != 0,
+        memory_misses: memory & 128 != 0,
     }))
 }

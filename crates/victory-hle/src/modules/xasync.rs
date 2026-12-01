@@ -103,11 +103,9 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => task.run(false),
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
+                while let Some(task) = next(&worker, 1000, || {}) {
+                    if let Some(task) = task {
+                        task.run(false);
                     }
                 }
             });
@@ -144,6 +142,24 @@ impl Port {
         };
         tasks.pop_front()
     }
+}
+
+/// What a serialized port's worker does next: run a task, look again (`Some(None)`), or end. It
+/// ends only if, with every queue using the port closed, nothing is left: a task queued between
+/// the wait's end and the last close is still found (nothing can be queued after it). `idle` runs
+/// where that can happen (tests).
+fn next(worker: &Arc<Port>, timeout_ms: u32, idle: impl FnOnce()) -> Option<Option<Task>> {
+    let task = worker.take(timeout_ms, || false);
+    if task.is_some() {
+        return Some(task);
+    }
+    idle();
+    if Arc::strong_count(worker) > 1 {
+        return Some(None);
+    }
+    // The count is read relaxed: what the closing thread queued before it is seen from here.
+    std::sync::atomic::fence(Ordering::Acquire);
+    worker.take(0, || false).map(Some)
 }
 
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
@@ -1159,6 +1175,23 @@ mod tests {
             if canceled { 100 } else { context as u32 },
             Ordering::SeqCst,
         );
+    }
+
+    /// A task queued just before a serialized queue's last handle closes, after its worker's wait
+    /// ended: the worker runs it rather than ending.
+    #[test]
+    fn a_serialized_worker_runs_what_was_queued_before_the_last_close() {
+        let port = || Arc::new(Port { mode: Mode::Serialized, tasks: Mutex::default(), ready: Condvar::new() });
+        let (worker, open) = (port(), port());
+        let queue = worker.clone();
+        let step = next(&worker, 0, || {
+            queue.submit(Task::new(std::ptr::null_mut(), count));
+            drop(queue);
+        });
+        assert!(matches!(step, Some(Some(_))), "the task was lost");
+        assert!(next(&worker, 0, || {}).is_none(), "closed and empty: it ends");
+        let _queue = open.clone();
+        assert!(matches!(next(&open, 0, || {}), Some(None)), "still open: it looks again");
     }
 
     #[test]

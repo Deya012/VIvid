@@ -173,6 +173,138 @@ const PS_HEAP: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// A pixel shader that loads a texture's heap index from the raw buffer at entry 86 of table 1, at
+/// the byte offset of root constant 0 plus 24, and writes that texture's texel (0, 0).
+pub(super) fn table_index_ps() -> HostShader {
+    let mut code = vec![
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0303, 0xFA00_0AC0, // s_load_dwordx4 s[12:15], s[6:7], 2752
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x870A_C404, // s_and_b32 s10, s4, -4
+        0xF420_0406, 0x1400_0018, // s_buffer_load_dword s16, s[12:15], s10 offset:24
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8F10_8510, // s_lshl_b32 s16, s16, 5
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0101, 0x2000_0000, // s_load_dwordx8 s[4:11], s[2:3], s16
+    ];
+    code.extend_from_slice(&PS_HEAP[3..]);
+    use victory_shader::native::{NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    let param = |root, user_data, slot| RootParam {
+        root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
+    };
+    let program = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            param(RootType::ResourceHeap, 2, 252),
+            param(RootType::Constants, 4, 0),
+            param(RootType::Table, 6, 1),
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 688,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 6, slot: 1,
+        }],
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    use victory_shader::{Container, emit, io, ir, resource, structure};
+    let mut metadata = [0; 0x10];
+    metadata[12] = 0x40;
+    let data = emit::graphics::container(HwStage::Ps, &program.code, &metadata).unwrap();
+    let container = Container::parse(&data).unwrap();
+    let ir = ir::build(&program.code, program.wave64, program.vgprs).unwrap();
+    let structured = structure::structure(&ir).unwrap();
+    let resources = resource::track(&ir, &program.layout, program.stage, Some(&structured)).unwrap();
+    let raised = io::raise(&ir, &program).unwrap();
+    emit::emit_with(&container, &program, &ir, &structured, &raised, &resources, shaders::options()).unwrap()
+}
+
+/// Follow the image handle back through the translated raw load to the exact draw constant.
+#[test]
+fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
+    use crate::native::list::{Binding, StageTextureIndex};
+    assert_eq!(
+        Binding::of(&table_index_ps()).texture_indices,
+        [StageTextureIndex { table: 1, entry: 86, constants: 0, dword: 0, mask: !3, byte_offset: 24 }],
+    );
+}
+
+/// The same draw run on the GPU: the texture the buffer names is a placed copy given up as covered
+/// (its entry null). Submitted without the switch it draws black; with it, the texture's texels.
+#[test]
+fn a_draw_sees_the_covered_texture_its_table_buffer_names() {
+    use super::super::textures::switch;
+    let Some((mut t, pool)) = super::texture_tests::budget_title() else { return };
+    let (vs, ps) = (translate(HwStage::Vs, COVER), table_index_ps());
+    let key = super::texture_tests::budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let info = t.info_of(key).unwrap().clone();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, victory_formats::texture::Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    let records = vec![0u32; 8 * 128];
+    let at = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 128).unwrap();
+    assert_eq!(super::texture_tests::placed_srv(pool.va(0), &words, at + 100 * 32), key);
+    assert!(t.host.mirror(at + 100 * 32).unwrap());
+    // Table entry 86: a 4096-byte raw buffer (past what a scan of small buffers reads); the word
+    // at 0x800 + 24 names entry 100. Constant 0x801: its low bits are masked off.
+    let mut bytes = vec![0u8; 4096];
+    bytes[0x818..0x81c].copy_from_slice(&100u32.to_le_bytes());
+    pool.write(0x10000, &bytes);
+    let buffer = at as usize ^ 0x5577;
+    t.host.register_buffer(buffer, pool.va(0x10000), 4096);
+    crate::descriptor::record(at + 86 * 32, crate::descriptor::View::Shader(buffer, None));
+    assert!(t.host.mirror(at + 86 * 32).unwrap());
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "table index") else {
+        panic!("{:?}", t.shaders);
+    };
+    let draw = |t: &mut Title<Metal>, n: usize| -> [u8; 4] {
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_root_constants(0, &[0x801]);
+        list.set_graphics_root_table(1, &heap, 0);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding.clone());
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        let (queue, fence) = (7000 + n, 7100 + n);
+        t.ensure_queue(queue).unwrap();
+        t.submit(queue, vec![(list, vec![])]);
+        t.signal_queue(queue, fence, 0, 1);
+        let start = std::time::Instant::now();
+        while !t.try_wait(fence, 0, 1) {
+            assert!(start.elapsed().as_secs() < 10, "the draw did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut p = [0; 8 * 8 * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut p, 8 * 4, 0);
+        p[..4].try_into().unwrap()
+    };
+    // Shown: the texture's texels either way.
+    assert_eq!(draw(&mut t, 0), [0x44; 4], "the shader reads the texture the buffer names");
+    // Given up as covered-clear does: entries null, the description pending.
+    t.host.cover_texture(key);
+    t.texture_released(key);
+    t.pending.insert(key, info);
+    assert_eq!(heap.shows_at(100), None);
+    {
+        let _off = switch::force_off(switch::TABLE_TEXTURE_INDICES);
+        assert_eq!(draw(&mut t, 1), [0; 4], "without it: nothing brings the texture back");
+        assert_eq!(heap.shows_at(100), None);
+    }
+    let _on = switch::force(switch::TABLE_TEXTURE_INDICES);
+    assert_eq!(draw(&mut t, 2), [0x44; 4], "made again and uploaded before its draw");
+    assert!(t.heap_read_lately(key), "and kept while such draws name it");
+    crate::native::glue::resource_released(res);
+    crate::descriptor::forget(buffer);
+    drop(records);
+}
+
 /// A pixel shader indexing the heap itself is not refused, and reads the entry it names.
 #[test]
 fn a_pixel_shader_loads_a_texture_by_heap_index() {
@@ -250,6 +382,107 @@ fn a_draw_with_no_render_target_runs_and_writes_through_its_unordered_view() {
     assert_eq!(texel(&t), [255; 4], "the pixel shader ran and stored through its view");
     assert_eq!(t.host.no_targets(), dropped, "neither draw was dropped by the host");
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+/// A pixel shader that ORs 16 into texel (1, 1, 5) of the 3D R32_UINT image at heap entry 2
+/// (byte 0x40 from the heap base in s2) and exports no colour (after BareMetalVI 9258ab3a4).
+const PS_ATOMIC_3D: &[u32] = &[
+    0xBE83_0380, // s_mov_b32 s3, 0
+    0xF40C_0101, 0xFA00_0040, // s_load_dwordx8 s[4:11], s[2:3], 0x40
+    0x7E00_0281, // v_mov_b32 v0, 1
+    0x7E02_0281, // v_mov_b32 v1, 1
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7E08_0290, // v_mov_b32 v4, 16
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF064_1110, 0x0001_0400, // image_atomic_or v4, v[0:2], s[4:11] dmask:0x1 dim:3D unorm
+    0xF800_1890, 0x0000_0000, // exp null, off, off, off, off done vm
+    0xBF81_0000, // s_endpgm
+];
+
+/// A pixel shader that takes the 64-bit unsigned maximum of `7 | 9 << 32` and texel (3, 2) of the
+/// 2D R32G32_UINT image at heap entry 2 (`image_atomic_umax` of two dwords), no colour export.
+const PS_ATOMIC_64: &[u32] = &[
+    0xBE83_0380, // s_mov_b32 s3, 0
+    0xF40C_0101, 0xFA00_0040, // s_load_dwordx8 s[4:11], s[2:3], 0x40
+    0x7E00_0283, // v_mov_b32 v0, 3
+    0x7E02_0282, // v_mov_b32 v1, 2
+    0x7E08_0287, // v_mov_b32 v4, 7
+    0x7E0A_0289, // v_mov_b32 v5, 9
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF05C_1308, 0x0001_0400, // image_atomic_umax v[4:5], v[0:1], s[4:11] dmask:0x3 dim:2D unorm
+    0xF800_1890, 0x0000_0000, // exp null, off, off, off, off done vm
+    0xBF81_0000, // s_endpgm
+];
+
+/// Draws `ps` with no render target over a `w` x `h` (x `d`) texture of `format` holding `fill`,
+/// an unordered view of it in entry 2 (`uav`), and returns the texture's dwords after.
+fn atomic_draw(ps: &[u32], (w, h, d): (usize, usize, usize), format: Format, uav: [u32; 10], fill: &[u32]) -> Option<Vec<u32>> {
+    let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, ps));
+    let mut t = title()?;
+    let heap = Heap::new(&t);
+    let texel = fill.len() * 4 / (w * h * d);
+    let mut desc = TextureDesc::d2(format, w, h);
+    if d > 1 {
+        desc.dim = TexDim::D3;
+        desc.depth_or_layers = d;
+    }
+    desc.unordered_access = true;
+    let texture = t.host.texture(&desc).unwrap();
+    let bytes: Vec<u8> = fill.iter().flat_map(|v| v.to_le_bytes()).collect();
+    t.host.backend.upload_texture(&texture, 0, 0, &bytes, w * texel, w * h * texel);
+    let key = 0x4EA9_0002;
+    t.host.register_texture(key, &texture);
+    let slot = heap._records.as_ptr() as u64 + 64;
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    let state = Graphics::guess_base().for_draw(vec![], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "no target") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut list = NativeList::default();
+    list.set_render_targets(&[], None);
+    list.set_viewport(Some(Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }));
+    list.set_heaps(Some(&heap.heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let mut out = vec![0u8; bytes.len()];
+    t.host.backend.read_texture(&texture, 0, 0, &mut out, w * texel, w * h * texel);
+    Some(out.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+/// The lighting's light-volume draws OR each light's bit into a 3D R32_UINT cluster grid. The bit
+/// lands in the texel and slice the shader names and nowhere else (BareMetalVI 9258ab3a4 found
+/// that without Metal's `ShaderAtomic` usage the OR lands in slice 0).
+#[test]
+fn a_draw_ors_into_a_3d_unordered_view() {
+    let (w, h, d) = (27usize, 15usize, 192usize);
+    // DXGI_FORMAT_R32_UINT, D3D12_UAV_DIMENSION_TEXTURE3D, mip 0, first W slice 0, all of them.
+    let uav = [42u32, 8, 0, 0, u32::MAX, 0, 0, 0, 0, 0];
+    let Some(texels) = atomic_draw(PS_ATOMIC_3D, (w, h, d), Format::R32Uint, uav, &vec![0; w * h * d]) else { return };
+    let set: Vec<(usize, u32)> = texels.iter().copied().enumerate().filter(|&(_, v)| v != 0).collect();
+    assert_eq!(set, [((5 * h + 1) * w + 1, 16)], "only texel (1, 1, 5) holds the bit");
+}
+
+/// The title's hair strands (compute 603fc8be4bf3c3ca) and alpha prepasses keep the larger of two
+/// 64-bit keys in an R32G32_UINT texture (`image_atomic_umax` of two dwords): a smaller key in the
+/// texel is replaced, a larger one stays, and no other texel changes.
+#[test]
+fn a_draw_takes_the_64_bit_maximum_in_an_unordered_view() {
+    let (w, h) = (16usize, 8usize);
+    // DXGI_FORMAT_R32G32_UINT, D3D12_UAV_DIMENSION_TEXTURE2D, mip 0.
+    let uav = [17u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    let at = (2 * w + 3) * 2;
+    for (before, after) in [([0, 0], [7, 9]), ([100, 8], [7, 9]), ([0, 10], [0, 10])] {
+        let mut fill = vec![0u32; w * h * 2];
+        fill[at..at + 2].copy_from_slice(&before);
+        let mut want = fill.clone();
+        want[at..at + 2].copy_from_slice(&after);
+        let Some(texels) = atomic_draw(PS_ATOMIC_64, (w, h, 1), Format::Rg32Uint, uav, &fill) else { return };
+        assert_eq!(texels, want, "{before:?}");
+    }
 }
 
 #[test]
@@ -2899,3 +3132,92 @@ fn per_encoder_residency_10k_textures_benchmark() {
     );
     drop((records, f));
 }
+
+/// An `own_buffer` released while a Metal command buffer reading it (both via a heap descriptor
+/// and via direct buffer copy) is still in flight on the GPU:
+/// 1. `release_resource` clears the heap entry immediately (`cleared() == 1`).
+/// 2. `defer_or_return_memory` keeps the backing pages mapped while the command buffer waits on
+///    its gate fence (`!freed`).
+/// 3. Once the gate fence is signalled, the GPU reads the exact magic words without faulting, and
+///    `take_ready_memory` returns the `RawMemory` to be freed on the host thread after Metal's
+///    no-copy deallocator fires (`freed`).
+#[test]
+fn own_buffer_released_while_metal_cb_is_in_flight_stays_mapped_and_clears_heap() {
+    use victory_backend::backend::ComputeBackend;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    let Some(t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    f.put(0x2_1000, &[0u32; 4]);
+
+    let freed = Arc::new(AtomicBool::new(false));
+    let raw = {
+        let flag = freed.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || {
+            flag.store(true, Ordering::Release);
+        })
+    };
+    let magic = [0xDEAD_BEEFu32, 0xCAFE_BABE, 0x1357_9BDF, 0x2468_ACE0];
+    // SAFETY: `raw` is a live 64 KiB page-aligned zeroed allocation; GPU work has not started.
+    unsafe {
+        std::ptr::copy_nonoverlapping(magic.as_ptr(), raw.as_ptr().cast::<u32>(), magic.len());
+    }
+    let own_addr = raw.address();
+    const OWN_KEY: usize = 0x7000_BEEF;
+    t.host.register_own_buffer(OWN_KEY, own_addr, 65536);
+
+    // Mirror the own_buffer into a descriptor heap slot as well, so both heap residency and
+    // direct command-buffer retention are exercised on real Metal hardware.
+    let records = vec![0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    crate::descriptor::record(start, crate::descriptor::View::Constant(own_addr, 64));
+    assert!(t.host.mirror(start).unwrap());
+
+    let queue = t.host.backend.create_queue().unwrap();
+    let gate = t.host.backend.create_fence(0).unwrap();
+    let done = t.host.backend.create_fence(0).unwrap();
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.copy_buffer_region(super::addr_tests::VA_A + 0x1000, own_addr, 16);
+    t.host
+        .execute(&queue, &[&list], &[(&gate, 1)], &[(&done, 1)])
+        .unwrap();
+
+    // Release the own_buffer and hand its backing RawMemory over while the Metal CB is blocked on `gate`.
+    t.host.release_resource(OWN_KEY);
+    assert_eq!(t.host.cleared(), 1, "own_buffer heap entry must clear on resource release");
+    assert!(
+        t.host.defer_or_return_memory(raw).is_none(),
+        "backing memory must be deferred while the Metal command buffer is in flight"
+    );
+    assert!(t.host.take_ready_memory().is_empty());
+    assert!(!freed.load(Ordering::Acquire), "pages must stay mapped while GPU work is in flight");
+
+    // Let the in-flight Metal CB run and wait for completion.
+    t.host.backend.signal(&gate, 1);
+    assert!(t.host.backend.wait(&done, 1, 10_000), "Metal command buffer did not finish");
+    assert_eq!(
+        f.get(0x2_1000, 4),
+        magic,
+        "GPU copy from deferred own_buffer must read the exact bytes without faulting"
+    );
+
+    // Metal tears down the finished command buffer asynchronously on GCD; poll briefly for its
+    // no-copy deallocator block to flip `released` and let `take_ready_memory` reclaim `raw`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reclaimed = Vec::new();
+    while std::time::Instant::now() < deadline {
+        reclaimed = t.host.take_ready_memory();
+        if !reclaimed.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(reclaimed.len(), 1, "deferred RawMemory must become ready after Metal releases the buffer");
+    drop(reclaimed);
+    assert!(freed.load(Ordering::Acquire), "RawMemory::drop must run once reclaimed");
+    drop(records);
+}
+

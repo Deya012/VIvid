@@ -159,7 +159,7 @@
 //!   a copy holding each such address.
 //!   With [`Options::zero_copy_memory`] (the native Metal host, whose views are of the title's own
 //!   memory) nothing is marked: no `u0` ([`HostShader::memory_writes`] is false), no atomics, and
-//!   a miss is the null view, unrecorded.
+//!   a miss is the null view, unrecorded, unless [`Options::memory_misses`] marks it ([`MISS_BITS`]).
 //! * **View addresses** ([`HostShader::view_addresses`]): a buffer
 //!   descriptor's dwords 0-1 read as numbers (the BVH SRV's base address)
 //!   and an image descriptor's dwords 1-3 read only for sizes come from the
@@ -322,6 +322,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod wave;
+pub(crate) use wave::section_ranges;
 #[cfg(test)]
 mod wave32_tests;
 #[cfg(test)]
@@ -426,6 +427,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_THREAD_TICKET",
     "VICTORY_CAP_BARRIERS",
     "VICTORY_NO_HALVES_FALLBACK",
+    "VICTORY_NO_WAVE_VOTES",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -531,7 +533,25 @@ pub struct HostShader {
     /// descriptor picked at run time keeps the float path (its slot, and so
     /// its format, is known only then).
     pub half_views: Vec<(u8, u32)>,
+    /// A rectangle-list vertex program ([`Options::rect_list`]) that uses console vertex IDs,
+    /// which it derives from the strip's instance: right for a list drawn in order, not for one
+    /// drawn through an index buffer (there the ID is the index).
+    pub rect_vertex_ids: bool,
+    /// Whether the host binds the bitmap of missed pages `u0` in [`MEMORY_SPACE`]
+    /// ([`Options::memory_misses`]).
+    pub memory_misses: bool,
 }
+
+/// Bits of the bitmap of missed pages ([`Options::memory_misses`]): bit `address >> 16` for a read
+/// or [`MISS_WRITES`] more for a write or atomic, of a 40-bit address; then [`MISS_HIGH`] (reads)
+/// and the next (writes) for any address past 40 bits. Unlike the marks of the copying hosts, bits
+/// name title addresses, so they hold across page tables. An access counts by its first byte's
+/// page alone: one that only reaches into a missing page is not counted.
+pub const MISS_WRITES: u32 = 1 << 24;
+/// See [`MISS_WRITES`].
+pub const MISS_HIGH: u32 = 2 * MISS_WRITES;
+/// The bitmap's bits, in whole 16 bytes.
+pub const MISS_BITS: u32 = MISS_HIGH + 128;
 
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
@@ -702,6 +722,11 @@ pub struct Options {
     /// pages it writes. Memory no view holds reads 0 and its writes are dropped, unrecorded,
     /// if the host's null view is bounds-checked. Off for D3D12.
     pub zero_copy_memory: bool,
+    /// With [`Self::zero_copy_memory`]: an access at a computed address that finds the null view
+    /// sets its 64 KiB page's bit in the root UAV `u0` of [`MEMORY_SPACE`]
+    /// ([`HostShader::memory_misses`], [`MISS_BITS`]). A diagnostic, off by default: the
+    /// translation is the same as without it unless it is on.
+    pub memory_misses: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console
@@ -792,28 +817,6 @@ impl MeshOutputs {
     /// [`metal_mesh_output_bytes`] to account for alignment in emitted DXIL.
     pub fn bytes(&self) -> u32 {
         4 * (self.vertex_components * self.vertices + self.primitive_components * self.primitives)
-    }
-
-    /// The outputs of a mesh shader being lowered: its declared counts and
-    /// the components of the signature elements that have a register.
-    pub(crate) fn of(
-        outputs: &[container::SigElement],
-        prims: &[container::SigElement],
-        vertices: u32,
-        primitives: u32,
-    ) -> Self {
-        let components = |els: &[container::SigElement]| {
-            els.iter()
-                .filter(|e| e.row.is_some())
-                .map(|e| u32::from(e.cols))
-                .sum()
-        };
-        MeshOutputs {
-            vertices,
-            primitives,
-            vertex_components: components(outputs),
-            primitive_components: components(prims),
-        }
     }
 }
 
@@ -1032,6 +1035,7 @@ fn link(mesh: &[u8], pixel: Option<&[u8]>, options: Options)
 
 /// The mesh program of `ms_in` linked to the pixel program of `ps_in` (`None`: depth only),
 /// refused where the linked mesh outputs still exceed [`METAL_MESH_OUTPUT_BYTES`].
+#[cfg(test)]
 fn link_prepared(
     ms_in: &EmitInput<'_>,
     ps_in: Option<&EmitInput<'_>>,
@@ -1439,6 +1443,7 @@ fn emit_fast(
         narrow_waves: options.narrow_waves,
         wave32_host: options.wave32_host,
         zero_copy_memory: options.zero_copy_memory,
+        memory_misses: options.memory_misses,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
@@ -1527,6 +1532,8 @@ fn emit_fast(
         splits: l.splits,
         table_entries: l.table_entries,
         half_views: l.half_views,
+        rect_vertex_ids: l.rect_vertex_ids,
+        memory_misses: l.memory_misses,
     })
 }
 
@@ -2376,6 +2383,8 @@ mod tests {
             heap_index_sources: Vec::new(),
             view_marks: false,
             half_views: Vec::new(),
+            rect_vertex_ids: false,
+            memory_misses: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2398,6 +2407,8 @@ mod tests {
                 heap_index_sources: Vec::new(),
                 view_marks: false,
                 half_views: Vec::new(),
+                rect_vertex_ids: false,
+                memory_misses: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);

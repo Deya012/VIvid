@@ -474,7 +474,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -509,7 +509,7 @@ pub(crate) enum View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewIndex,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
@@ -522,12 +522,82 @@ struct Views {
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: ViewIndex::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     touched: Vec::new(),
     swept: Vec::new(),
 });
+
+type Hashed<V> = std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<std::hash::DefaultHasher>>;
+
+/// The entry of each view in use, by the view's hash: the view itself is in [`Views::list`] only. A
+/// map keyed by the view kept a second copy of each (128 bytes and the tree's slack, ~1.4 million
+/// in a world run). In shards, so that no growth holds the table's lock for the whole map.
+#[derive(Debug, PartialEq)]
+struct ViewIndex {
+    shards: [Hashed<u32>; VIEW_SHARDS],
+    /// Views whose hash another view in use already has.
+    clash: Vec<u32>,
+}
+
+const VIEW_SHARDS: usize = 64;
+
+impl Default for ViewIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewIndex {
+    const fn new() -> Self {
+        ViewIndex { shards: [const { Hashed::with_hasher(std::hash::BuildHasherDefault::new()) }; VIEW_SHARDS], clash: Vec::new() }
+    }
+
+    fn hash(view: &View) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        view.hash(&mut h);
+        h.finish()
+    }
+
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.len()).sum::<usize>() + self.clash.len()
+    }
+
+    /// `hash`: of `view`.
+    fn find(&self, list: &[(View, u32)], hash: u64, view: &View) -> Option<u32> {
+        let same = |i: &u32| list[*i as usize].0 == *view;
+        self.shards[hash as usize % VIEW_SHARDS]
+            .get(&hash)
+            .filter(|i| same(i))
+            .or_else(|| self.clash.iter().find(|i| same(i)))
+            .copied()
+    }
+
+    #[cfg(test)]
+    fn get(&self, list: &[(View, u32)], view: &View) -> Option<u32> {
+        self.find(list, Self::hash(view), view)
+    }
+
+    /// Entry `i`, whose view no entry of the index has.
+    fn insert(&mut self, hash: u64, i: u32) {
+        match self.shards[hash as usize % VIEW_SHARDS].entry(hash) {
+            std::collections::hash_map::Entry::Vacant(e) => _ = e.insert(i),
+            std::collections::hash_map::Entry::Occupied(_) => self.clash.push(i),
+        }
+    }
+
+    /// Entry `i`, whose view hashes to `hash`.
+    fn remove(&mut self, hash: u64, i: u32) {
+        let shard = &mut self.shards[hash as usize % VIEW_SHARDS];
+        if shard.get(&hash) == Some(&i) {
+            shard.remove(&hash);
+        } else {
+            self.clash.retain(|&c| c != i);
+        }
+    }
+}
 
 /// Seconds since the first view was recorded.
 fn seconds() -> u32 {
@@ -540,11 +610,11 @@ fn seconds() -> u32 {
 #[cfg(target_os = "macos")]
 static VIEW_HEAPS: std::sync::RwLock<Vec<(u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 /// The sweep runs once the table holds this many live entries: a run that never gets there
 /// keeps every view, as before.
 const SWEEP_FROM: usize = 1 << 19;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 /// A view recorded this recently is kept even if no heap names it: it may be on its way from
 /// the title's own memory into a heap.
 const SWEEP_AFTER: u32 = 60;
@@ -591,11 +661,14 @@ fn sweep_range(views: &mut Views, named: &[bool], before: u32, range: std::ops::
             continue;
         }
         let (view, generation) = &views.list[i];
-        if !matches!(view, View::Constant(..) | View::Placed(..)) || views.index.get(view) != Some(&(i as u32)) {
+        if !matches!(view, View::Constant(..) | View::Placed(..)) {
             continue;
         }
-        let (view, generation) = (view.clone(), *generation);
-        views.index.remove(&view);
+        let (hash, generation) = (ViewIndex::hash(view), *generation);
+        if views.index.find(&views.list, hash, view) != Some(i as u32) {
+            continue;
+        }
+        views.index.remove(hash, i as u32);
         views.list[i].1 = generation.wrapping_add(1).max(1);
         if views.swept.len() <= i {
             views.swept.resize(i + 1, 0);
@@ -607,14 +680,60 @@ fn sweep_range(views: &mut Views, named: &[bool], before: u32, range: std::ops::
     freed
 }
 
+/// `VICTORY_VIEWS_AGE` (seconds, off unless set): views are freed this long after they were last
+/// recorded or seen named by a heap, instead of [`SWEEP_AFTER`] after they were last recorded.
+/// Not below two sweeps, not above [`SWEEP_AFTER`].
+#[cfg(any(target_os = "macos", test))]
+fn sweep_age(value: Option<&str>) -> Option<u32> {
+    Some(value?.trim().parse::<u32>().ok().filter(|&n| n > 0)?.clamp(20, SWEEP_AFTER))
+}
+
+/// Frames a view stays after it was last recorded or seen named, however long they took: a
+/// record on its way into a heap through a slow stretch (5 s a frame seen) is not freed.
+#[cfg(any(target_os = "macos", test))]
+const SWEEP_FRAMES: u64 = 8;
+
+/// The scans of the heaps before this one, under [`sweep_age`]: second and frame each began at.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Scans(std::collections::VecDeque<(u32, u64)>);
+
+#[cfg(any(target_os = "macos", test))]
+impl Scans {
+    /// The scan beginning at `now` in frame `frame`: views last recorded or seen named before the
+    /// second returned may be freed. That second is at least `age` seconds ago and no later than a
+    /// scan [`SWEEP_FRAMES`] frames ago, so no later than the scan before this one: a record moved
+    /// between two heaps while this scan read them may be missed by it. 0 (none) without such a scan.
+    fn begin(&mut self, now: u32, frame: u64, age: u32) -> u32 {
+        let old = self.0.iter().rposition(|s| s.1 + SWEEP_FRAMES <= frame);
+        // Older scans are not needed again: frames only go on.
+        self.0.drain(..old.unwrap_or(0));
+        let frames = old.map_or(0, |_| self.0[0].0);
+        self.0.push_back((now, frame));
+        now.saturating_sub(age).min(frames)
+    }
+}
+
+/// The entries of `range` a heap names (`named`) were in use at `now`.
+#[cfg(any(target_os = "macos", test))]
+fn stamp_named(views: &mut Views, named: &[bool], now: u32, range: std::ops::Range<usize>) {
+    for (touched, _) in views.touched.iter_mut().zip(named).take(range.end).skip(range.start).filter(|(_, n)| **n) {
+        *touched = (*touched).max(now);
+    }
+}
+
 /// The entries the view heaps' descriptors name now (by tag and index; the generation is left
-/// to the descriptor's reader), for `len` entries.
+/// to the descriptor's reader), for `len` entries. `checked`: `None` if a heap's memory cannot be
+/// read now, for a sweep to free nothing.
 #[cfg(target_os = "macos")]
-fn named_entries(len: usize) -> Vec<bool> {
+fn named_entries(len: usize, checked: bool) -> Option<Vec<bool>> {
     let mut named = vec![false; len];
     let step = increment(VIEWS_KIND).unwrap_or(32) as u64;
     let heaps = VIEW_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, slots) in heaps.iter() {
+        if checked && !crate::native::readable(start, slots as u64 * step) {
+            return None;
+        }
         for k in 0..slots as u64 {
             // SAFETY: a slot of a live heap (it leaves `VIEW_HEAPS`, whose lock we hold, before
             // it is freed). The title may be writing it: a torn record names some entry or none.
@@ -624,7 +743,7 @@ fn named_entries(len: usize) -> Vec<bool> {
             }
         }
     }
-    named
+    Some(named)
 }
 
 /// Frees the views no heap names ([`sweep`]) once the table is large
@@ -642,15 +761,34 @@ pub(crate) fn sweep_views() -> usize {
         }
         views.list.len()
     };
+    static AGE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    static SCANS: std::sync::Mutex<Scans> = std::sync::Mutex::new(Scans(std::collections::VecDeque::new()));
+    let age = *AGE.get_or_init(|| sweep_age(std::env::var("VICTORY_VIEWS_AGE").ok().as_deref()));
     let started = std::time::Instant::now();
-    let named = named_entries(len);
-    let before = seconds().saturating_sub(SWEEP_AFTER);
+    let now = seconds();
+    let (before, named) = match age {
+        Some(age) => {
+            let frame = crate::frame::current();
+            let Some(named) = named_entries(len, true) else {
+                return 0;
+            };
+            (SCANS.lock().unwrap_or_else(|e| e.into_inner()).begin(now, frame, age), named)
+        }
+        None => {
+            let named = named_entries(len, false).unwrap_or_default();
+            (seconds().saturating_sub(SWEEP_AFTER), named)
+        }
+    };
     // A chunk at a time ([`SWEEP_CHUNK`]), letting the lock go between chunks. Entries made in
     // between are past `named` (kept); one recorded again is touched lately (kept).
     let (mut freed, mut live) = (0, 0);
     for from in (0..len).step_by(SWEEP_CHUNK) {
         let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-        freed += sweep_range(&mut views, &named, before, from..(from + SWEEP_CHUNK).min(len));
+        let range = from..(from + SWEEP_CHUNK).min(len);
+        if age.is_some() {
+            stamp_named(&mut views, &named, now, range.clone());
+        }
+        freed += sweep_range(&mut views, &named, before, range);
         live = views.list.len() - views.free.len();
         drop(views);
         std::thread::yield_now();
@@ -690,23 +828,25 @@ pub(crate) fn record(handle: u64, view: View) {
         return;
     }
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
+    let hash = ViewIndex::hash(&view);
+    let i = match views.index.find(&views.list, hash, &view) {
+        Some(i) => i,
         None => {
             let i = match views.free.pop() {
                 Some(i) => {
-                    views.list[i as usize].0 = view.clone();
+                    views.list[i as usize].0 = view;
                     i
                 }
                 None => {
-                    views.list.push((view.clone(), 1));
+                    views.list.push((view, 1));
                     views.list.len() as u32 - 1
                 }
             };
-            for r in view.resources().into_iter().filter(|&r| r != 0) {
+            let resources = views.list[i as usize].0.resources();
+            for r in resources.into_iter().filter(|&r| r != 0) {
                 views.by_resource.entry(r).or_default().push(i);
             }
-            views.index.insert(view, i);
+            views.index.insert(hash, i);
             i
         }
     };
@@ -754,10 +894,11 @@ pub(crate) fn forget(resource: usize) {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+        let hash = ViewIndex::hash(&view);
+        if views.index.find(&views.list, hash, &view) != Some(i) || !view.resources().contains(&resource) {
             continue;
         }
-        views.index.remove(&view);
+        views.index.remove(hash, i);
         views.list[i as usize].1 = generation.wrapping_add(1).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
@@ -1141,20 +1282,19 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null()
-        && object::refs(this) == 1
-        && let Some((start, ..)) = span(this)
-    {
-        crate::native::glue::heap_released(start);
-    }
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 && heap(this).desc.kind == VIEWS_KIND {
-        // Waits for a sweep reading it.
-        let start = heap(this).start;
-        VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|&(s, _)| s != start);
-    }
-    object::release_boxed::<Heap>(this)
+    object::release_boxed_with::<Heap>(this, |_heap| {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((start, ..)) = span(this) {
+                crate::native::glue::heap_released(start);
+            }
+            if _heap.desc.kind == VIEWS_KIND {
+                // Waits for a sweep reading it.
+                let start = _heap.start;
+                VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|&(s, _)| s != start);
+            }
+        }
+    })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -1282,6 +1422,52 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Two threads releasing a heap's last two references at once: it always leaves
+    /// [`VIEW_HEAPS`], or the sweep would read freed memory. The last release once looked at the
+    /// count before taking its reference away, and two such looks could both see two.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_heap_two_threads_release_last_leaves_the_sweeps_list() {
+        use super::VIEW_HEAPS;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (start, done, target) = (Barrier::new(2), Barrier::new(2), AtomicUsize::new(0));
+        let release = |heap: This| slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap);
+        let mut left = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| loop {
+                start.wait();
+                let heap = target.load(Ordering::Acquire);
+                if heap == 0 {
+                    break;
+                }
+                release(heap as This);
+                done.wait();
+            });
+            for _ in 0..4000 {
+                let mut heap = std::ptr::null();
+                let desc = HeapDesc { kind: super::VIEWS_KIND, count: 23, flags: 0, nodes: 0 };
+                let none = Placement { address: 0, size: 0 };
+                assert_eq!(create(desc, none, &mut heap), S_OK);
+                let at = super::heap(heap).start;
+                crate::object::add_ref(heap);
+                target.store(heap as usize, Ordering::Release);
+                start.wait();
+                release(heap);
+                done.wait();
+                let mut heaps = VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+                // Other tests may have made a heap where this one was: its size tells.
+                if heaps.contains(&(at, 23)) {
+                    left += 1;
+                    heaps.retain(|&h| h != (at, 23));
+                }
+            }
+            target.store(0, Ordering::Release);
+            start.wait();
+        });
+        assert_eq!(left, 0, "heaps left listed after their memory went");
+    }
+
     /// The sweep frees views with no resource that no heap names and that were not recorded
     /// lately, moves their generation on and hands their entries out again; it keeps views a
     /// heap names, views recorded lately, views of resources and samplers, and entries made
@@ -1299,8 +1485,8 @@ pub(crate) mod tests {
         };
         let add = |views: &mut Views, view: View, touched: u32| {
             let i = views.list.len() as u32;
-            views.list.push((view.clone(), 1));
-            views.index.insert(view, i);
+            views.index.insert(super::ViewIndex::hash(&view), i);
+            views.list.push((view, 1));
             views.touched.push(touched);
         };
         add(&mut views, View::Constant(0x1000, 256), 0); // 0: old, unnamed: freed
@@ -1314,15 +1500,44 @@ pub(crate) mod tests {
         assert_eq!(sweep(&mut views, &named, 50), 2);
         assert_eq!(views.free, [0, 3]);
         assert_eq!((views.list[0].1, views.list[3].1), (2, 2), "descriptors naming them go stale");
-        assert!(!views.index.contains_key(&View::Constant(0x1000, 256)));
-        assert!(!views.index.contains_key(&View::Placed(false, [7; 14], [9; 16])));
+        assert_eq!(views.index.get(&views.list, &View::Constant(0x1000, 256)), None);
+        assert_eq!(views.index.get(&views.list, &View::Placed(false, [7; 14], [9; 16])), None);
         for (i, view) in [(1, View::Constant(0x2000, 256)), (2, View::Constant(0x3000, 256)), (6, View::Constant(0x6000, 256))] {
-            assert_eq!(views.index.get(&view), Some(&i));
+            assert_eq!(views.index.get(&views.list, &view), Some(i));
             assert_eq!(views.list[i as usize].1, 1);
         }
         // Freed entries are not freed twice.
         assert_eq!(sweep(&mut views, &named, 50), 0);
         assert_eq!((views.swept[0], views.swept[3]), (1, 1), "the generation they were freed at");
+    }
+
+    /// Two views with one hash (forced here) are each found, and each found after the other is
+    /// removed, in either order.
+    #[test]
+    fn views_with_the_same_hash_are_told_apart() {
+        use super::{View, ViewIndex};
+        let (a, b, c) = (View::Constant(0x1000, 256), View::Sampler([3; 13]), View::Shader(0x5000, None));
+        let list = vec![(a.clone(), 1), (b.clone(), 1), (c.clone(), 1)];
+        for gone in [0u32, 1, 2] {
+            let mut index = ViewIndex::new();
+            for i in 0..3 {
+                assert_eq!(index.find(&list, 7, &list[i as usize].0), None);
+                index.insert(7, i);
+            }
+            assert_eq!(index.len(), 3);
+            for (i, v) in [&a, &b, &c].into_iter().enumerate() {
+                assert_eq!(index.find(&list, 7, v), Some(i as u32));
+            }
+            index.remove(7, gone);
+            for (i, v) in [&a, &b, &c].into_iter().enumerate() {
+                assert_eq!(index.find(&list, 7, v), (i as u32 != gone).then_some(i as u32));
+            }
+            index.insert(7, gone);
+            assert_eq!(index.len(), 3);
+            for (i, v) in [&a, &b, &c].into_iter().enumerate() {
+                assert_eq!(index.find(&list, 7, v), Some(i as u32));
+            }
+        }
     }
 
     /// A ring of 10,000 constant buffer views no heap names any more is freed; a view a heap
@@ -1340,8 +1555,8 @@ pub(crate) mod tests {
         };
         let mut push = |view: View| {
             let i = views.list.len() as u32;
-            views.list.push((view.clone(), 1));
-            views.index.insert(view, i);
+            views.index.insert(super::ViewIndex::hash(&view), i);
+            views.list.push((view, 1));
             views.touched.push(0);
         };
         for k in 0..10_000u64 {
@@ -1353,9 +1568,122 @@ pub(crate) mod tests {
         named[10_000] = true;
         assert_eq!(sweep(&mut views, &named, 60), 10_000);
         assert_eq!(views.index.len(), 2);
-        assert_eq!(views.index.get(&View::Constant(0x2_0000_0000, 256)), Some(&10_000));
-        assert_eq!(views.index.get(&View::Sampler([3; 13])), Some(&10_001));
+        assert_eq!(views.index.get(&views.list, &View::Constant(0x2_0000_0000, 256)), Some(10_000));
+        assert_eq!(views.index.get(&views.list, &View::Sampler([3; 13])), Some(10_001));
         assert_eq!(views.free.len(), 10_000);
+    }
+
+    #[test]
+    fn the_views_age_is_read_within_bounds() {
+        use super::sweep_age;
+        for (value, age) in [(None, None), (Some(""), None), (Some("x"), None), (Some("0"), None), (Some("-5"), None),
+            (Some("1"), Some(20)), (Some(" 30 "), Some(30)), (Some("60"), Some(60)), (Some("600"), Some(60))]
+        {
+            assert_eq!(sweep_age(value), age, "{value:?}");
+        }
+    }
+
+    /// What a scan may free: nothing before an older scan, nothing the last scan saw named, and
+    /// nothing named or recorded in the last `SWEEP_FRAMES` frames or the age's seconds.
+    #[test]
+    fn a_scan_frees_what_is_old_in_seconds_frames_and_scans() {
+        use super::Scans;
+        // 10 frames a second: the age decides.
+        let mut scans = Scans::default();
+        assert_eq!(scans.begin(100, 1000, 20), 0, "first scan");
+        assert_eq!(scans.begin(110, 1100, 20), 90);
+        assert_eq!(scans.begin(120, 1200, 20), 100);
+        assert!(scans.0.len() <= 3, "old scans go: {}", scans.0.len());
+        // Scans 40 s apart (a loaded machine): what the last one saw named is kept.
+        assert_eq!(scans.begin(160, 1600, 20), 120);
+        // Frames stop: views last seen 8 frames ago by the second, not the clock.
+        assert_eq!(scans.begin(170, 1603, 20), 120, "the scan at 120 is the newest 8 frames old");
+        assert_eq!(scans.begin(200, 1604, 20), 120);
+        assert_eq!(scans.begin(300, 1604, 20), 120);
+        assert_eq!(scans.begin(310, 1608, 20), 160, "8 frames after the scan at 160");
+        assert_eq!(scans.begin(320, 1700, 20), 300);
+    }
+
+    /// Views recorded at a steady rate, each named by a heap slot for `held` seconds, swept every
+    /// 10 s at `age`: the most live at once, and whether a named one was ever freed.
+    fn churned(age: u32, held: u32, stamp: bool) -> (usize, bool) {
+        use super::{Scans, View, Views, stamp_named, sweep};
+        let mut views = Views {
+            list: Vec::new(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Vec::new(),
+            touched: Vec::new(),
+            swept: Vec::new(),
+        };
+        let (mut scans, mut most, mut lost) = (Scans::default(), 0, false);
+        // Each record's second, entry and generation.
+        let mut records: std::collections::VecDeque<(u32, usize, u32)> = Default::default();
+        for now in 0..300u32 {
+            for k in 0..100u64 {
+                let view = View::Constant((u64::from(now) * 100 + k) * 256, 256);
+                let i = match views.free.pop() {
+                    Some(i) => {
+                        views.list[i as usize].0 = view.clone();
+                        views.touched[i as usize] = now;
+                        i as usize
+                    }
+                    None => {
+                        views.list.push((view.clone(), 1));
+                        views.touched.push(now);
+                        views.list.len() - 1
+                    }
+                };
+                views.index.insert(super::ViewIndex::hash(&view), i as u32);
+                records.push_back((now, i, views.list[i].1));
+            }
+            while records.front().is_some_and(|r| r.0 + held <= now) {
+                records.pop_front();
+            }
+            most = most.max(views.list.len() - views.free.len());
+            if now % 10 == 9 {
+                let mut named = vec![false; views.list.len()];
+                // The records that moved between heaps while this scan ran: it misses them.
+                let missed = now % 20 == 19;
+                for &(at, i, _) in &records {
+                    named[i] = !(missed && at + 30 < now);
+                }
+                let before = scans.begin(now, u64::from(now) * 10, age);
+                if stamp {
+                    let len = views.list.len();
+                    stamp_named(&mut views, &named, now, 0..len);
+                }
+                sweep(&mut views, &named, before);
+                lost |= records.iter().any(|&(_, i, generation)| views.list[i].1 != generation);
+            }
+        }
+        (most, lost)
+    }
+
+    /// A shorter age bounds the table lower, and keeps every view a heap holds, even one a scan
+    /// missed (its record moved between two heaps meanwhile). Without the stamp that one is lost:
+    /// it was recorded long ago.
+    #[test]
+    fn a_shorter_age_bounds_the_table_and_loses_no_named_view() {
+        let (short, lost) = churned(20, 0, true);
+        assert!(!lost);
+        let (long, _) = churned(60, 0, true);
+        assert!(short <= 31 * 100 && long >= 60 * 100, "{short} {long}");
+        assert!(!churned(20, 50, true).1, "a named view was freed");
+        assert!(churned(20, 50, false).1, "the case this test is for");
+    }
+
+    /// A heap whose memory cannot be read: the checked scan says so.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_scan_of_an_unreadable_heap_names_nothing() {
+        use super::{VIEW_HEAPS, named_entries};
+        // The zero page is never mapped.
+        let at = 0x100;
+        VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner()).push((at, 8));
+        let named = named_entries(16, true);
+        VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|&(s, _)| s != at);
+        assert_eq!(named, None);
     }
 
     /// A sweep a chunk at a time (as `sweep_views` holds the lock) frees what one sweep does.
@@ -1373,8 +1701,8 @@ pub(crate) mod tests {
             };
             for k in 0..10_000u64 {
                 let view = View::Constant(0x1_0000_0000 + k * 256, 256);
-                views.list.push((view.clone(), 1));
-                views.index.insert(view, k as u32);
+                views.index.insert(super::ViewIndex::hash(&view), k as u32);
+                views.list.push((view, 1));
                 views.touched.push(if k % 7 == 0 { 100 } else { 0 });
             }
             views
@@ -1595,6 +1923,53 @@ pub(crate) mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
+    }
+
+    /// A texture view's size words are the console image descriptor's
+    /// fields: level 0's size of the resource, the view's levels, its type; dword 1 is the host's
+    /// own (the address high, the texture bit, the width's low two bits) and dword 5 the array's.
+    /// A regression test of the host's current state, not a proof: MAX_MIP and ARRAY_PITCH (dword
+    /// 5) and RESOURCE_LEVEL (dword 2 bit 31) are not verified against the hardware, and Mesa's
+    /// differ. No program of the corpus was found to read them.
+    #[test]
+    fn a_texture_view_gives_its_image_descriptor_size_fields() {
+        // A 1000x600 2D texture of 10 levels, then an array of 6 with the
+        // whole chain (mip count 0, 1024 wide: 11 levels).
+        use super::image_words;
+        let mut texture = [0u32; 14];
+        (texture[0], texture[4], texture[6], texture[7], texture[9]) = (3, 1000, 600, 1 | 10 << 16, 1);
+        let mut array = texture;
+        (array[4], array[7]) = (1024, 6);
+        let mut view = [0u32; 10];
+        // Levels 2-4 of the texture: width - 1 = 999 (0b11_1110_0111).
+        (view[1], view[4], view[5]) = (4, 2, 3);
+        let words = image_words(&texture, Some(&view), false, 0x1234_5678_9ABC);
+        assert_eq!(
+            words,
+            [
+                0x5678_9ABC,
+                (0x1234 & 0x7FFF) << 1 | 1 | 3 << 30,
+                249 | 599 << 14,
+                0xFAC | 2 << 12 | 4 << 16 | 9 << 28,
+                0,
+                2 << 4 | 4 << 20, // three levels: MAX_MIP 2, the level count less one
+                0,
+                0,
+            ]
+        );
+        // Its whole chain from level 1.
+        (view[4], view[5]) = (1, u32::MAX);
+        assert_eq!(image_words(&texture, Some(&view), false, 0)[3], 0xFAC | 1 << 12 | 9 << 16 | 9 << 28);
+        // An unordered view of level 3: that level alone (`MipSlice` is word 2 of
+        // `D3D12_UNORDERED_ACCESS_VIEW_DESC`), writable: array pitch 1.
+        let uav = [0, 4, 3, 0, 0, 0, 0, 0, 0, 0];
+        let words = image_words(&texture, Some(&uav), true, 0);
+        assert_eq!(words[3], 0xFAC | 3 << 12 | 3 << 16 | 9 << 28);
+        assert_eq!(words[5], 1 | 4 << 20);
+        // The array's own view: a 2D array, levels 0-10.
+        let words = image_words(&array, None, false, 0);
+        assert_eq!(words[1..3], [1 | 3 << 30, 255 | 599 << 14]);
+        assert_eq!(words[3..], [0xFAC | 10 << 16 | 13 << 28, 0, 10 << 4 | 4 << 20, 0, 0]);
     }
 
     #[test]

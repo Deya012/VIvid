@@ -3,6 +3,18 @@
 use super::*;
 
 impl Module {
+    /// Whether a value the program uses is loaded from input element `id` (what VGPR writes merge
+    /// with under a full EXEC is not).
+    pub(crate) fn loads_input(&self, id: u32) -> bool {
+        let live = self.live();
+        self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+            live[i as usize]
+                && matches!(&self.insts[i as usize].op, Op::Call(f, args)
+                    if self.funcs[*f as usize].name.starts_with("dx.op.loadInput.")
+                        && self.int_value(args[1]) == Some(i64::from(id)))
+        })
+    }
+
     /// Output channels whose live value graph includes the fourth-corner sum and difference.
     #[cfg(test)]
     pub(crate) fn completed_outputs(&self) -> Vec<(u32, u8)> {

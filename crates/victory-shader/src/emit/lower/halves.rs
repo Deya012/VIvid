@@ -237,7 +237,7 @@ impl Lower<'_> {
         }
         let (atom, lo, hi) = self.x.st.bools.node(mask).expect("nonconstant mask");
         let a = match atom {
-            Atom::Uniform(_) => {
+            Atom::Uniform(_) | Atom::Vote(_) => {
                 let bit = self.atom(atom, at)?;
                 let word = self.s.m.select(at, bit, ones, zero);
                 (word, word)
@@ -429,6 +429,61 @@ impl Lower<'_> {
         self.s.flags |= flags::WAVE_OPS;
         let lower_on = self.s.m.cmp(at, pred::NE, lf, z);
         self.s.m.select(at, lower_on, lv, uv)
+    }
+
+    /// Whether some lane of the console wave is in mask `lo` (`hi`, its high dword) in a mesh
+    /// program, whose threads are console lanes: the host waves of a wave64 pass each other
+    /// whether one of theirs is, as [`Self::mesh_first_lane`] does. In the block that makes the
+    /// mask, where each lane in it is (`Structured::active`), if every thread runs that once.
+    pub(super) fn mesh_any(&mut self, lo: crate::ir::Value) -> Result<V, Why> {
+        const ELSEWHERE: Why = "a branch on a lane mask holding lanes elsewhere, in a mesh program";
+        const DIVERGENT: Why = "a branch on a lane mask made in divergent code, in a mesh program";
+        let st = self.x.st;
+        let &m = st.masks.get(&lo).ok_or(ELSEWHERE)?;
+        let quad = st.bools.support(m).iter().any(|a| matches!(a, crate::structure::Atom::Quad(_)));
+        if quad || !st.active.contains(&lo) {
+            return Err(ELSEWHERE);
+        }
+        if let Some(&x) = self.mesh_votes.get(&lo) {
+            return Ok(x);
+        }
+        let ir = self.def_block.get(&lo).copied().unwrap_or(0);
+        if !self.once.get(ir).copied().unwrap_or(false) {
+            return Err(DIVERGENT);
+        }
+        let at = match self.def_block.get(&lo) {
+            None => self.s.entry,
+            Some(&b) if b == self.cur_ir => self.cur,
+            Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
+        };
+        let on = self.boolean(m, at)?;
+        let (word, _) = self.host_ballot(at, on);
+        let word = if self.x.native.wave64 {
+            let f = self.mesh_thread();
+            let slot = self.xchg_slot(at, f);
+            self.s.m.store(at, slot, word);
+            self.xchg_barrier(at);
+            let (k63, k32) = (self.s.m.i32(!63), self.s.m.i32(32));
+            let base = self.s.m.bin(at, Bin::And, f, k63);
+            let upper = self.s.m.bin(at, Bin::Add, base, k32);
+            let (p, q) = (self.xchg_slot(at, base), self.xchg_slot(at, upper));
+            let (x, y) = (self.s.m.load(at, p), self.s.m.load(at, q));
+            self.xchg_barrier(at);
+            let y = match self.xchg_written(at, upper, 0) {
+                Some(there) => {
+                    let z = self.s.m.i32(0);
+                    self.s.m.select(at, there, y, z)
+                }
+                None => y,
+            };
+            self.s.m.bin(at, Bin::Or, x, y)
+        } else {
+            word
+        };
+        let z = self.s.m.i32(0);
+        let any = self.s.m.cmp(at, pred::NE, word, z);
+        self.mesh_votes.insert(lo, any);
+        Ok(any)
     }
 
     /// `x` of console lane `lane` (the low six bits count).

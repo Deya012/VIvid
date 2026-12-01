@@ -30,6 +30,7 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
+const MOUSE_KIND: u32 = 0x20;
 const GAMEPAD_KIND: u32 = 0x4_0000;
 /// Device status of a connected device: connected, input enabled.
 const STATUS_CONNECTED: u32 = 0x3;
@@ -55,7 +56,24 @@ const RIGHT_STICK: u32 = 0x2000;
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+/// Present only with `VICTORY_MOUSE`.
+const MOUSE: usize = PADS + 2;
+const DEVICES: usize = PADS + 3;
+
+// Mouse buttons (`GameInputMouseButtons`) and position flags; the host window that feeds them
+// is macOS only.
+#[cfg_attr(windows, allow(dead_code))]
+const MOUSE_LEFT: u32 = 0x1;
+#[cfg_attr(windows, allow(dead_code))]
+const MOUSE_RIGHT: u32 = 0x2;
+#[cfg_attr(windows, allow(dead_code))]
+const MOUSE_MIDDLE: u32 = 0x4;
+#[cfg_attr(windows, allow(dead_code))]
+const MOUSE_BUTTON4: u32 = 0x8;
+#[cfg_attr(windows, allow(dead_code))]
+const MOUSE_BUTTON5: u32 = 0x10;
+#[cfg_attr(windows, allow(dead_code))]
+const RELATIVE_POSITION: u32 = 0x2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
@@ -105,7 +123,26 @@ struct KeyState {
     dead_key: bool,
 }
 
-const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
+/// The part of a mouse reading (`GameInputMouseState`) that every version of it has: the buttons
+/// and the motion, a running total since the host started counting, of which the title subtracts
+/// two readings. A guess in part: the first version is 40 bytes (a padding dword for `positions`,
+/// then the wheel in `rest`), later ones 56 (the absolute position in `rest`, then the wheel), and
+/// which one the title asks for is not established. So 40 bytes are written, never past the
+/// title's buffer, with 0 for `rest`; the wheel is not given, and a title with the later version
+/// finds its own bytes there.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    buttons: u32,
+    positions: u32,
+    x: i64,
+    y: i64,
+    rest: [i64; 2],
+}
+
+const _: () = assert!(
+    size_of::<KeyState>() == 12 && size_of::<PadState>() == 28 && size_of::<MouseState>() == 40
+);
 
 /// Host input, or a fake in tests.
 trait Source: Send {
@@ -113,6 +150,10 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// The mouse, `None` when there is none (the default).
+    fn mouse(&mut self) -> Option<MouseState> {
+        None
+    }
     /// Scripted diagnostic keys (`VICTORY_KEYS`), independent of focus.
     #[cfg(any(test, feature = "diagnostics"))]
     fn scripted_keys(&mut self) -> Vec<KeyState> {
@@ -220,6 +261,8 @@ const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
 fn kind(index: usize) -> u32 {
     if index == KEYBOARD {
         KEYBOARD_KIND
+    } else if index == MOUSE {
+        MOUSE_KIND
     } else {
         GAMEPAD_KIND
     }
@@ -257,6 +300,7 @@ impl Device {
 enum Value {
     Pad(PadState),
     Keys(Vec<KeyState>),
+    Mouse(MouseState),
 }
 
 #[repr(C)]
@@ -274,6 +318,7 @@ impl Reading {
         match self.value {
             Value::Pad(_) => GAMEPAD_KIND,
             Value::Keys(_) => KEYBOARD_KIND,
+            Value::Mouse(_) => MOUSE_KIND,
         }
     }
 }
@@ -362,6 +407,9 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Whether the keyboard drives a stand-in pad while no real one is connected
+    /// (`VICTORY_MOUSE=only` drops it).
+    stand_in: bool,
 }
 
 pub struct Hub {
@@ -404,6 +452,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                stand_in: true,
             }),
             returned: Condvar::new(),
         }));
@@ -421,6 +470,11 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        #[cfg(not(windows))]
+        {
+            let script = std::env::var("VICTORY_KEYS").unwrap_or_default();
+            hub.state().stand_in = wants_stand_in(host_mouse_switch(), &script);
+        }
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -437,7 +491,7 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
@@ -447,9 +501,12 @@ impl Hub {
             }
             #[cfg(not(any(test, feature = "diagnostics")))]
             let _ = &mut pads;
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse())
         };
-        let events = self.state().poll(&self.devices, pads, keys);
+        let mut state = self.state();
+        let mut events = state.poll(&self.devices, pads, keys);
+        state.update(&self.devices, MOUSE, mouse.map(Value::Mouse), now(), &mut events);
+        drop(state);
         self.deliver(events);
     }
 
@@ -507,7 +564,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(stand_in_pad(&keys)));
+        let fallback = (!any_pad && self.stand_in).then(|| Value::Pad(stand_in_pad(&keys)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -559,43 +616,71 @@ impl State {
     }
 }
 
-/// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
-/// 0.2 s that long after input starts, with or without focus. A key is a
-/// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-/// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+/// Debugging aid: `VICTORY_KEYS=<seconds>:<key>[:<hold>],...` holds each key
+/// for `hold` seconds (0.2 without one) that long after input starts, with or
+/// without focus. A key is a letter, a digit, or `Enter`, `Esc`, `Tab`,
+/// `Back`, `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them
+/// to buttons).
 #[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
-    static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
+    static SCRIPT: LazyLock<(Instant, Vec<ScriptedKey>)> = LazyLock::new(|| {
         let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
-        let keys = list.split(',').filter_map(|entry| {
-            let (at, key) = entry.split_once(':')?;
-            let vk = match key.trim() {
-                "Enter" => 0x0D,
-                "Esc" => 0x1B,
-                "Tab" => 0x09,
-                "Back" => 0x08,
-                "Up" => 0x26,
-                "Down" => 0x28,
-                "Left" => 0x25,
-                "Right" => 0x27,
-                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                    k.as_bytes()[0].to_ascii_uppercase()
-                }
-                _ => return None,
-            };
-            Some((
-                Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                vk,
-            ))
-        });
-        (Instant::now(), keys.collect())
+        (Instant::now(), parse_script(&list))
     });
     let (start, keys) = &*SCRIPT;
-    let now = start.elapsed();
-    keys.iter()
-        .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
-        .map(|&(_, vk)| vk)
-        .collect()
+    keys_at(keys, start.elapsed())
+}
+
+/// One `VICTORY_KEYS` entry.
+#[cfg(any(not(windows), feature = "diagnostics"))]
+#[derive(Debug, PartialEq)]
+struct ScriptedKey {
+    at: Duration,
+    hold: Duration,
+    vk: u8,
+}
+
+/// The entries of a `VICTORY_KEYS` list; one that does not parse is left out.
+#[cfg(any(not(windows), feature = "diagnostics"))]
+fn parse_script(list: &str) -> Vec<ScriptedKey> {
+    let seconds = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
+    let entry = |entry: &str| {
+        let (at, key) = entry.split_once(':')?;
+        let (key, hold) = match key.split_once(':') {
+            Some((key, hold)) => (key, seconds(hold)?),
+            None => (key, Duration::from_millis(200)),
+        };
+        let vk = match key.trim() {
+            "Enter" => 0x0D,
+            "Esc" => 0x1B,
+            "Tab" => 0x09,
+            "Back" => 0x08,
+            "Up" => 0x26,
+            "Down" => 0x28,
+            "Left" => 0x25,
+            "Right" => 0x27,
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                k.as_bytes()[0].to_ascii_uppercase()
+            }
+            _ => return None,
+        };
+        let at = seconds(at)?;
+        Some(ScriptedKey { at, hold, vk })
+    };
+    list.split(',').filter_map(entry).collect()
+}
+
+/// The keys a script holds `now` after input starts, each once.
+#[cfg(any(not(windows), feature = "diagnostics"))]
+fn keys_at(keys: &[ScriptedKey], now: Duration) -> Vec<u8> {
+    let mut down: Vec<u8> = keys
+        .iter()
+        .filter(|k| now.checked_sub(k.at).is_some_and(|since| since < k.hold))
+        .map(|k| k.vk)
+        .collect();
+    down.sort_unstable();
+    down.dedup();
+    down
 }
 
 /// Snapshot of a connected macOS `GCExtendedGamepad` (Xbox, DualSense, or MFi),
@@ -731,6 +816,125 @@ pub fn is_live_key_down(vk: u8) -> bool {
     lock(&LIVE).contains(&vk)
 }
 
+/// The mouse in the host window (macOS), kept by its event loop.
+#[cfg(not(windows))]
+static LIVE_MOUSE: Mutex<LiveMouse> = Mutex::new(LiveMouse {
+    held: 0,
+    pressed: 0,
+    x: 0.0,
+    y: 0.0,
+});
+
+#[cfg(not(windows))]
+struct LiveMouse {
+    /// Buttons down now, and those that went down since the last reading: a click that ends
+    /// before the next poll is still read, as held for that one. A button let go and pressed
+    /// again between two polls reads as held throughout.
+    held: u32,
+    pressed: u32,
+    /// Motion so far, in points with their fractions: slow motion comes in deltas under one.
+    x: f64,
+    y: f64,
+}
+
+#[cfg(not(windows))]
+impl LiveMouse {
+    fn button(&mut self, button: i64, down: bool) {
+        let bit = match button {
+            0 => MOUSE_LEFT,
+            1 => MOUSE_RIGHT,
+            2 => MOUSE_MIDDLE,
+            3 => MOUSE_BUTTON4,
+            4 => MOUSE_BUTTON5,
+            _ => return,
+        };
+        if down {
+            self.held |= bit;
+            self.pressed |= bit;
+        } else {
+            self.held &= !bit;
+        }
+    }
+
+    fn moved(&mut self, dx: f64, dy: f64) {
+        self.x += dx;
+        self.y += dy;
+    }
+
+    fn release(&mut self) {
+        (self.held, self.pressed) = (0, 0);
+    }
+
+    /// The mouse now, for one poll.
+    fn read(&mut self) -> MouseState {
+        MouseState {
+            buttons: self.held | std::mem::take(&mut self.pressed),
+            positions: RELATIVE_POSITION,
+            x: self.x.round() as i64,
+            y: self.y.round() as i64,
+            rest: [0; 2],
+        }
+    }
+}
+
+/// A mouse button went down or up in the host window. `button` is AppKit's number: 0 left,
+/// 1 right, 2 middle, 3 and 4 the side buttons; others are ignored.
+#[cfg(not(windows))]
+pub fn set_live_mouse_button(button: i64, down: bool) {
+    lock(&LIVE_MOUSE).button(button, down);
+}
+
+/// The mouse moved by (`dx`, `dy`) in the host window; down is positive, as in Windows.
+#[cfg(not(windows))]
+pub fn add_live_mouse_motion(dx: f64, dy: f64) {
+    lock(&LIVE_MOUSE).moved(dx, dy);
+}
+
+/// The window lost focus or let go of the mouse: no button is held. The totals stay.
+#[cfg(not(windows))]
+pub fn release_live_mouse() {
+    lock(&LIVE_MOUSE).release();
+}
+
+/// `VICTORY_MOUSE`: `1` for the mouse, `only` for the mouse without the keyboard's stand-in pad.
+/// Anything else (unset, `0`, `off`) is neither.
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MouseSwitch {
+    Off,
+    On,
+    Only,
+}
+
+#[cfg(not(windows))]
+fn mouse_switch(value: Option<&str>) -> MouseSwitch {
+    match value {
+        Some("1") => MouseSwitch::On,
+        Some("only") => MouseSwitch::Only,
+        _ => MouseSwitch::Off,
+    }
+}
+
+#[cfg(not(windows))]
+fn host_mouse_switch() -> MouseSwitch {
+    static SWITCH: LazyLock<MouseSwitch> =
+        LazyLock::new(|| mouse_switch(std::env::var("VICTORY_MOUSE").ok().as_deref()));
+    *SWITCH
+}
+
+/// The mouse readings are on (`VICTORY_MOUSE`), read once.
+#[cfg(not(windows))]
+pub fn mouse_on() -> bool {
+    host_mouse_switch() != MouseSwitch::Off
+}
+
+/// Whether the keyboard drives a stand-in pad: always, but with `VICTORY_MOUSE=only`, and there
+/// too with a `VICTORY_KEYS` script, which has no other way to the title's menus.
+#[cfg(not(windows))]
+fn wants_stand_in(mouse: MouseSwitch, script: &str) -> bool {
+    mouse != MouseSwitch::Only || !parse_script(script).is_empty()
+}
+
 /// PS/2 Set-1 scan code (with `0xE000` extended prefix, matching Windows
 /// `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`) for standard virtual keys.
 #[cfg(not(windows))]
@@ -849,6 +1053,10 @@ fn host() -> Box<dyn Source> {
         /// The window's live keys and the scripted ones, together.
         fn keys(&mut self) -> Vec<KeyState> {
             held(scripted())
+        }
+        /// The window's mouse, with `VICTORY_MOUSE`.
+        fn mouse(&mut self) -> Option<MouseState> {
+            mouse_on().then(|| lock(&LIVE_MOUSE).read())
         }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
     }
@@ -1335,7 +1543,7 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
 extern "system" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
+        Value::Pad(_) | Value::Mouse(_) => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
@@ -1353,6 +1561,16 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            // SAFETY: checked non-null.
+            unsafe { out.write(*state) };
+            true
+        }
+        _ => false,
+    }
+}
+extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    match &reading(this).value {
+        Value::Mouse(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
             true
@@ -1382,7 +1600,7 @@ static READING: Table<25> = Table([
     nothing as *const (),           // 0x68
     key_count as *const (),         // 0x70
     key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
+    mouse_state as *const (),       // 0x80
     nothing as *const (),           // 0x88 touch
     nothing as *const (),           // 0x90
     nothing as *const (),           // 0x98 motion
@@ -1579,10 +1797,40 @@ mod tests {
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
 
+    /// Without a hold an entry lasts 0.2 s, as before the option; with one it lasts that long,
+    /// beyond a frame of the world (0.3 to 0.5 s).
+    #[cfg(any(not(windows), feature = "diagnostics"))]
+    #[test]
+    fn a_scripted_key_is_held_for_its_seconds() {
+        let ms = Duration::from_millis;
+        let keys = parse_script("1:a, 2.5:W:3 ,5:W:1,9:Enter");
+        assert_eq!(keys_at(&keys, ms(999)), []);
+        assert_eq!(keys_at(&keys, ms(1000)), [b'A']);
+        assert_eq!(keys_at(&keys, ms(1199)), [b'A']);
+        assert_eq!(keys_at(&keys, ms(1200)), []);
+        assert_eq!(keys_at(&keys, ms(2499)), []);
+        // Held with no gap from one entry into the next, and once where they overlap.
+        for at in [2500, 2700, 4000, 5499, 5999] {
+            assert_eq!(keys_at(&keys, ms(at)), [b'W'], "{at}");
+        }
+        assert_eq!(keys_at(&keys, ms(6000)), []);
+        assert_eq!(keys_at(&keys, ms(9100)), [0x0D]);
+    }
+
+    #[cfg(any(not(windows), feature = "diagnostics"))]
+    #[test]
+    fn a_scripted_key_that_does_not_parse_is_left_out() {
+        let keys = parse_script("1:W:x,2:W:-1,3:W:inf,4:W:1:2,5:nokey:1,6,,7:W:0,8:S:1e18");
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert_eq!(keys_at(&keys, Duration::from_secs(7)), []);
+        assert_eq!(keys_at(&keys, Duration::from_secs(8)), [b'S']);
+    }
+
     #[derive(Default)]
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<MouseState>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
     }
@@ -1595,6 +1843,9 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn mouse(&mut self) -> Option<MouseState> {
+            self.0.lock().unwrap().mouse
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
@@ -2229,5 +2480,206 @@ mod tests {
         let r = current(hub, GAMEPAD_KIND, 1).unwrap();
         assert_eq!(pad(r), physical);
         release(r);
+    }
+
+    fn mouse(reading: *const Reading) -> Option<MouseState> {
+        let mut state = MouseState::default();
+        let get =
+            slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(reading, 0x80);
+        get(reading, &mut state).then_some(state)
+    }
+
+    fn moved(x: i64, y: i64) -> MouseState {
+        MouseState {
+            positions: RELATIVE_POSITION,
+            x,
+            y,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn there_is_no_mouse_unless_the_host_has_one() {
+        let (hub, _host) = fake();
+        let log = Log::default();
+        register(hub, MOUSE_KIND, 2, &log);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+        assert_eq!(current(hub, MOUSE_KIND, FALLBACK), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn a_mouse_is_a_device_with_readings_of_its_own() {
+        let (hub, host) = fake();
+        let log = Log::default();
+        register(hub, MOUSE_KIND, 2, &log);
+        host.lock().unwrap().mouse = Some(moved(0, 0));
+        hub.poll();
+        assert_eq!(*log.lock().unwrap(), [(MOUSE, STATUS_CONNECTED, 0)]);
+        let first = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        assert_eq!(reading(first).kind(), MOUSE_KIND);
+        assert_eq!(mouse(first), Some(moved(0, 0)));
+        // Totals and buttons come through as the host gives them.
+        let state = MouseState {
+            buttons: MOUSE_LEFT | MOUSE_BUTTON5,
+            ..moved(-7, 12)
+        };
+        host.lock().unwrap().mouse = Some(state);
+        hub.poll();
+        let second = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        assert_eq!(mouse(second), Some(state));
+        assert_eq!(reading(second).sequence, reading(first).sequence + 1);
+        // The same state again is no new reading.
+        hub.poll();
+        let third = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        assert_eq!(reading(third).sequence, reading(second).sequence);
+        // Other kinds and other devices do not give mouse state.
+        assert_eq!(mouse(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap()), None);
+        assert_eq!(mouse(current(hub, GAMEPAD_KIND, FALLBACK).unwrap()), None);
+        assert_eq!(current(hub, GAMEPAD_KIND, MOUSE), Err(READING_NOT_FOUND));
+        for r in [first, second, third] {
+            release(r);
+        }
+    }
+
+    #[test]
+    fn a_mouse_that_goes_away_disconnects() {
+        let (hub, host) = fake();
+        let log = Log::default();
+        register(hub, MOUSE_KIND, 2, &log);
+        host.lock().unwrap().mouse = Some(moved(1, 1));
+        hub.poll();
+        host.lock().unwrap().mouse = None;
+        hub.poll();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [(MOUSE, STATUS_CONNECTED, 0), (MOUSE, 0, STATUS_CONNECTED)]
+        );
+        assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+    }
+
+    #[test]
+    fn a_registration_for_keyboards_does_not_see_the_mouse() {
+        let (hub, host) = fake();
+        let log = Log::default();
+        register(hub, KEYBOARD_KIND, 2, &log);
+        host.lock().unwrap().mouse = Some(moved(0, 0));
+        hub.poll();
+        assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
+    }
+
+    #[cfg(not(windows))]
+    fn live_mouse() -> LiveMouse {
+        LiveMouse { held: 0, pressed: 0, x: 0.0, y: 0.0 }
+    }
+
+    /// A hand that moves slowly gives deltas under half a point, and half-points are not doubled.
+    #[cfg(not(windows))]
+    #[test]
+    fn small_mouse_motions_add_up() {
+        for (step, want) in [(0.4, 4), (0.5, 5), (0.1, 1), (3.0, 30)] {
+            let mut mouse = live_mouse();
+            for _ in 0..10 {
+                mouse.moved(step, -step);
+            }
+            let read = mouse.read();
+            assert_eq!((read.x, read.y), (want, -want), "{step}");
+        }
+        // Back where it started, whatever the fractions.
+        let mut mouse = live_mouse();
+        for step in [0.3, 0.3, -0.6] {
+            mouse.moved(step, 0.0);
+            mouse.read();
+        }
+        assert_eq!(mouse.read().x, 0);
+    }
+
+    /// A click that begins and ends between two polls (8 ms) is read once.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_click_between_two_polls_is_seen() {
+        struct Window(Arc<Mutex<LiveMouse>>);
+        impl Source for Window {
+            fn pad(&mut self, _: usize) -> Option<PadState> {
+                None
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn mouse(&mut self) -> Option<MouseState> {
+                Some(lock(&self.0).read())
+            }
+            fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        }
+        let mouse_of = Arc::new(Mutex::new(live_mouse()));
+        let hub = Hub::new(Box::new(Window(mouse_of.clone())));
+        let buttons = || {
+            hub.poll();
+            let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
+            let buttons = mouse(r).unwrap().buttons;
+            release(r);
+            buttons
+        };
+        assert_eq!(buttons(), 0);
+        lock(&mouse_of).button(0, true);
+        lock(&mouse_of).button(0, false);
+        assert_eq!((buttons(), buttons()), (MOUSE_LEFT, 0));
+        // A button held stays, then goes.
+        lock(&mouse_of).button(1, true);
+        assert_eq!((buttons(), buttons()), (MOUSE_RIGHT, MOUSE_RIGHT));
+        lock(&mouse_of).button(1, false);
+        assert_eq!(buttons(), 0);
+        // What the window lets go of is not pressed later.
+        lock(&mouse_of).button(0, true);
+        lock(&mouse_of).release();
+        assert_eq!(buttons(), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_mouse_switch_takes_1_and_only() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no")] {
+            assert_eq!(mouse_switch(off), MouseSwitch::Off, "{off:?}");
+        }
+        assert_eq!(mouse_switch(Some("1")), MouseSwitch::On);
+        assert_eq!(mouse_switch(Some("only")), MouseSwitch::Only);
+        assert!(wants_stand_in(MouseSwitch::Off, "") && wants_stand_in(MouseSwitch::On, ""));
+        assert!(!wants_stand_in(MouseSwitch::Only, ""));
+        assert!(wants_stand_in(MouseSwitch::Only, "4:Enter"), "the script's pad");
+    }
+
+    /// The title's buffer may be the first version's, 40 bytes.
+    #[test]
+    fn a_mouse_reading_writes_40_bytes() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(moved(3, 4));
+        hub.poll();
+        let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        let mut buffer = [0xAAu64; 7];
+        let get = slot::<extern "system" fn(*const Reading, *mut u64) -> bool, _>(r, 0x80);
+        assert!(get(r, buffer.as_mut_ptr()));
+        assert_eq!(buffer[1..3], [3, 4]);
+        assert_eq!(buffer[5..], [0xAA; 2]);
+        release(r);
+    }
+
+    #[test]
+    fn without_the_stand_in_pad_the_title_has_only_the_keyboard() {
+        let (hub, host) = fake();
+        hub.state().stand_in = false;
+        host.lock().unwrap().keys = vec![KeyState {
+            virtual_key: b'W',
+            ..Default::default()
+        }];
+        hub.poll();
+        assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
+        let keys = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        assert_eq!(reading(keys).kind(), KEYBOARD_KIND);
+        release(keys);
+        // A real pad still works.
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let real = current(hub, GAMEPAD_KIND, 0).unwrap();
+        release(real);
     }
 }

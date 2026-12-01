@@ -705,7 +705,7 @@ pub(super) fn out_of_step(x: &Parts, every: &mut [bool]) {
             seen
         })
         .collect();
-    let per_lane = |m: Bool| x.st.bools.support(m).iter().any(|a| !matches!(a, Atom::Uniform(_)));
+    let per_lane = |m: Bool| x.st.bools.support(m).iter().any(|a| !matches!(a, Atom::Uniform(_) | Atom::Vote(_)));
     let apart: Vec<usize> = (0..n)
         .filter(|&b| {
             !every[b]

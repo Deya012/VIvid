@@ -482,26 +482,29 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
-    // A queue may still hold some of its host lists; they are its own, and
-    // the last of them takes what the list owned.
-    #[cfg(windows)]
-    if !this.is_null() && object::refs(this) == 1 {
-        // SAFETY: the title passes one of our lists.
-        let list = unsafe { &*this.cast::<List>() };
-        let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
-        if held.is_some() {
-            EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::debug!("a list released while a queue still holds part of it: that part runs on its own");
-            let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-            leave(held, uploads, state);
-        }
-    }
+    let release = || {
+        object::release_boxed_with::<List>(this, |_list| {
+            // A queue may still hold some of its host lists; they are its own, and
+            // the last of them takes what the list owned.
+            #[cfg(windows)]
+            {
+                let list = _list;
+                let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
+                if held.is_some() {
+                    EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::debug!("a list released while a queue still holds part of it: that part runs on its own");
+                    let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+                    let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+                    leave(held, uploads, state);
+                }
+            }
+        })
+    };
     // Its recording holds `Rc`s of the native host: dropped under the host's lock.
     #[cfg(target_os = "macos")]
-    return crate::native::glue::locked(|| object::release_boxed::<List>(this));
+    return crate::native::glue::locked(release);
     #[cfg(not(target_os = "macos"))]
-    return object::release_boxed::<List>(this);
+    return release();
 }
 extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.

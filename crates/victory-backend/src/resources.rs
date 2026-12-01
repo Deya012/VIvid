@@ -317,6 +317,10 @@ pub trait ResourceBackend: ComputeBackend {
     /// Entry `index` names nothing any more: it reads as one never written, and what it kept
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
+    /// Reconciles any pending retired allocations on `heap` now (without waiting for the heap to
+    /// be bound in another submission), so cleared entries can be released once in-flight work
+    /// completes.
+    fn flush_heap(&self, _heap: &Self::Heap) {}
     /// Entries in `heap` that currently hold a live `texture_buffer` view.
     fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
         0
@@ -688,6 +692,12 @@ pub enum DrawCall {
     /// counts the vertices of three-corner rectangles, and is drawn as a direct rectangle list is,
     /// one four-vertex strip instance a rectangle (`victory_shader::emit::Options::rect_list`).
     Rects,
+    /// An indexed rectangle list of any indices (`VICTORY_INDEXED_RECTS=1`): before the pass, a
+    /// kernel reads three indices a rectangle on the GPU and gathers those corners of each vertex
+    /// stream, which the rectangle strips then read as a direct rectangle list's. Direct: the
+    /// call's counts; indirect (`index_count` 0): the record's (`D3D12_DRAW_INDEXED_ARGUMENTS`),
+    /// one instance only. `indices`: the most the index buffer holds, which bounds both.
+    IndexedRects { index_count: u32, first_index: u32, base_vertex: i32, indices: u32, wide: bool },
 }
 
 /// A viewport as `RSSetViewports` takes it: top left, size, depth range.

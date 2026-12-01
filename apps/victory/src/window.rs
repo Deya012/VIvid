@@ -6,7 +6,7 @@
 //! crate for it. The loop is `nextEventMatchingMask:` by hand rather than `[NSApp run]`, so the
 //! title finishing is noticed without a delegate class.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 // No binding crate links AppKit or GameController, so their classes would not be registered
@@ -14,6 +14,14 @@ use std::sync::{Arc, Mutex};
 #[link(name = "AppKit", kind = "framework")]
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayHideCursor(display: u32) -> i32;
+    fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+}
 
 use anyhow::{Context, Result};
 use objc2::rc::{Retained, autoreleasepool};
@@ -207,6 +215,99 @@ fn modifier_key(code: u16) -> Option<(u8, usize)> {
     }
 }
 
+use victory_hle::modules::gameinput::mouse_on;
+
+/// Whether the window holds the cursor: hidden, parted from the mouse, which then only
+/// moves the title's view.
+static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// Holds the cursor (`on`) or lets it go, with every mouse button.
+unsafe fn set_capture(on: bool) {
+    if CAPTURED.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    // SAFETY: plain Core Graphics calls with the main display.
+    unsafe {
+        CGAssociateMouseAndMouseCursorPosition(u32::from(!on));
+        if on {
+            CGDisplayHideCursor(CGMainDisplayID());
+        } else {
+            CGDisplayShowCursor(CGMainDisplayID());
+        }
+    }
+    if !on {
+        victory_hle::modules::gameinput::release_live_mouse();
+    }
+}
+
+/// Hands a mouse event to `GameInput` while the window holds the cursor (`VICTORY_MOUSE`).
+/// The click that takes the cursor is not passed on. Returns `true` when it took the event;
+/// others (title bar, scroll bars, a free cursor) go to AppKit.
+unsafe fn mouse_event(window: &AnyObject, event: *mut AnyObject) -> bool {
+    use victory_hle::modules::gameinput as input;
+    if !mouse_on() {
+        return false;
+    }
+    // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
+    let kind: usize = unsafe { msg_send![event, type] };
+    let held = CAPTURED.load(Ordering::SeqCst);
+    match kind {
+        // Left, right and other buttons down.
+        1 | 3 | 25 => {
+            if !held {
+                // SAFETY: a mouse event, and the window has a content view.
+                if kind != 1 || !unsafe { in_content(window, event) } {
+                    return false;
+                }
+                // The click that brings the window forward is AppKit's: swallowed, the window
+                // would never become key, and a window that is not key lets the cursor go.
+                // SAFETY: `isKeyWindow` on a live window.
+                let key: Bool = unsafe { msg_send![window, isKeyWindow] };
+                if !key.as_bool() {
+                    return false;
+                }
+                // SAFETY: AppKit calls on the main thread.
+                unsafe { set_capture(true) };
+                return true;
+            }
+            // SAFETY: a mouse event.
+            let button: i64 = unsafe { msg_send![event, buttonNumber] };
+            input::set_live_mouse_button(button, true);
+            true
+        }
+        // Buttons up.
+        2 | 4 | 26 if held => {
+            // SAFETY: a mouse event.
+            let button: i64 = unsafe { msg_send![event, buttonNumber] };
+            input::set_live_mouse_button(button, false);
+            true
+        }
+        // Moved and dragged: the cursor is parted from the mouse, but the deltas still come.
+        5 | 6 | 7 | 27 if held => {
+            // SAFETY: a mouse event.
+            let (dx, dy): (f64, f64) = unsafe { (msg_send![event, deltaX], msg_send![event, deltaY]) };
+            input::add_live_mouse_motion(dx, dy);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether `event` lies in the window's content view and not its title bar.
+unsafe fn in_content(window: &AnyObject, event: *mut AnyObject) -> bool {
+    // SAFETY: `event` is a mouse event; the window has a content view.
+    unsafe {
+        let ours: *mut AnyObject = msg_send![event, window];
+        if !std::ptr::eq(ours, window) {
+            return false;
+        }
+        let at: NSPoint = msg_send![event, locationInWindow];
+        let view: *mut AnyObject = msg_send![window, contentView];
+        let frame: NSRect = msg_send![view, frame];
+        at.x >= 0.0 && at.y >= 0.0 && at.x <= frame.size.width && at.y <= frame.size.height
+    }
+}
+
 /// Hands a key-down, key-up or modifier flags-changed event to `GameInput`.
 /// Returns `true` when it was a gameplay key-down/key-up (Command shortcuts
 /// such as Cmd+Q and flags-changed events are left to AppKit), so the caller
@@ -233,6 +334,15 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
         unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
     if flags & (1 << 20) != 0 {
         return false;
+    }
+    // F12 (kVK_F12) lets the cursor go, or takes it again (`VICTORY_MOUSE`).
+    if code == 111 && mouse_on() {
+        // SAFETY: `isARepeat` is valid on key-down events.
+        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+            // SAFETY: AppKit calls on the main thread.
+            unsafe { set_capture(!CAPTURED.load(Ordering::SeqCst)) };
+        }
+        return true;
     }
     if let Some(vk) = virtual_key(code) {
         victory_hle::modules::gameinput::set_live_key(vk, kind == 10);
@@ -433,7 +543,7 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                     inMode: &*mode,
                     dequeue: Bool::YES
                 ];
-                if !event.is_null() && !key_event(event) {
+                if !event.is_null() && !(key_event(event) || mouse_event(window, event)) {
                     let _: () = msg_send![app, sendEvent: event];
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
@@ -441,6 +551,7 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                     // A key-up or release sent to another window never reaches us.
                     victory_hle::modules::gameinput::release_live_keys();
                     victory_hle::modules::gameinput::release_live_pad();
+                    set_capture(false);
                 } else {
                     poll_controller();
                 }
@@ -463,6 +574,8 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
             }
         });
         if !go_on {
+            // SAFETY: AppKit calls on the main thread.
+            unsafe { set_capture(false) };
             victory_hle::modules::gameinput::release_live_keys();
             victory_hle::modules::gameinput::release_live_pad();
             // SAFETY: as above.

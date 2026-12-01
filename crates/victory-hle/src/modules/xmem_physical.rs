@@ -66,7 +66,8 @@ pub trait Observer: Send + Sync {
     /// it is handed out.
     fn pool_created(&self, _pool: &PoolInfo) {}
     /// Every page of the pool is freed and unmapped: drop what wraps
-    /// [`PoolInfo::base`], which is unmapped when this returns.
+    /// [`PoolInfo::base`], which is unmapped when this returns unless the observer holds
+    /// released pools.
     fn pool_released(&self, _pool: &PoolInfo) {}
     /// `[at, at + len)` of title memory now shows `[offset, offset + len)` of
     /// the pool (what it showed before is gone, see `unmapped`), before the
@@ -189,17 +190,17 @@ impl Drop for Pool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.info.id);
-        let mut held = false;
-        if let Some(observer) = observer() {
-            observer.pool_released(&self.info);
-            held = observer.holds_released_pools();
-        }
         // SAFETY: `pool` is not used after this.
         let pool = unsafe { std::mem::ManuallyDrop::take(&mut self.pool) };
-        if held {
-            HELD.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(self.info.id, pool);
+        if let Some(observer) = observer() {
+            if observer.holds_released_pools() {
+                // Before the observer hears of it: it may let go of the pool at once, from
+                // another thread, and a pool held after that stayed for good.
+                HELD.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, pool);
+            }
+            observer.pool_released(&self.info);
         }
     }
 }
@@ -1963,6 +1964,8 @@ mod tests {
         static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Whether [`Log`] holds released pools on this thread.
         static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether [`Log`] lets go of the next released pool before its callback returns.
+        static LET_GO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Makes [`Log`] the observer (once for every test).
@@ -1979,6 +1982,9 @@ mod tests {
         }
         fn pool_released(&self, pool: &PoolInfo) {
             EVENTS.with(|e| e.borrow_mut().push(format!("released {}", pool.len)));
+            if LET_GO.with(|l| l.replace(false)) {
+                let_go_of_pool(pool.id);
+            }
         }
         fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
             EVENTS.with(|e| {
@@ -1992,6 +1998,20 @@ mod tests {
         fn holds_released_pools(&self) -> bool {
             HOLD.with(std::cell::Cell::get)
         }
+    }
+
+    /// A pool let go of as soon as its release is heard is not held afterwards.
+    #[test]
+    fn a_pool_let_go_of_at_once_does_not_stay_held() {
+        log_observer();
+        let pool = Pool::new(PAGE).unwrap();
+        let id = pool.info.id;
+        HOLD.with(|h| h.set(true));
+        LET_GO.with(|l| l.set(true));
+        drop(pool);
+        HOLD.with(|h| h.set(false));
+        assert!(!LET_GO.with(std::cell::Cell::get), "the release was heard");
+        assert!(!HELD.lock().unwrap().contains_key(&id), "let go, but held");
     }
 
     /// An observer that holds released pools keeps a pool's own mapping, and its bytes, after the

@@ -107,6 +107,7 @@ fn lowered() -> lower::Lowered {
         rect_list: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         halves_rendezvous: false,
         native: &native,
         p: &p,
@@ -134,6 +135,8 @@ fn lowered() -> lower::Lowered {
 fn shader() -> HostShader {
     let lowered = lowered();
     HostShader {
+        splits: lowered.splits,
+        table_entries: lowered.table_entries,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

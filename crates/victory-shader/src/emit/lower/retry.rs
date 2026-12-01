@@ -4,12 +4,12 @@
 
 use super::*;
 
-#[cfg(any(test, all(windows, feature = "host")))]
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_pruned(parts, None, false, false)
 }
 
-#[cfg(any(test, all(windows, feature = "host")))]
+#[cfg(test)]
 pub(crate) fn lower_pruned(
     parts: &Parts,
     keep: Option<&KeptOutputs>,
@@ -28,6 +28,7 @@ pub(crate) fn lower_pruned(
 /// console has them in its last wave
 /// ([`crate::structure::structure_limited`]). Where that form is refused
 /// too, the program is as without `limits`: its last group runs whole.
+#[cfg(test)]
 pub(crate) fn lower_limited(
     parts: &Parts,
     keep: Option<&KeptOutputs>,
@@ -65,6 +66,7 @@ pub(crate) fn lower_limited(
 }
 
 /// [`lower_limited`] with the lanes as `parts.st` has them.
+#[cfg(test)]
 fn lower_limited_as_structured(
     parts: &Parts,
     keep: Option<&KeptOutputs>,

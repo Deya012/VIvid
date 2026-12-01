@@ -436,6 +436,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// and whatever may run goes to the GPU.
     pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         let named = self.keep_named(segments.iter().map(|(l, _)| l));
+        #[cfg(target_os = "macos")]
+        self.keep_table_textures(segments.iter().map(|(l, _)| l));
         self.sync_dirty();
         self.submit_synced(queue, segments);
         self.let_named_go(named);

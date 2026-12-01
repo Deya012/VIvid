@@ -2049,6 +2049,118 @@ mod tests {
         assert_eq!(out, bc4_blocks());
     }
 
+    /// What the title relies on when it uses a streamed object: once the entry is done, every byte
+    /// of the reads before it is in place, seen from the polling thread. Raw and zlib reads run on
+    /// the real workers; the poll spins so as to look as early as possible.
+    #[test]
+    fn a_status_is_done_only_once_every_byte_is_in_place() {
+        const SIZE: usize = 48 * 1024;
+        const READS: usize = 12;
+        let plain = pattern(SIZE);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 1);
+        let mut contents = plain.clone();
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        for round in 0..150 {
+            let mut out = vec![[0xEEu8; SIZE]; READS];
+            for (i, o) in out.iter_mut().enumerate() {
+                let o = o.as_mut_ptr().cast();
+                enqueue(
+                    queue,
+                    &if (i + round) % 2 == 0 {
+                        request(0, o, SIZE, file, 0, SIZE)
+                    } else {
+                        request(ZLIB, o, SIZE, file, SIZE as u64, packed.len())
+                    },
+                );
+            }
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            let start = Instant::now();
+            while result(array, 0) == E_PENDING {
+                assert!(start.elapsed() < Duration::from_secs(10), "never completed");
+                std::hint::spin_loop();
+            }
+            assert_eq!(result(array, 0), S_OK);
+            for (i, o) in out.iter().enumerate() {
+                assert!(o[..] == plain[..], "round {round} read {i}");
+            }
+        }
+    }
+
+    /// Characterisation, not the console's known behaviour: a failed read completes its entry (the
+    /// title polls `is_complete` and never reads the result) and leaves the destination as it was,
+    /// and so does a zlib stream that ends short of it, which passes. Either would leave a streamed
+    /// object with a stale header; a failed read is logged ("request failed"), a short one is not.
+    #[test]
+    fn a_failed_or_short_read_is_done_and_leaves_the_rest_as_it_was() {
+        let plain = pattern(1000);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut failed = [0xEEu8; 16];
+        let mut short = [0xEEu8; 1500];
+        let past = packed.len() as u64;
+        enqueue(
+            queue,
+            &request(ZLIB, failed.as_mut_ptr().cast(), 16, file, past, 16),
+        );
+        enqueue_status(queue, array, 0);
+        enqueue(
+            queue,
+            &request(ZLIB, short.as_mut_ptr().cast(), 1500, file, 0, packed.len()),
+        );
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), END_OF_FILE);
+        assert_eq!(wait(array, 1), S_OK);
+        assert_eq!(failed, [0xEE; 16]);
+        assert_eq!(short[..1000], plain[..]);
+        assert_eq!(short[1000..], [0xEE; 500]);
+    }
+
+    /// Characterisation, not the console's known behaviour: an entry enqueued again while its first
+    /// use is pending is done when the reads before the first are, with the second's still
+    /// running. A title that reuses an entry early is told "done" too soon.
+    #[test]
+    fn an_entry_enqueued_twice_is_done_at_its_first_use() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        for _ in 0..2 {
+            read(&mut l, 0, 0, 16);
+            add_ref_instance(array);
+            let status = Command::Status(Status { array, index: 0 });
+            l.lanes.get_mut(&0).unwrap().unsubmitted.push(status);
+        }
+        // SAFETY: an array we created.
+        let entries = unsafe { &(*array).state.entries };
+        entries[0].store(E_PENDING, Ordering::Release);
+        l.submit(0);
+        let (first, second) = (l.start().unwrap(), l.start().unwrap());
+        l.finish(&first, Ok(()));
+        assert_eq!(result(array.cast(), 0), S_OK);
+        assert_eq!(l.lanes[&0].running.len(), 1, "the second read still runs");
+        l.finish(&second, Ok(()));
+    }
+
+    /// Characterisation: a queued read holds no reference on its file, so a title that releases the
+    /// file before the read runs leaves it a dangling one. "The title keeps it open" is assumed.
+    #[test]
+    fn a_queued_read_holds_no_reference_on_its_file() {
+        let (_dir, file) = file_with(&pattern(64));
+        let queue = new_queue(0);
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 0, 16));
+        // SAFETY: a file object we created and hold.
+        let refs = unsafe { &*file.cast::<Instance<File>>() }
+            .refs
+            .load(Ordering::Relaxed);
+        assert_eq!(refs, 1);
+        void(queue, 0x40); // dropped before it runs: the test never starts it
+    }
+
     #[test]
     fn a_closed_queue_completes_nothing() {
         let (_dir, file) = file_with(&pattern(64));

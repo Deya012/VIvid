@@ -944,6 +944,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -971,6 +972,8 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         heap_index_sources: Vec::new(),
         view_marks: lowered.view_marks,
         half_views: lowered.half_views,
+        rect_vertex_ids: lowered.rect_vertex_ids,
+        memory_misses: lowered.memory_misses,
     })
 }
 
@@ -1075,6 +1078,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         heap_index_sources: Vec::new(),
         view_marks: false,
         half_views: Vec::new(),
+        rect_vertex_ids: false,
+        memory_misses: false,
     }
 }
 
@@ -1565,6 +1570,21 @@ impl Host {
     /// Runs a compute pipeline and returns each UAV's contents in heap
     /// order (texels' dwords, row by row).
     pub fn dispatch(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatched(root, pso, d).map_err(|e| {
+            // SAFETY: a plain query. A lost device fails whatever call comes next with no reason.
+            match unsafe { self.device.GetDeviceRemovedReason() } {
+                Ok(()) => e,
+                Err(reason) => format!("{e} (device removed: {reason:?})"),
+            }
+        })
+    }
+
+    fn dispatched(
         &self,
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
@@ -2218,7 +2238,7 @@ fn wait_done(dev: &ID3D12Device, fence: &ID3D12Fence) -> Result<(), String> {
     unsafe {
         while fence.GetCompletedValue() < 1 {
             if let Err(e) = dev.GetDeviceRemovedReason() {
-                return Err(format!("device removed: {e}"));
+                return Err(format!("device removed: {e:?}"));
             }
             if start.elapsed() > GPU_DEADLINE {
                 return Err(format!(
@@ -2227,6 +2247,10 @@ fn wait_done(dev: &ID3D12Device, fence: &ID3D12Fence) -> Result<(), String> {
                 ));
             }
             std::thread::yield_now();
+        }
+        // A lost device completes every fence (at `u64::MAX`).
+        if let Err(e) = dev.GetDeviceRemovedReason() {
+            return Err(format!("device removed: {e:?}"));
         }
     }
     Ok(())

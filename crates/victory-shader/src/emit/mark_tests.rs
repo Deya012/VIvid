@@ -75,6 +75,7 @@ fn lower(
         rect_list: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         halves_rendezvous: false,
         native: &native,
         p: &p,

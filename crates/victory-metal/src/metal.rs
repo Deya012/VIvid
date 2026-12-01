@@ -58,6 +58,9 @@ pub struct Metal {
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// The kernel that gathers an indexed rectangle list's corners (`DrawCall::IndexedRects`).
+    pub(crate) rect_gather:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     /// `VICTORY_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
     /// largest record each let run and each stopped (`gfx.rs`, `GATE`), logged once a second.
     #[allow(clippy::type_complexity)]
@@ -73,12 +76,9 @@ pub struct Metal {
     /// The same for the texture views over buffers (`gfx.rs`, `write_typed_buffer`).
     pub(crate) texbufs_made: std::cell::RefCell<Vec<(objc2::rc::Weak<ProtocolObject<dyn MTLTexture>>, usize)>>,
     pub(crate) cb_fills: std::cell::RefCell<Vec<String>>,
-    /// What heaps let go, kept until the command buffers made before have finished, with the
-    /// work mark then (`gfx.rs`, `Metal::keep_until_done`).
-    #[allow(clippy::type_complexity)]
-    pub(crate) kept_until_done: std::cell::RefCell<
-        std::collections::VecDeque<(u64, Vec<crate::gfx::Res>, Vec<crate::gfx::TextureObject>)>,
-    >,
+    /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
+    /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
+    pub(crate) kept_until_done: crate::gfx::KeptQueue,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -519,6 +519,7 @@ impl Metal {
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
+            rect_gather: Default::default(),
             gate_stats,
             cb_pipes: Default::default(),
             fill_notes: Default::default(),
@@ -825,6 +826,47 @@ impl ComputeBackend for Metal {
             resident: Default::default(),
             views: Default::default(),
         })
+    }
+
+    fn wrap_title_memory_tracked(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
+        let done = released.clone();
+        // Wait-free signal only: the deallocator can run on a Metal GCD thread, so it must never
+        // take host locks or invoke title allocators.
+        let dealloc = block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+            done.store(true, Ordering::Release);
+        });
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped until `released` becomes true.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    Some(&dealloc),
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            // Short-lived host buffers stay encoder-named instead of joining the queue pool set,
+            // so each command buffer retains the allocation directly and `Buffer::drop` never
+            // mutates `pool_set` while prior work is still in flight.
+            pool: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
+    }
+
+    fn reclaim_completed(&self) {
+        self.let_go_of_done();
     }
 
     fn wrap_title_span(&self, len: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(Buffer, *mut u8), String> {

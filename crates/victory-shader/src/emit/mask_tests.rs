@@ -74,6 +74,7 @@ fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate
         narrow_waves: false,
         wave32_host,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -439,9 +440,11 @@ fn what_has_no_form_is_refused_clearly() {
         ),
         "{r:?}"
     );
-    // Console flow brings both halves to a ballot in the lanes below 10.
+    // Its EXEC skip passes the restore, so the wave takes it whole (`structure::votes`), and both
+    // halves come to a ballot in the lanes below 10.
+    // (`victory-gpu`'s `wave_vote_tests` has its values.)
     let l = lowered(DIV_BCNT, 64, true).unwrap();
-    assert!(l.console_flow && l.exchanges);
+    assert!(l.exchanges && !l.console_flow);
     assert!(l.barriers >= 4);
 }
 
@@ -610,6 +613,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
             view_marks: false,
@@ -822,6 +826,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         view_marks: false,
@@ -1012,6 +1017,7 @@ fn mesh(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
@@ -1233,6 +1239,7 @@ fn lane_values(
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: true,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,

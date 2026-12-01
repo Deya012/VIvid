@@ -146,6 +146,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -295,6 +296,8 @@ fn program() -> HostShader {
     ];
     let (shader, memory) = lowered(&w, 10, layout, used);
     assert_eq!(memory, 11, "every access through the pointer is title memory");
+    assert!(shader.memory && shader.memory_writes && shader.view_addresses);
+    assert!(shader.root_uavs.is_empty(), "the root UAV is read as title memory");
     shader
 }
 
@@ -343,6 +346,7 @@ fn lowered(
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -350,8 +354,6 @@ fn lowered(
         view_marks: false,
     })
     .expect("lower");
-    assert!(l.memory && l.memory_writes && l.view_addresses);
-    assert!(l.root_uavs.is_empty(), "the root UAV is read as title memory");
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
@@ -417,9 +419,9 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
     // Heap index 1 (the memory's view) has the title address, index 2 a
     // texture's size fields.
     let mut view_addresses = vec![0u32; 8 * 5];
-    view_addresses[8] = TITLE as u32;
-    let image = [0x1122_3344, 1, 0xC000_0000, 0x0957_C0F9, 0x9004_2FAC, 0, 0x0040_0000, 0];
-    view_addresses[18..26].copy_from_slice(&image);
+    view_addresses[8..10].copy_from_slice(&[TITLE as u32, (TITLE >> 32) as u32]);
+    let image = [0x1122_3344, 0xC000_0001, 0x0957_C0F9, 0x9004_2FAC, 0, 0, 0x0040_0000, 0];
+    view_addresses[16..24].copy_from_slice(&image);
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
@@ -464,7 +466,7 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(
                 out[0],
-                [0x1111_1111, 0x2222_2222, 0x2222_2222, 0, 0, 0x3333_3333, image[0], image[1], image[2]],
+                [0x1111_1111, 0x2222_2222, 0x2222_2222, 0, 0, 0x3333_3333, 0xC000_0000, image[2], image[3]],
                 "{label}: reads"
             );
             assert_eq!(out[1][0x40 / 4], value, "{label}: the store");
@@ -566,6 +568,7 @@ fn four_dwords_at_a_pointer() -> HostShader {
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -849,6 +852,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -1019,6 +1023,7 @@ fn writes_through_views_mark_their_pages() {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -1080,17 +1085,10 @@ fn writes_through_views_mark_their_pages() {
                     &root,
                     &pso,
                     &Dispatch {
-                        roots: vec![
-                            (0, Root::Constants(ud)),
-                            (
-                                1,
-                                Root::View {
-                                    srv: true,
-                                    data: marks,
-                                },
-                            ),
-                            (2, Root::Uav(8)),
-                        ],
+                        roots: [(0, Root::Constants(ud))]
+                            .into_iter()
+                            .chain(mark_roots(&shader, marks, Root::Uav(8)))
+                            .collect(),
                         views: &[View::RawUav(8), View::RawUav(8), View::RawUav(8)],
                         samplers: &[],
                         groups: [1, 1, 1],
@@ -1161,24 +1159,14 @@ fn typed_store_marks_use_the_element_stride_at_page_boundaries() {
                     &root,
                     &pso,
                     &Dispatch {
-                        roots: vec![
+                        // The strides are the one root view (`typed_store_program`).
+                        roots: [
                             (0, Root::Constants(ud)),
-                            (
-                                1,
-                                Root::View {
-                                    srv: true,
-                                    data: vec![stride],
-                                },
-                            ),
-                            (
-                                2,
-                                Root::View {
-                                    srv: true,
-                                    data: vec![base, phase],
-                                },
-                            ),
-                            (3, Root::Uav(8)),
-                        ],
+                            (1, Root::View { srv: true, data: vec![stride] }),
+                        ]
+                        .into_iter()
+                        .chain(mark_roots(&shader, vec![base, phase], Root::Uav(8)))
+                        .collect(),
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],
@@ -1274,6 +1262,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            memory_misses: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -1298,6 +1287,14 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
     assert!(!table.view_marks, "a table read marks nothing");
     let l = lower_with(RootType::ResourceHeap, Vec::new(), 32);
     assert!(l.view_marks && l.heap, "a heap-direct read is marked");
+    assert!(
+        l.root_cbvs.is_empty() && l.root_srvs.is_empty() && l.root_uavs.is_empty(),
+        "root views before the marks: {:?} {:?} {:?}",
+        l.root_cbvs,
+        l.root_srvs,
+        l.root_uavs
+    );
+    assert!(!l.memory && !l.memory_writes, "title memory before the marks");
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
@@ -1341,11 +1338,10 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![
-                        (0, Root::Constants(ud)),
-                        (1, Root::View { srv: true, data: vec![super::VIEW_MARK_NONE; 4] }),
-                        (2, Root::Uav(words)),
-                    ],
+                    roots: [(0, Root::Constants(ud))]
+                        .into_iter()
+                        .chain(mark_roots(&shader, vec![super::VIEW_MARK_NONE; 4], Root::Uav(words)))
+                        .collect(),
                     views: &[View::Texture(1, 1, &texel), View::Texture(1, 1, &texel)],
                     samplers: &[],
                     groups: [1, 1, 1],
@@ -1536,6 +1532,7 @@ fn raw_root_srv_without_used_resource_lowers() {
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: true,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         view_marks: false,
@@ -1555,7 +1552,8 @@ fn raw_root_srv_without_used_resource_lowers() {
 /// Multi-byte writes into title memory that cross a 256 MiB region boundary
 /// or a 4 GiB boundary look up their last byte's region and page in the
 /// page table rather than offsetting the first page's entry or adding the
-/// low dword alone (`Lower::memory`).
+/// low dword alone (`Lower::memory`). The dwords past the boundary go to the
+/// page they lie in (`Lower::tail_store`): nowhere when it is unmapped.
 #[test]
 fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
     let mut w = vec![v_mov_b32(0, ZERO)];
@@ -1611,6 +1609,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -1677,24 +1676,27 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
             continue;
         };
         let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
-        let cases: [(&str, u64, Vec<usize>); 3] = [
+        let cases: [(&str, u64, [u32; 4], Vec<usize>); 3] = [
             (
                 "4 GiB boundary",
                 0x1_FFFF_FFF8,
+                [1, 2, 3, 4],
                 vec![4096, 2 * ENTRIES + 0xFFF],
             ),
             (
                 "256 MiB boundary into unmapped region at block capacity",
                 0x1_0FFF_FFF8,
+                [1, 2, 0, 0],
                 vec![0x11, 512 * ENTRIES + 0xFFF],
             ),
             (
                 "same-page write inside 0x1_FFFF_0000",
                 0x1_FFFF_FF00,
+                [1, 2, 3, 4],
                 vec![2 * ENTRIES + 0xFFF],
             ),
         ];
-        for (case, addr, want_bits) in cases {
+        for (case, addr, stored, want_bits) in cases {
             let mut ud = vec![0u32; shader.user_data_dwords() as usize];
             for u in &shader.user_data {
                 if u.root == RootType::Constants {
@@ -1731,7 +1733,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
             let off = ((addr as u32) & 0xFFFF) as usize / 4;
             assert_eq!(
                 &out[0][off..off + 4],
-                &[1, 2, 3, 4],
+                &stored,
                 "{label} ({case}): store data"
             );
             let marked: Vec<usize> = (0..out[1].len() * 32)
@@ -1826,6 +1828,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -1873,41 +1876,6 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         vgprs: 8,
         layout: vec![RootParam {
             root: RootType::ResourceHeap,
-/// A size query of the view at a descriptor index (#407): the program scales the index to whole
-/// descriptors, loads the four dwords of the entry and keeps only the size fields of dwords 1-3,
-/// guarded by the null test of dword 1. A buffer's table dword 1 is 0, so the translator serves
-/// 0 for it whenever the entry's dword 3 says it is no texture (a null entry, a buffer): such an
-/// entry reads as 0 and the program takes its null branch instead of a size of 0. Bit 0 of an
-/// image's dword 1 says nothing but the marker.
-#[test]
-fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
-    let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
-    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
-    w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
-    w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
-    w.extend([0x8003_FDFF, 0x0000_0000]); // s_add_u32 s3, scc, 0
-    w.extend(s_load(2, 16, 2, 0)); // s[16:19]: dwords 0-3 of the entry
-    w.push(S_WAITCNT_ALL);
-    w.extend([0xBF00_8011]); // s_cmp_eq_i32 s17, 0 (a null entry)
-    w.extend([0x8514_8011]); // s_cselect_b32 s20, 0, s17
-    w.push(v_mov_b32(1, 20));
-    w.extend(buffer_store_dword(1, 8, 0));
-    w.push(v_mov_b32(1, 18));
-    w.extend(buffer_store_dword(1, 8, 4));
-    w.push(v_mov_b32(1, 19));
-    w.extend(buffer_store_dword(1, 8, 8));
-    w.push(S_ENDPGM);
-    let layout = vec![
-        RootParam {
-            root: RootType::Constants,
-            table_offset_dwords: 0,
-            sgprs: 1,
-            base_register: 0,
-            user_data: 0,
-            slot: 0,
-        },
-        RootParam {
-            root: RootType::Table,
             table_offset_dwords: 0,
             sgprs: 1,
             base_register: 0,
@@ -1950,12 +1918,21 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
     })
     .expect("ps lower");
     assert!(ps_lowered.early_depth_stencil);
+    assert!(
+        ps_lowered.root_cbvs.is_empty()
+            && ps_lowered.root_srvs.is_empty()
+            && ps_lowered.root_uavs.is_empty()
+            && !ps_lowered.memory
+            && !ps_lowered.memory_writes,
+        "a root view before the marks"
+    );
     let ps_shader = HostShader {
         stage: HwStage::Ps,
         dxil: ps_lowered.dxil,
@@ -2183,15 +2160,16 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
                 std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), p.cast(), 48);
                 vb.Unmap(0, None);
 
-                let ud_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-                ud_buf.Map(0, None, Some(&mut p)).unwrap();
-                std::ptr::write_bytes(p, 0, 256);
-                ud_buf.Unmap(0, None);
-
                 let marks_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
                 marks_buf.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::copy_nonoverlapping([super::VIEW_MARK_NONE; 4].as_ptr().cast::<u8>(), p.cast(), 16);
                 marks_buf.Unmap(0, None);
+
+                // The view addresses: zeros.
+                let addresses_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                addresses_buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                addresses_buf.Unmap(0, None);
 
                 let bitmap_bytes = u64::from(words) * 4;
                 let bitmap = buf(D3D12_HEAP_TYPE_DEFAULT, bitmap_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2269,13 +2247,21 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
                     bottom: 16,
                     ..Default::default()
                 }]);
-                list.SetGraphicsRootSignature(&root);
+                // The heaps first: a root signature that indexes them directly takes those bound.
                 list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
-                // PS root indices: 0 = VS b0, 1 = PS b0, 2 = PS t2 (marks), 3 = PS u1 (bitmap).
-                list.SetGraphicsRootConstantBufferView(0, ud_buf.GetGPUVirtualAddress());
-                list.SetGraphicsRootConstantBufferView(1, ud_buf.GetGPUVirtualAddress());
-                list.SetGraphicsRootShaderResourceView(2, marks_buf.GetGPUVirtualAddress());
-                list.SetGraphicsRootUnorderedAccessView(3, bitmap.GetGPUVirtualAddress());
+                list.SetGraphicsRootSignature(&root);
+                // 0 = VS b0, 1 = PS b0 (root constants, the heap's base 0), then the pixel
+                // shader's own (`marks_param`).
+                for (n, s) in [(0, &vs_shader), (1, &ps_shader)] {
+                    let zeros = vec![0u32; s.user_data_dwords().max(1) as usize];
+                    list.SetGraphicsRoot32BitConstants(n, zeros.len() as u32, zeros.as_ptr().cast(), 0);
+                }
+                let at = marks_param(&[&vs_shader, &ps_shader]);
+                if ps_shader.view_addresses {
+                    list.SetGraphicsRootShaderResourceView(at - 1, addresses_buf.GetGPUVirtualAddress());
+                }
+                list.SetGraphicsRootShaderResourceView(at, marks_buf.GetGPUVirtualAddress());
+                list.SetGraphicsRootUnorderedAccessView(at + 1, bitmap.GetGPUVirtualAddress());
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.IASetVertexBuffers(
                     0,
@@ -2309,9 +2295,11 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
                 let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
                 queue.Signal(&fence, 1).unwrap();
                 while fence.GetCompletedValue() < 1 {
-                    assert!(dev.GetDeviceRemovedReason().is_ok());
+                    dev.GetDeviceRemovedReason().expect("the device");
                     std::thread::yield_now();
                 }
+                // A lost device completes the fence.
+                dev.GetDeviceRemovedReason().expect("the device");
 
                 let mut out = vec![0u32; words as usize];
                 readback.Map(0, None, Some(&mut p)).unwrap();
@@ -2352,6 +2340,45 @@ fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// The root parameter of the view-mark table in the root signature of these stages
+/// ([`Host::root_signature_for`]), the bitmap's at the next: after each stage's constants, the
+/// root views, the page table and its bitmap, and the view addresses.
+fn marks_param(stages: &[&HostShader]) -> u32 {
+    let mut views: Vec<(u8, u8)> = stages
+        .iter()
+        .flat_map(|s| {
+            let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
+            let srvs = s.root_srvs.iter().map(|&r| (r, 1));
+            cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
+        })
+        .collect();
+    views.sort_unstable();
+    views.dedup();
+    let any = |f: fn(&HostShader) -> bool| u32::from(stages.iter().any(|s| f(s)));
+    (stages.len() + views.len()) as u32
+        + any(|s| s.memory)
+        + any(|s| s.memory_writes)
+        + any(|s| s.view_addresses)
+}
+
+/// The marks, their bitmap and, where the shader takes them, the view addresses (all zeros) of a
+/// compute shader without title memory.
+pub(super) fn mark_roots(shader: &HostShader, marks: Vec<u32>, bitmap: Root) -> Vec<(u32, Root)> {
+    assert!(shader.view_marks && !shader.memory && !shader.memory_writes);
+    let at = marks_param(&[shader]);
+    let mut roots = vec![(at, Root::View { srv: true, data: marks }), (at + 1, bitmap)];
+    if shader.view_addresses {
+        roots.push((at - 1, Root::View { srv: true, data: vec![0; 64] }));
+    }
+    roots
+}
+
+/// The view addresses of a compute shader without title memory or marks.
+fn address_root(shader: &HostShader, addresses: Vec<u32>) -> (u32, Root) {
+    assert!(shader.view_addresses && !shader.view_marks && !shader.memory && !shader.memory_writes);
+    (marks_param(&[shader]) - 1, Root::View { srv: true, data: addresses })
 }
 
 /// Bit indices set in a little-endian 32-bit bitmap word slice.
@@ -2459,6 +2486,7 @@ fn lower_test_cs(native: &NativeProgram, view_marks: bool) -> (lower::Lowered, H
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -2483,7 +2511,7 @@ fn lower_test_cs(native: &NativeProgram, view_marks: bool) -> (lower::Lowered, H
         view_marks: l.view_marks,
         half_views: l.half_views.clone(),
         splits: Vec::new(),
-        table_entries: l.table_entries,
+        table_entries: l.table_entries.clone(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -2653,43 +2681,6 @@ fn wave_coalesced_marks_equal_per_lane_marks_on_the_gpu() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let bitmap_words = 80usize;
-            slot: 1,
-        },
-    ];
-    let used = vec![
-        UsedResource {
-            kind: ResourceType::Uav,
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
-            user_data: 4,
-            slot: 1,
-        },
-        UsedResource {
-            kind: ResourceType::Srv,
-            root: RootType::Table,
-            table_offset_dwords: 32,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
-            user_data: 4,
-            slot: 1,
-        },
-    ];
-    let (shader, _memory) = lowered(&w, 4, layout, used);
-    assert!(shader.view_addresses);
-    // Heap index 1 holds a 64x32 image, index 2 a null entry, index 3 a buffer (address only).
-    let texel = [[0.0f32; 4]];
-    let mut view_addresses = vec![0u32; 8 * 4];
-    view_addresses[8..16].copy_from_slice(&[
-        0xAAAA_1111, 0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0, 0, 0, 0,
-    ]);
-    view_addresses[24..32].copy_from_slice(&[0x1234_5678, 0, 0, 0, 0, 0, 0, 0]);
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
@@ -2716,17 +2707,10 @@ fn wave_coalesced_marks_equal_per_lane_marks_on_the_gpu() {
                         root,
                         pso,
                         &Dispatch {
-                            roots: vec![
-                                (0, Root::Constants(ud)),
-                                (
-                                    1,
-                                    Root::View {
-                                        srv: true,
-                                        data: marks.clone(),
-                                    },
-                                ),
-                                (2, Root::UavData(init_bitmap.clone())),
-                            ],
+                            roots: [(0, Root::Constants(ud))]
+                                .into_iter()
+                                .chain(mark_roots(shader, marks.clone(), Root::UavData(init_bitmap.clone())))
+                                .collect(),
                             views: &[
                                 View::RawUav(64),
                                 View::Buffer {
@@ -2852,39 +2836,16 @@ fn wave_coalesced_marks_preserve_active_lane_when_lane0_inactive_in_branch_and_l
             assert!(l.view_marks && l.wave_ops);
             let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
             let ud = vec![0u32; shader.user_data_dwords() as usize];
-        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
-        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
-        for u in &shader.user_data {
-            ud[u.index as usize] = 0;
-        }
-        for (index, want) in [
-            (1, [0xC000_0001, 0x0007_C00F, 0x9000_0FAC]),
-            (2, [0, 0, 0]),
-            (3, [0, 0, 0]),
-        ] {
-            ud[0] = index;
             let out = host
                 .dispatch(
                     &root,
                     &pso,
                     &Dispatch {
-                        roots: vec![
-                            (0, Root::Constants(ud)),
-                            (
-                                1,
-                                Root::View {
-                                    srv: true,
-                                    data: vec![base, 0],
-                                },
-                            ),
-                            (2, Root::Uav(8)),
-                        ],
+                        roots: [(0, Root::Constants(ud))]
+                            .into_iter()
+                            .chain(mark_roots(&shader, vec![base, 0], Root::Uav(8)))
+                            .collect(),
                         views: &[View::RawUav(64)],
-                            (0, Root::Constants(ud.clone())),
-                            (1, Root::View { srv: true, data: vec![0; 12] }),
-                            (2, Root::View { srv: true, data: view_addresses.clone() }),
-                        ],
-                        views: &[View::RawUav(9), View::Texture(64, 32, &texel), View::NullPair],
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
@@ -2991,6 +2952,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -3112,6 +3074,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
         mesh_fit: Default::default(),
         wave32_host: false,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -3466,8 +3429,9 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                     bottom: 16,
                     ..Default::default()
                 }]);
-                list.SetGraphicsRootSignature(&root);
+                // The heaps first: a root signature that indexes them directly takes those bound.
                 list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
+                list.SetGraphicsRootSignature(&root);
                 let vs_ud = [0u32];
                 let mut ps_ud = vec![0u32; ps_shader.user_data_dwords().max(1) as usize];
                 for u in &ps_shader.user_data {
@@ -3477,13 +3441,16 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                 }
                 list.SetGraphicsRoot32BitConstants(0, vs_ud.len() as u32, vs_ud.as_ptr().cast(), 0);
                 list.SetGraphicsRoot32BitConstants(1, ps_ud.len() as u32, ps_ud.as_ptr().cast(), 0);
-                let mut next_param = 2u32;
                 if !ps_shader.root_srvs.is_empty() {
-                    list.SetGraphicsRootShaderResourceView(next_param, strides_buf.GetGPUVirtualAddress());
-                    next_param += 1;
+                    list.SetGraphicsRootShaderResourceView(2, strides_buf.GetGPUVirtualAddress());
                 }
-                list.SetGraphicsRootShaderResourceView(next_param, marks_buf.GetGPUVirtualAddress());
-                list.SetGraphicsRootUnorderedAccessView(next_param + 1, bitmap.GetGPUVirtualAddress());
+                let at = marks_param(&[&vs_shader, &ps_shader]);
+                if ps_shader.view_addresses {
+                    // Read by nothing here: zeros.
+                    list.SetGraphicsRootShaderResourceView(at - 1, strides_buf.GetGPUVirtualAddress());
+                }
+                list.SetGraphicsRootShaderResourceView(at, marks_buf.GetGPUVirtualAddress());
+                list.SetGraphicsRootUnorderedAccessView(at + 1, bitmap.GetGPUVirtualAddress());
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.IASetVertexBuffers(
                     0,
@@ -3517,9 +3484,11 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                 let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
                 queue.Signal(&fence, 1).unwrap();
                 while fence.GetCompletedValue() < 1 {
-                    assert!(dev.GetDeviceRemovedReason().is_ok());
+                    dev.GetDeviceRemovedReason().expect("the device");
                     std::thread::yield_now();
                 }
+                // A lost device completes the fence.
+                dev.GetDeviceRemovedReason().expect("the device");
 
                 let mut out = vec![0u32; words as usize];
                 readback.Map(0, None, Some(&mut p)).unwrap();
@@ -3717,8 +3686,123 @@ fn wave_coalesced_memory_bit_marks_equal_per_lane_on_the_gpu() {
             let perl_bits = run(&perl_shader, &perl_root, &perl_pso);
             assert_eq!(coal_bits, perl_bits, "{label} ({name}): parity mismatch");
             assert_eq!(marked_bits(&coal_bits), *want, "{label} ({name}): expected bits");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A size query of the view at a descriptor index (#407): the program scales the index to whole
+/// descriptors, loads the four dwords of the entry and keeps only the size fields of dwords 1-3,
+/// guarded by the null test of dword 1. A buffer's table dword 1 is 0, so the translator serves
+/// 0 for it whenever the entry's dword 3 says it is no texture (a null entry, a buffer): such an
+/// entry reads as 0 and the program takes its null branch instead of a size of 0. A program that
+/// keeps any other bit is refused (`gfx_refusal_tests`).
+#[test]
+fn a_size_query_of_a_view_at_an_index_reads_its_size_fields() {
+    let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
+    w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
+    w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
+    w.extend([0x8003_FDFF, 0x0000_0000]); // s_add_u32 s3, scc, 0
+    w.extend(s_load(2, 16, 2, 0)); // s[16:19]: dwords 0-3 of the entry
+    w.push(S_WAITCNT_ALL);
+    w.extend([0xBF00_8011]); // s_cmp_eq_i32 s17, 0 (a null entry)
+    w.extend([0x8517_8081]); // s_cselect_b32 s23, 1, 0
+    w.extend([0x8714_FF11, 0xC000_0001]); // s_and_b32 s20, s17, the width's low bits
+    w.extend([0x8715_FF12, 0x3FFF_FFFF]); // s_and_b32 s21, s18, the width and height
+    w.extend([0x8716_FF13, 0xF00F_FFFF]); // s_and_b32 s22, s19, the swizzle, levels and type
+    for (s, at) in [(20, 0), (21, 4), (22, 8), (23, 12)] {
+        w.push(v_mov_b32(1, s));
+        w.extend(buffer_store_dword(1, 8, at));
+    }
+    w.push(S_ENDPGM);
+    let layout = vec![
+        RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        },
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 1,
+        },
+    ];
+    let used = vec![
+        UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        },
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 32,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        },
+    ];
+    let (shader, _memory) = lowered(&w, 4, layout, used);
+    assert!(shader.view_addresses);
+    // Heap index 1 holds a 64x32 image, index 2 a null entry, index 3 a buffer (address only, its
+    // high half not 0: it still reads as null).
+    let texel = [[0.0f32; 4]];
+    let mut view_addresses = vec![0u32; 8 * 4];
+    view_addresses[8..16].copy_from_slice(&[
+        0xAAAA_1111, 0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0, 0, 0, 0,
+    ]);
+    view_addresses[24..32].copy_from_slice(&[0x1234_5678, 0x1234, 0, 0, 0, 0, 0, 0]);
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = 0;
+        }
+        for (index, want) in [
+            (1, [0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0]),
+            (2, [0, 0, 0, 1]),
+            (3, [0, 0, 0, 1]),
+        ] {
+            ud[0] = index;
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            address_root(&shader, view_addresses.clone()),
+                        ],
+                        views: &[View::RawUav(9), View::Texture(64, 32, &texel), View::NullPair],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
-            assert_eq!(out[0][..3], want, "{label}: index {index}");
+            assert_eq!(out[0][..4], want, "{label}: index {index}");
         }
         ran += 1;
     }
@@ -3726,13 +3810,12 @@ fn wave_coalesced_memory_bit_marks_equal_per_lane_on_the_gpu() {
 }
 
 /// A buffer descriptor's dwords 0 and 1 read as data (#407): dword 0 is the view's address, of
-/// which the table holds the low half, and dword 1 holds its high half in bits 0-15 with the
-/// binding's stride above them (bits 16-29), as the console's `V#` puts them and as the programs
-/// that rebuild a resource descriptor from these words expect (`s_and_b32 dword1, 0xc000ffff`
-/// then a store through it). The stride comes from the binding, not from the descriptor.
+/// which the table holds the low half, and dword 1 its high half in bits 0-15, the only bits the
+/// table has of it: a program that keeps the stride or swizzle above them is refused
+/// (`gfx_refusal_tests`), so this one masks them off.
 #[test]
 fn buffer_descriptor_address_words_read_as_data() {
-    let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
+    let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
     w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
     w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
     w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
@@ -3741,7 +3824,8 @@ fn buffer_descriptor_address_words_read_as_data() {
     w.push(S_WAITCNT_ALL);
     w.push(v_mov_b32(1, 16));
     w.extend(buffer_store_dword(1, 8, 0));
-    w.push(v_mov_b32(1, 17));
+    w.extend([0x8714_FF11, 0xFFFF]); // s_and_b32 s20, s17, 0xffff
+    w.push(v_mov_b32(1, 20));
     w.extend(buffer_store_dword(1, 8, 4));
     w.push(S_ENDPGM);
     let layout = vec![
@@ -3809,8 +3893,7 @@ fn buffer_descriptor_address_words_read_as_data() {
                 &Dispatch {
                     roots: vec![
                         (0, Root::Constants(ud)),
-                        (1, Root::View { srv: true, data: vec![0; 8] }),
-                        (2, Root::View { srv: true, data: view_addresses.clone() }),
+                        address_root(&shader, view_addresses.clone()),
                     ],
                     views: &[View::RawUav(9), View::NullPair, View::NullPair],
                     samplers: &[],
@@ -3818,8 +3901,7 @@ fn buffer_descriptor_address_words_read_as_data() {
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: {e}"));
-        // The address low half, then its high half beside the binding's stride of 16 bytes.
-        assert_eq!(out[0][..2], [0xAABB_CCDD, 0x1234 | 16 << 16], "{label}");
+        assert_eq!(out[0][..2], [0xAABB_CCDD, 0x1234], "{label}");
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
@@ -3835,7 +3917,7 @@ fn buffer_descriptor_address_words_read_as_data() {
 fn a_view_descriptors_tail_dwords_are_the_arrays_fields() {
     const KINDS: [ResourceType; 2] = [ResourceType::Srv, ResourceType::Uav];
     let program = |kind: ResourceType| {
-        let mut w = vec![s_mov_b32(5, 0)]; // s[4:5]: the table at s4, high half 0
+        let mut w = vec![s_mov_b32(5, ZERO as u8)]; // s[4:5]: the table at s4, high half 0
         w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV (table dword 0)
         w.extend([0x8F02_8500]); // s_lshl_b32 s2, s0, 5 (the descriptor index, a root constant)
         w.extend([0x8002_0402]); // s_add_u32 s2, s4, s2
@@ -3925,16 +4007,16 @@ fn a_view_descriptors_tail_dwords_are_the_arrays_fields() {
                 ud[u.index as usize] = 0;
             }
             ud[0] = index as u32;
+            let mut roots = vec![(0, Root::Constants(ud))];
+            if shader.view_addresses {
+                roots.push(address_root(shader, vec![0; 8 * 4]));
+            }
             let out = host
                 .dispatch(
                     root,
                     pso,
                     &Dispatch {
-                        roots: vec![
-                            (0, Root::Constants(ud)),
-                            (1, Root::View { srv: true, data: vec![0; 12] }),
-                            (2, Root::View { srv: true, data: vec![0; 12] }),
-                        ],
+                        roots,
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],

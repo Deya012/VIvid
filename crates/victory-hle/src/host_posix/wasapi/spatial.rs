@@ -390,11 +390,12 @@ extern "win64" fn stream_start(this: *mut Stream) -> HRESULT {
         if state.running {
             return super::AUDCLNT_E_NOT_STOPPED;
         }
+        // A period of slack against the device, there before the device finds the stream running,
+        // then the title's first pass.
+        state.push(&[0.0; PERIOD * DEVICE_CHANNELS]);
         state.running = true;
         state.event
     };
-    // A period of slack against the device, then the title's first pass.
-    s.shared.push(&[0.0; PERIOD * DEVICE_CHANNELS]);
     if event != 0 {
         signal(event);
     }
@@ -403,7 +404,16 @@ extern "win64" fn stream_start(this: *mut Stream) -> HRESULT {
 
 extern "win64" fn stream_stop(this: *mut Stream) -> HRESULT {
     // SAFETY: the title's object.
-    lock(&unsafe { &*this }.shared.state).running = false;
+    let mut state = lock(&unsafe { &*this }.shared.state);
+    if state.running {
+        // `starved` since the last one-second line, which a stopped stream no longer logs.
+        tracing::info!(
+            padding = state.ring.frames(),
+            starved = state.starved,
+            "WASAPI: spatial audio stream stopped"
+        );
+    }
+    state.stop();
     S_OK
 }
 
@@ -690,6 +700,19 @@ mod tests {
             dynamic_used: Arc::new(AtomicU32::new(0)),
             max_dynamic,
         })
+    }
+
+    #[test]
+    fn silence_said_at_the_stop_is_not_said_again() {
+        let stream = test_stream(1);
+        // SAFETY: just made.
+        let shared = unsafe { &(*stream).shared };
+        assert_eq!(stream_start(stream), S_OK);
+        shared.render(&mut vec![0.0; PERIOD * 2 * 3]);
+        assert_eq!(lock(&shared.state).starved, 2 * PERIOD as u64);
+        assert_eq!(stream_stop(stream), S_OK);
+        assert_eq!(stream_start(stream), S_OK);
+        assert_eq!(lock(&shared.state).starved, 0);
     }
 
     #[test]

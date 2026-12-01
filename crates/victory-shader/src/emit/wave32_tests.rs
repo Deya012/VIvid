@@ -141,6 +141,7 @@ fn lowered(
         narrow_waves: false,
         wave32_host,
         zero_copy_memory: false,
+        memory_misses: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,

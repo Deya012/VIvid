@@ -1436,6 +1436,20 @@ pub mod synthetic {
         vertex(&code, &[attribute("POSITION", 0), attribute("TEXCOORD", 1)], 1, &outputs)
     }
 
+    /// [`rect_vertex`] without its vertex ID: parameter 0's z is 0.
+    pub fn rect_vertex_plain() -> Vec<u8> {
+        let code = [
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E14_02F0, // v_mov_b32 v10, 0.5
+            0x7E16_02F2, // v_mov_b32 v11, 1.0
+            0xF800_020F, 12 | 13 << 8 | 11 << 24, // exp param0 v12, v13, v0, v11
+            0xF800_08CF, 8 | 9 << 8 | 10 << 16 | 11 << 24, // exp pos0 v8, v9, v10, v11 done
+            S_ENDPGM,
+        ];
+        let attribute = |name, row| Element { name, index: 0, kind: 0, row, col: 0, cols: 4 };
+        vertex(&code, &[attribute("POSITION", 0), attribute("TEXCOORD", 1)], 1, &row_elements(1, false, true))
+    }
+
     /// The pixel program of [`rect_vertex`]: parameter 0's x, y and z as red, green and blue.
     pub fn rect_pixel() -> Vec<u8> {
         let mut code = Vec::new();
@@ -1714,6 +1728,7 @@ pub(crate) mod tests {
         let options = emit::Options {
             wave32_host: true,
             zero_copy_memory: true,
+            memory_misses: false,
             ..Default::default()
         };
         let full = emit::translate_with(&ms, options).unwrap();

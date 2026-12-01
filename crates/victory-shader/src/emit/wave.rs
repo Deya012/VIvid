@@ -273,7 +273,7 @@ pub(super) fn has_sections(p: &Program) -> bool {
 }
 
 /// Section boundaries without simulating their values, for selecting the control-flow path.
-pub(super) fn section_ranges(p: &Program, block: usize) -> impl Iterator<Item = std::ops::RangeInclusive<usize>> + '_ {
+pub(crate) fn section_ranges(p: &Program, block: usize) -> impl Iterator<Item = std::ops::RangeInclusive<usize>> + '_ {
     let mut from = 0;
     std::iter::from_fn(move || {
         let (start, end, _) = next_section(&p.blocks[block].insts, from)?;
@@ -1844,6 +1844,7 @@ mod tests {
                 narrow_waves: false,
                 wave32_host: true,
                 zero_copy_memory: false,
+                memory_misses: false,
                 rect_list: false,
                 copy_params: [0; 32],
                 view_marks: false,
