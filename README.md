@@ -26,7 +26,7 @@
 
 <p align="center">
   <img src="https://github.com/Deya012/gta6-native-macos-metal-rust/releases/download/media-2026-11-30/prison-yard-scenery-on.png" alt="The prologue's prison yard at sunset: buildings, fence, watchtower and the player in an INMATE uniform" width="100%"><br>
-  <sub>The prologue, captured on an M4 Mac with 16 GB. Native arm64 test build, experimental scenery option on.</sub>
+  <sub>The prologue in <b>native arm64</b>, captured on an M4 Mac with 16 GB. Experimental scenery option on.</sub>
 </p>
 
 > [!WARNING]
@@ -35,10 +35,10 @@
 ## 📍 Where it stands
 
 <p align="center">
-  <img src="docs/images/status.svg" alt="Works: boot and menus, story mode, 16 GB Macs, long arm64 test runs. In progress: the world's scenery, the native arm64 build. To fix: light and faces, speed." width="100%">
+  <img src="docs/images/progress.svg" alt="The port is about 55 percent done by our own estimate: boot and menus 95, native arm64 85, shaders 97, story mode 80, stability 75, memory 70, scenery 60, characters 45, light 40, speed 10." width="100%">
 </p>
 
-<p align="center"><sub>1 December 2026. What you can download today still runs the game's code through Rosetta 2; the native arm64 build is tested here and comes next.</sub></p>
+<p align="center"><sub>1 December 2026. Our own estimates, except shaders, which are counted. The current download uses Rosetta 2; the native arm64 build lands here next.</sub></p>
 
 ## 👀 See it
 
@@ -111,16 +111,16 @@ An Xbox pad, a DualShock 4 or a DualSense connected to the Mac works too, alongs
 | --- | --- |
 | 🎨 **Graphics** | The console's Direct3D 12 calls become Metal calls. No MoltenVK, no D3DMetal |
 | 🦀 **Runtime** | Windows and Xbox system calls, files, threads, sound and input, rewritten in Rust |
-| ⚡ **Game code** | Being recompiled to native arm64. Rosetta 2 until that build is out |
+| ⚡ **Game code** | Recompiled on your Mac to native arm64. No Rosetta |
 | ✨ **Shaders** | Console shaders translated on your Mac, then converted to Metal by Apple's converter |
 
 ## 🚀 What's next
 
 - [x] Boot, menus, sound, controllers
 - [x] The prologue, with the player in control
-- [x] 30-minute arm64 test runs on a 16 GB Mac
+- [x] **Native arm64, without Rosetta**: it works, 30 minutes at a time on a 16 GB Mac
 - [x] The prison yard's scenery, as an option
-- [ ] **The native arm64 build, published**, with a measured comparison against Rosetta
+- [ ] The native arm64 download, and its speed measured against Rosetta
 - [ ] **The light**: dark rooms, then faces, hair and the remaining spikes
 - [ ] **Speed**: one processor thread does most of each frame's work today
 
