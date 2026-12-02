@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="460" viewBox="0 0 1280 460" role="img" aria-labelledby="t d">
+<title id="t">VIvid</title><desc id="d">A drawn sunset over the sea, with the project name VIvid: GTA VI, native on Mac, in Rust and Metal.</desc>
+<defs>
+<linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="364"><stop offset="0" stop-color="#0d0722"/><stop offset=".45" stop-color="#31114f"/><stop offset=".78" stop-color="#8d2468"/><stop offset="1" stop-color="#ff7a4d"/></linearGradient>
+<linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6a1c63"/><stop offset="1" stop-color="#12082a"/></linearGradient>
+<linearGradient id="sun" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe08a"/><stop offset=".55" stop-color="#ff9d55"/><stop offset="1" stop-color="#ff4f7e"/></linearGradient>
+<linearGradient id="name" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffd08a"/><stop offset=".5" stop-color="#ff7fa6"/><stop offset="1" stop-color="#b98bff"/></linearGradient>
+<radialGradient id="glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#ff9d55" stop-opacity=".55"/><stop offset="1" stop-color="#ff4f7e" stop-opacity="0"/></radialGradient>
+<clipPath id="disc"><circle cx="980" cy="236" r="151"/></clipPath>
+<clipPath id="round"><rect width="1280" height="460" rx="26"/></clipPath>
+</defs>
+<g clip-path="url(#round)">
+<rect width="1280" height="460" fill="url(#sky)"/><circle cx="60" cy="44" r="1.4" fill="#fff" opacity=".55"/><circle cx="150" cy="92" r="1" fill="#fff" opacity=".55"/><circle cx="233" cy="30" r="1.2" fill="#fff" opacity=".55"/><circle cx="318" cy="70" r="0.9" fill="#fff" opacity=".55"/><circle cx="402" cy="38" r="1.3" fill="#fff" opacity=".55"/><circle cx="505" cy="84" r="0.9" fill="#fff" opacity=".55"/><circle cx="590" cy="28" r="1.1" fill="#fff" opacity=".55"/><circle cx="676" cy="64" r="1" fill="#fff" opacity=".55"/><circle cx="742" cy="24" r="1.3" fill="#fff" opacity=".55"/><circle cx="812" cy="90" r="0.9" fill="#fff" opacity=".55"/><circle cx="1180" cy="52" r="1.3" fill="#fff" opacity=".55"/><circle cx="1222" cy="118" r="1" fill="#fff" opacity=".55"/><circle cx="1090" cy="30" r="1" fill="#fff" opacity=".55"/><circle cx="980" cy="44" r="1.2" fill="#fff" opacity=".55"/><circle cx="890" cy="36" r="1" fill="#fff" opacity=".55"/><circle cx="36" cy="150" r="1" fill="#fff" opacity=".55"/><circle cx="110" cy="196" r="0.9" fill="#fff" opacity=".55"/><circle cx="1246" cy="202" r="0.9" fill="#fff" opacity=".55"/>
+<circle cx="980" cy="250" r="300" fill="url(#glow)"/>
+<circle cx="980" cy="236" r="150" fill="url(#sun)"/><g clip-path="url(#disc)"><rect x="760" y="236" width="440" height="3" fill="url(#sky)"/><rect x="760" y="256" width="440" height="5" fill="url(#sky)"/><rect x="760" y="278" width="440" height="7" fill="url(#sky)"/><rect x="760" y="302" width="440" height="9" fill="url(#sky)"/><rect x="760" y="328" width="440" height="12" fill="url(#sky)"/></g>
+<rect y="364" width="1280" height="96" fill="url(#sea)"/><rect y="363" width="1280" height="2" fill="#ffb36b" opacity=".8"/><rect x="815" y="372" width="330" height="3" rx="1.5" fill="#ffb36b" opacity="0.75"/><rect x="835" y="383" width="290" height="3" rx="1.5" fill="#ffb36b" opacity="0.6"/><rect x="819" y="394" width="322" height="3" rx="1.5" fill="#ffb36b" opacity="0.5"/><rect x="862" y="405" width="236" height="3" rx="1.5" fill="#ffb36b" opacity="0.45"/><rect x="845" y="416" width="270" height="3" rx="1.5" fill="#ffb36b" opacity="0.36"/><rect x="890" y="427" width="180" height="3" rx="1.5" fill="#ffb36b" opacity="0.3"/><rect x="878" y="438" width="204" height="3" rx="1.5" fill="#ffb36b" opacity="0.22"/><rect x="920" y="449" width="120" height="3" rx="1.5" fill="#ffb36b" opacity="0.18"/>
+<g font-family="-apple-system, SF Pro Display, SF Pro Text, Helvetica Neue, Segoe UI, Arial, sans-serif">
+<text x="64" y="150" font-size="104" font-weight="800" letter-spacing="-3" fill="url(#name)">VIvid</text>
+<text x="64" y="232" font-size="68" font-weight="800" letter-spacing="-1.5" fill="#fff">GTA VI, native on Mac</text>
+<text x="66" y="284" font-size="25" font-weight="500" fill="#f2e6ff">The Xbox Series game on Apple Silicon. Rust + Metal.</text>
+</g>
+<g font-family="SF Mono, Menlo, Consolas, monospace" font-size="17" font-weight="600" fill="#ffe9d6">
+<g><rect x="64" y="392" width="126" height="38" rx="19" fill="#fff" fill-opacity=".12"/><text x="127" y="417" text-anchor="middle">no Wine</text></g>
+<g><rect x="204" y="392" width="176" height="38" rx="19" fill="#fff" fill-opacity=".12"/><text x="292" y="417" text-anchor="middle">no CrossOver</text></g>
+<g><rect x="394" y="392" width="164" height="38" rx="19" fill="#fff" fill-opacity=".12"/><text x="476" y="417" text-anchor="middle">no D3DMetal</text></g>
+</g>
+</g></svg>

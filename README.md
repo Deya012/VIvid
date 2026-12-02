@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/vivid-banner.svg" alt="VIvid: GTA VI, native on Mac, with Rust and Metal. No Wine, no CrossOver, no D3DMetal." width="100%">
+</p>
+
 <h1 align="center">VIvid</h1>
 
 <p align="center">
@@ -12,6 +16,11 @@ No Wine, no CrossOver, no Game Porting Toolkit: the game's code runs in our own 
 <img alt="GPL-3.0 licence" src="https://img.shields.io/badge/licence-GPL--3.0-lightgrey">
 </p>
 
+<p align="center">
+  <img src="https://github.com/Deya012/VIvid/releases/download/media-2026-11-30/prison-yard-scenery-on.png" alt="The prologue's prison yard at sunset: buildings, fence, watchtower and the player in an inmate uniform" width="100%"><br>
+  <sub>The prologue in native arm64, captured on an M4 Mac with 16 GB. Experimental scenery option on.</sub>
+</p>
+
 > [!IMPORTANT]
 > **Not playable yet.** The game boots, plays its boot movie and shows every menu and setup screen with sound, keyboard and controllers. It loads story mode and runs into the prologue. The world is still too dark, missing pieces and slow.
 >
@@ -23,6 +32,7 @@ VIvid was called *Native VIctory for macOS* until December 2026. The code still 
 
 - [Why native?](#why-native)
 - [Where we are](#where-we-are)
+- [See it](#see-it)
 - [Quick start](#quick-start)
 - [Controls](#controls)
 - [Reporting a run](#reporting-a-run)
@@ -43,9 +53,17 @@ The usual way to play Windows games on a Mac stacks Wine, a Direct3D 12 layer an
 
 Fewer layers means fewer places for things to break and less time lost on each frame.
 
+<p align="center">
+  <img src="docs/images/how-it-works.svg" alt="The game's own code, from your copy, calls a Rust runtime that uses macOS and a graphics layer that uses Metal; console shaders are translated to Metal." width="100%">
+</p>
+
 ## Where we are
 
 Our own estimates, on a 16 GB M4. A number only goes up with proof: a measurement, a test that failed before the fix and passes after, or paired screenshots.
+
+<p align="center">
+  <img src="docs/images/progress.svg" alt="About 55 percent done by our own estimate: boot and menus 95, native arm64 85, shaders 97, story mode 80, stability 75, memory 70, scenery 60, characters 45, light 40, speed 10." width="100%">
+</p>
 
 | Area | Done | What is left |
 | --- | --- | --- |
@@ -61,6 +79,19 @@ Our own estimates, on a 16 GB M4. A number only goes up with proof: a measuremen
 | Frame rate | about 10% | About 1 to 3 fps in the world today; the first goal is 10, then 30 |
 
 Open problems, with what we know about each one, are in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
+
+## See it
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="https://github.com/Deya012/VIvid/releases/download/media-2026-11-30/prison-yard-scenery-off.png" alt="The yard without the scenery option"><br><sub><b>Before.</b> Almost no scenery.</sub></td>
+    <td width="50%" align="center"><img src="https://github.com/Deya012/VIvid/releases/download/media-2026-11-30/prison-yard-scenery-on.png" alt="The yard with the scenery option"><br><sub><b>After.</b> The same place, scenery option on.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="https://github.com/Deya012/VIvid/releases/download/v0.1.0/prison-yard-1080p.png" alt="The prison yard at 1080p in the published build"><br><sub><b>In game at 1080p</b>, in the first published build.</sub></td>
+    <td width="50%" align="center"><img src="https://github.com/Deya012/VIvid/releases/download/media-2026-11-30/launcher-play.png" alt="The launcher's Play page"><br><sub><b>The launcher</b>, shown with demonstration data (before the rename).</sub></td>
+  </tr>
+</table>
 
 ## Quick start
 
