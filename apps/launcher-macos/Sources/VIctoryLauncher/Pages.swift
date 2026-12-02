@@ -148,10 +148,10 @@ private struct CheckCard: View {
                     .disabled(model.taskBlocker != nil)
                     .help("Runs tools/macos/native-setup.sh")
             } else {
-                Button { model.build() } label: { Label("Build victory", systemImage: "hammer.fill") }
+                Button { model.build() } label: { Label("Build VIvid", systemImage: "hammer.fill") }
                     .buttonStyle(GlowButtonStyle(height: 26))
                     .disabled(model.taskBlocker != nil)
-                    .help("Runs tools/macos/native-setup.sh: the pinned Rust toolchain, then victory in release (a few minutes the first time).")
+                    .help("Runs tools/macos/native-setup.sh: the pinned Rust toolchain, then VIvid in release (a few minutes the first time).")
             }
         case .chooseRepository:
             Button { model.chooseRepository() } label: { Label("Choose Checkout", systemImage: "folder") }

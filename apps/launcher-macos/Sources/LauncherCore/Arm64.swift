@@ -104,7 +104,7 @@ public enum Arm64 {
         }
         guard manifest.binary.hasPrefix("/"), fm.isExecutableFile(atPath: manifest.binary),
               hash(URL(fileURLWithPath: manifest.binary)) == manifest.binarySha256.lowercased()
-        else { return "The arm64 victory is missing or was rebuilt." }
+        else { return "The arm64 VIvid engine is missing or was rebuilt." }
         guard hash(exe) == manifest.exeSha256.lowercased() else {
             return "Built from another executable than this folder's."
         }

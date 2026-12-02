@@ -160,7 +160,7 @@ public struct TaskProgress: Equatable, Sendable {
             let numbers = line[range].dropFirst(5).split(separator: "/").compactMap { Int($0) }
             if numbers.count == 2 { (step, stepCount) = (numbers[0], numbers[1]) }
             fraction = nil
-            detail = step == 1 ? "Building victory for this Mac's processor" : "Translating the shaders earlier runs kept"
+            detail = step == 1 ? "Building VIvid for this Mac's processor" : "Translating the shaders earlier runs kept"
         } else if line.hasPrefix("Compiling ") {
             let name = line.dropFirst(10).split(separator: " ").first.map(String.init) ?? ""
             detail = "Compiling \(name)"

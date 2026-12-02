@@ -44,7 +44,7 @@ public struct Check: Identifiable, Equatable, Sendable {
     public static func pending(_ id: Kind) -> Check {
         let titles: [Kind: String] = [
             .mac: "This Mac", .rosetta: "Rosetta 2", .shaderConverter: "Metal Shader Converter",
-            .rust: "Rust toolchain", .victory: "victory binary",
+            .rust: "Rust toolchain", .victory: "VIvid engine",
         ]
         return Check(id, titles[id] ?? id.rawValue, .checking, "Checking…")
     }
@@ -124,7 +124,7 @@ public enum Checks {
         }
         if !nm.stdout.contains(shaderConverterExport) {
             return Check(.shaderConverter, "Metal Shader Converter", .missing,
-                         "Older than 3.0, which victory refuses. Install 3.0 or later.",
+                         "Older than 3.0, which VIvid refuses. Install 3.0 or later.",
                          fixes: [download])
         }
         return Check(.shaderConverter, "Metal Shader Converter", .ok, "Installed (3.0 or later)")
@@ -147,7 +147,7 @@ public enum Checks {
             return Check(.rust, "Rust toolchain", .ok, "rustup and cargo found")
         case (nil, _):
             return Check(.rust, "Rust toolchain", .missing,
-                         "rustup not found. Needed to build victory (Homebrew's rust formula does not work).", fixes: fixes)
+                         "rustup not found. Needed to build VIvid (Homebrew's rust formula does not work).", fixes: fixes)
         case (_, nil):
             return Check(.rust, "Rust toolchain", .missing, "cargo not found.", fixes: fixes)
         }
@@ -157,7 +157,7 @@ public enum Checks {
     /// (Cargo's target directory, then `x86_64-apple-darwin/release/victory`).
     public static func victory(repository: URL?, environment: [String: String] = Shell.childEnvironment()) -> (Check, String?) {
         guard let repository else {
-            return (Check(.victory, "victory binary", .missing,
+            return (Check(.victory, "VIvid engine", .missing,
                           "Port checkout not found (the folder with tools/macos/run-native.sh).",
                           fixes: [.chooseRepository]), nil)
         }
@@ -168,15 +168,15 @@ public enum Checks {
         let path = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard out.ok, path.hasPrefix("/") else {
             let why = out.stderr.split(separator: "\n").last.map(String.init) ?? "cargo did not answer."
-            return (Check(.victory, "victory binary", .missing, "Cannot locate the build output: \(why)", fixes: [.build]), nil)
+            return (Check(.victory, "VIvid engine", .missing, "Cannot locate the build output: \(why)", fixes: [.build]), nil)
         }
         guard FileManager.default.isExecutableFile(atPath: path) else {
-            return (Check(.victory, "victory binary", .missing,
+            return (Check(.victory, "VIvid engine", .missing,
                           "Not built yet. Build runs tools/macos/native-setup.sh (a few minutes).",
                           fixes: [.build]), path)
         }
         let date = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)
             .map { "Built " + $0.formatted(.dateTime.month(.abbreviated).day().hour().minute()) } ?? "Built"
-        return (Check(.victory, "victory binary", .ok, date, fixes: [.build]), path)
+        return (Check(.victory, "VIvid engine", .ok, date, fixes: [.build]), path)
     }
 }

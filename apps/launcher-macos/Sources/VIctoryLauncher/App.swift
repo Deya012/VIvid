@@ -38,7 +38,7 @@ private struct GameCommands: View {
         Button("Open Logs Folder") { model.openLogsFolder() }
             .keyboardShortcut("l", modifiers: [.command, .shift])
         Divider()
-        Button("Build victory") { model.build() }
+        Button("Build VIvid") { model.build() }
             .disabled(model.taskBlocker != nil)
         Button("Warm Up Shaders") { model.prewarm() }
             .disabled(model.taskBlocker != nil)

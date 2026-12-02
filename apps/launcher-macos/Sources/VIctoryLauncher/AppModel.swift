@@ -64,7 +64,7 @@ final class AppModel: ObservableObject {
 
     enum TaskKind {
         case build, prewarm
-        var title: String { self == .build ? "Building victory" : "Warming up shaders" }
+        var title: String { self == .build ? "Building VIvid" : "Warming up shaders" }
     }
 
     struct TaskState {

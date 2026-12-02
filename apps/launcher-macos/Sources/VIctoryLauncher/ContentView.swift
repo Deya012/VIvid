@@ -102,7 +102,7 @@ private struct ActionBar: View {
             Button { model.prewarm() } label: { Label("Warm Up Shaders", systemImage: "flame") }
                 .buttonStyle(GlassButtonStyle())
                 .disabled(model.taskBlocker != nil)
-                .help("Builds victory for this Mac's processor, then translates the shaders earlier runs kept into the cache the game reads. Uses every core: not during a game.")
+                .help("Builds VIvid for this Mac's processor, then translates the shaders earlier runs kept into the cache the game reads. Uses every core: not during a game.")
             Button { model.openLogsFolder() } label: { Label("Logs", systemImage: "folder") }
                 .buttonStyle(GlassButtonStyle())
                 .disabled(model.repository == nil)
@@ -186,7 +186,7 @@ private struct StatusBlock: View {
         case .waitingForLock:
             return "Another run holds \((model.settings.lockFile as NSString).lastPathComponent). Starts when it ends."
         case .loading, .inWorld, .stopping:
-            return "Starting victory…"
+            return "Starting VIvid…"
         case .finished(let code) where ![0, 130, 143].contains(code):
             return "The console on Play has the last lines of the log."
         case .idle, .finished:
@@ -241,7 +241,7 @@ private struct Hero: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: compact ? 0 : 1) {
                 Text("VI").foregroundStyle(Theme.logo)
-                Text("ctory").foregroundStyle(.white)
+                Text("vid").foregroundStyle(.white)
             }
             .font(.system(size: compact ? 60 : 84, weight: .black))
             .tracking(compact ? -1 : -1.5)
