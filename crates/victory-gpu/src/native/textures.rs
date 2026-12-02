@@ -1837,6 +1837,45 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         None
     }
 
+    /// The attachments a depth view names, one a slice (`None`: not a view the host can take apart).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn depth_targets_of(&mut self, record: crate::descriptor::RtvRecord) -> Option<Vec<Rc<B::Texture>>> {
+        let key = record.resource as usize;
+        self.realize(key);
+        let key = self.owner_of(key);
+        let t = self.textures.get_mut(&key)?;
+        let desc = t.info.desc()?;
+        if !desc.format.is_depth() {
+            return None;
+        }
+        let (mip, first, count) =
+            record.native_dsv_subresource(t.info.dimension, t.info.depth_or_layers.max(1), desc.mips, t.info.layout.desc.samples)?;
+        let mut out = Vec::new();
+        for slice in first..first + count {
+            if (mip, slice) == (0, 0) {
+                out.push(t.texture.clone());
+                continue;
+            }
+            let view = ViewDesc { format: desc.format, dim: None, mips: (mip, 1), slices: (slice, 1), swizzle: ViewDesc::IDENTITY };
+            if let Some((_, texture)) = t.target_views.iter().find(|(cached, _)| *cached == view) {
+                out.push(texture.clone());
+                continue;
+            }
+            match self.host.backend.create_texture_view(&t.texture, &view) {
+                Ok(texture) => {
+                    let texture = Rc::new(texture);
+                    t.target_views.push((view, texture.clone()));
+                    out.push(texture);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ?view, "no host view for a depth view");
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
     /// or a prepared dispatch's unordered-access view of it. From now on the host texture is the
     /// GPU's and the CPU-side sync no longer fills it from title memory (which titles change under

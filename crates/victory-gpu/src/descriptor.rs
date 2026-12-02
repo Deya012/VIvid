@@ -345,10 +345,32 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
-    /// The native clear command addresses mip 0 of a single-sampled 1D or 2D texture.
+    /// The mip, and the first slice and slice count, a single-sampled depth view of a 1D or 2D
+    /// texture of `layers` layers and `mips` levels names.
     #[cfg(target_os = "macos")]
-    pub(crate) fn native_dsv_base_view(&self) -> bool {
-        self.described == 0 || (matches!(self.desc[1], 1 | 3) && self.desc[3] == 0)
+    pub(crate) fn native_dsv_subresource(
+        &self,
+        dimension: victory_formats::texture::Dimension,
+        layers: u32,
+        mips: usize,
+        samples: u32,
+    ) -> Option<(usize, usize, usize)> {
+        use victory_formats::texture::Dimension::{Tex1d, Tex2d};
+        if samples != 1 || !matches!(dimension, Tex1d | Tex2d) {
+            return None;
+        }
+        // D3D12_DEPTH_STENCIL_VIEW_DESC: format, dimension, flags, then mip, first slice, slices.
+        let (mip, first, count) = match (dimension, self.desc) {
+            // A null description: mip 0 of every slice.
+            _ if self.described == 0 => (0, 0, layers),
+            (Tex1d, [_, 1, _, mip, ..]) | (Tex2d, [_, 3, _, mip, ..]) => (mip, 0, 1),
+            (Tex1d, [_, 2, _, mip, first, count]) | (Tex2d, [_, 4, _, mip, first, count]) => (mip, first, count),
+            _ => return None,
+        };
+        let available = layers.checked_sub(first)?;
+        let count = if count == u32::MAX { available } else { count };
+        (count > 0 && count <= available && (mip as usize) < mips)
+            .then_some((mip as usize, first as usize, count as usize))
     }
 
     /// The format the view names (0: the resource's own).

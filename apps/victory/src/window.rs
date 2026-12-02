@@ -1,4 +1,4 @@
-//! The window of the native macOS host: an `NSWindow` (1920x1080 content, "VIctory") whose view
+//! The window of the native macOS host: an `NSWindow` (1920x1080 content, "VIvid") whose view
 //! is the `CAMetalLayer` the GPU presents into, driven by an AppKit event loop on the process
 //! main thread while the title runs on its own threads. Closing the window ends the process.
 //!
@@ -86,7 +86,7 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let quit: Retained<AnyObject> = msg_send![
             msg_send![class!(NSMenuItem), alloc],
-            initWithTitle: &*NSString::from_str("Quit VIctory"),
+            initWithTitle: &*NSString::from_str("Quit VIvid"),
             action: objc2::sel!(terminate:),
             keyEquivalent: &*NSString::from_str("q")
         ];
@@ -106,7 +106,7 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
             backing: 2usize,
             defer: Bool::NO
         ];
-        let _: () = msg_send![&*window, setTitle: &*NSString::from_str("VIctory")];
+        let _: () = msg_send![&*window, setTitle: &*NSString::from_str("VIvid")];
         // The view hosts our layer: set the layer first, then ask for layers.
         let view: *mut AnyObject = msg_send![&*window, contentView];
         let layer = layer.cast::<AnyObject>();

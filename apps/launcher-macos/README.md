@@ -1,4 +1,4 @@
-# VIctory Launcher
+# VIvid launcher
 
 A small native macOS app that runs the port without a terminal: choose the game folder, pick a
 preset, press Play. It checks the Mac, builds `victory` when needed, streams the run's log and
@@ -13,7 +13,7 @@ Apple Silicon and the Command Line Tools are enough (`xcode-select --install`); 
 
 ```bash
 apps/launcher-macos/build-app.sh
-open "apps/launcher-macos/build/VIctory Launcher.app"
+open "apps/launcher-macos/build/VIvid.app"
 ```
 
 The app remembers the checkout it was built from. If you move the checkout, choose it again in

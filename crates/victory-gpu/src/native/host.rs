@@ -947,8 +947,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What an unordered access clear of `view` clears: the level of a texture the view names
-    /// (the plane of its twin, for a depth texture), as an attachment, with a description for
-    /// traces; or a buffer view's range. A texture the host has not realized gives `None`.
+    /// (the plane of its twin, for a depth texture), as an attachment, with its host format when
+    /// known and a description for traces; or a buffer view's range. A texture the host has not
+    /// realized gives `None`.
     #[cfg(target_os = "macos")]
     pub(crate) fn unordered_clear_target(&self, view: &crate::descriptor::View) -> Option<(ClearTarget<B>, String, (u32, u32))> {
         let resources = self.resources.borrow();
@@ -960,7 +961,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let info = texture_info_of(resource);
                 let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
                 if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
-                    return Some((ClearTarget::Texture(plane), format!("depth twin of format {format}"), size));
+                    return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
                     return None;
@@ -973,16 +974,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     return None;
                 }
                 let mip = mips.map_or(0, |m| m.0 as usize);
+                let own = info_format(resource);
                 let target = if mip == 0 {
                     texture
                 } else {
-                    let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY, dim: None }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own?, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY, dim: None }).ok()?)
                 };
-                Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
+                Some((ClearTarget::Texture(target, own), format!("texture of format {format} level {mip}"), size))
             }
             Decoded::Sampler { .. } => None,
         }
+    }
+
+    /// The format an unordered access clear of `view` writes to twin `plane` of depth texture
+    /// `resource` in: the plane's own (`twin::plane_formats`), whatever the view's, as the plane
+    /// is a texture of that format; but R16_UNORM for a 16-bit unorm view of a float plane (the
+    /// console's 16-bit depth held as host float depth), so a uint clear's 16 bits are its value.
+    #[cfg(target_os = "macos")]
+    fn twin_clear_format(&self, resource: usize, plane: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<Format> {
+        use crate::descriptor::View;
+        let desc = self.depths.borrow().get(&resource)?.1;
+        let twins = self.twins.borrow();
+        let i = twins.get(&resource)?.as_ref()?.planes.iter().position(|p| Rc::ptr_eq(&p.texture, plane))?;
+        let physical = twin::plane_formats(desc.format)?.get(i)?.0;
+        let requested = match view {
+            View::Unordered(_, _, Some(d)) => super::descriptors::format(d[0]),
+            View::Placed(_, _, d) => super::descriptors::format(d[0]),
+            _ => None,
+        };
+        Some(match (physical, requested) {
+            (Format::R32Float, Some(Format::R16Unorm)) => Format::R16Unorm,
+            _ => physical,
+        })
     }
 
     /// The title texture the table bound at root `slot` shows at `entry` (debugging).
@@ -1046,7 +1069,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             _ => return None,
         };
         let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || mip != 0 {
+        if d[1] != 4 || (mip != 0 && unordered) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -3550,8 +3573,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY, dim: None })?;
-                        self.backend.write_texture(&heap.heap, index, &v, 0.0);
+                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
@@ -3568,6 +3591,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 swizzle,
                             },
                         )?;
+                        let min_lod = super::descriptors::host_min_lod(min_lod, first, dropped);
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
@@ -4259,8 +4283,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
     /// `HEAP_VIEWS` its minimum LOD clamp ([`super::descriptors::min_lod_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
-        let lod = view.map_or(0, |v| super::descriptors::min_lod_word(v, &self.resources.borrow()));
+        let lod = view.map_or(0, |v| self.min_lod_word(v));
         Self::write_stride_words(pages, index, self.stride_word(view), lod);
+    }
+
+    fn min_lod_word(&self, view: &crate::descriptor::View) -> u32 {
+        super::descriptors::min_lod_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
     }
 
     /// [`Self::write_strides`] with the two dwords given.
@@ -5109,7 +5137,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        let of_texture = |t: &Rc<B::Texture>| twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t)).cloned();
+        let of_texture = |t: &Rc<B::Texture>| {
+            twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
+        };
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
@@ -6068,7 +6098,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
 #[cfg(target_os = "macos")]
 pub(crate) enum ClearTarget<B: GraphicsBackend> {
-    Texture(Rc<B::Texture>),
+    /// The attachment and the host format a clear writes it in (`None`: not known, a texture
+    /// the title did not describe).
+    Texture(Rc<B::Texture>, Option<Format>),
     /// Title address and length.
     Buffer(u64, usize),
 }

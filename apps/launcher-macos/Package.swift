@@ -1,9 +1,9 @@
 // swift-tools-version:5.10
-// VIctory Launcher: a small macOS app that checks the Mac, picks a preset and runs
+// VIvid launcher: a small macOS app that checks the Mac, picks a preset and runs
 // tools/macos/run-native.sh. Builds with the Command Line Tools alone (no Xcode):
 //   swift build            the app's code
 //   swift test             the preset and log tests (Swift Testing)
-//   ./build-app.sh         "VIctory Launcher.app" in build/
+//   ./build-app.sh         "VIvid.app" in build/
 import PackageDescription
 
 let package = Package(

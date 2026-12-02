@@ -52,6 +52,8 @@ pub mod textures;
 pub(crate) mod content_hash;
 pub mod title;
 pub(crate) mod twin;
+#[cfg(target_os = "macos")]
+pub(crate) mod uav_clear;
 pub mod windows;
 
 #[cfg(target_os = "macos")]

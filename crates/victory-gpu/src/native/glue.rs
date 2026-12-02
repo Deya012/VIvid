@@ -1252,8 +1252,14 @@ pub(crate) fn texture_created(res: This) {
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     with_list(this, |t, l| {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
-        let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
-        let depth = depth_key.and_then(|k| t.texture_of(k));
+        let depth_view = crate::descriptor::dsv_record(depth);
+        let depth_key = depth_view.map(|r| r.resource as usize);
+        // shortcut: a view of several slices (layered drawing) binds the first mip's first slice.
+        let depth = depth_view
+            .and_then(|r| t.depth_targets_of(r))
+            .filter(|slices| slices.len() == 1)
+            .and_then(|mut slices| slices.pop())
+            .or_else(|| depth_key.and_then(|k| t.texture_of(k)));
         l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
         // target down one, and `SV_TargetN` would write a surface this pass does not own.
@@ -1287,8 +1293,10 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). Grand Theft Auto VI was not seen calling these in its first world
+/// writable twin the view names, in the plane's own format; a buffer view is filled, when its
+/// element is one byte repeated (what a fill can write). The uint clear copies each value's low
+/// bits into its channel, with no format conversion (D3D12): [`super::uav_clear`]. All zeros clear
+/// any view, whatever its format. Grand Theft Auto VI was not seen calling these in its first world
 /// frames (2026-11-27), so this is exercised by the GPU test only.
 /// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
 /// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
@@ -1319,18 +1327,21 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
             }
         }
         match target {
-            super::host::ClearTarget::Texture(texture) => {
-                let color = if float { values.map(f32::from_bits) } else { values.map(|v| v as f32) };
-                l.list.clear_render_target(&texture, color);
+            // Zero bits are 0.0 in every format, known or not (the commonest clear).
+            super::host::ClearTarget::Texture(texture, _) if values == [0; 4] => {
+                l.list.clear_render_target_exact(&texture, [0.0; 4]);
             }
-            super::host::ClearTarget::Buffer(addr, len) => {
-                let bytes = values[0].to_le_bytes();
-                if bytes.iter().all(|&b| b == bytes[0]) {
-                    l.list.fill(addr, len, bytes[0]);
-                } else {
-                    warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");
-                }
+            super::host::ClearTarget::Texture(texture, _) if float => {
+                l.list.clear_render_target(&texture, values.map(f32::from_bits));
             }
+            super::host::ClearTarget::Texture(texture, format) => match format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                Some(color) => l.list.clear_render_target_exact(&texture, color),
+                None => warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done"),
+            },
+            super::host::ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+                Some(byte) => l.list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            },
         }
     });
 }
@@ -1368,28 +1379,21 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     if tracing_targets() {
         trace_clear_dsv(flags, depth);
     }
-    // Neither rectangle bounds nor attachment mip/layer selection are represented by
-    // NativeList's clear command. Do not widen an unsupported clear to the base texture.
+    // Rectangle bounds are not represented by NativeList's clear command. Do not widen an
+    // unsupported clear to the whole texture.
     if count != 0 || flags & 3 == 0 {
         return;
     }
-    let Some(record) = crate::descriptor::dsv_record(handle).filter(|r| r.native_dsv_base_view()) else {
-        return;
-    };
-    if !crate::resource::native_dsv_clear_supported(record.resource) {
-        return;
-    }
+    let Some(record) = crate::descriptor::dsv_record(handle) else { return };
     with_list(this, |t, l| {
-        if let Some(tex) = t.texture_of(record.resource as usize) {
-            trace_bump(record.resource as usize, 1);
-            if pass_on() {
-                pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));
-            }
-            l.list.clear_depth_stencil(
-                &tex,
-                (flags & 1 != 0).then_some(depth),
-                (flags & 2 != 0).then_some(stencil),
-            );
+        // One clear a slice: a clear of several slices is each slice's.
+        let Some(targets) = t.depth_targets_of(record) else { return };
+        trace_bump(record.resource as usize, 1);
+        if pass_on() {
+            pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));
+        }
+        for texture in &targets {
+            l.list.clear_depth_stencil(texture, (flags & 1 != 0).then_some(depth), (flags & 2 != 0).then_some(stencil));
         }
     });
 }

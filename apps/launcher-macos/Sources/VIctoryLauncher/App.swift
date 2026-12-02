@@ -7,7 +7,7 @@ struct VIctoryLauncherApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        Window("VIctory Launcher", id: "main") {
+        Window("VIvid", id: "main") {
             ContentView()
                 .environmentObject(delegate.model)
         }

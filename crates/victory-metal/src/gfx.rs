@@ -1611,6 +1611,10 @@ impl ResourceBackend for Metal {
         Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
     }
 
+    fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
+        view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
+    }
+
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
         let src_ty = t.tex.textureType();
         // A depth texture cannot be viewed as a color format (D3D's R32_FLOAT
@@ -3652,7 +3656,7 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, mip, stencil, to_texture, buffer, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
                     let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
                     let texel = match (format, *stencil) {
@@ -3662,8 +3666,9 @@ impl Metal {
                         _ => continue,
                     };
                     let at = off(buffer.0, buffer.1);
-                    if sz[0] > texture.tex.width()
-                        || sz[1] > texture.tex.height()
+                    if *mip >= texture.tex.mipmapLevelCount()
+                        || sz[0] > (texture.tex.width() >> mip).max(1)
+                        || sz[1] > (texture.tex.height() >> mip).max(1)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
                         || at % 4 != 0
@@ -3677,7 +3682,7 @@ impl Metal {
                         (true, true) => MTLBlitOption::StencilFromDepthStencil,
                     };
                     let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in level 0 of the texture and the rows in the buffer
+                    // SAFETY: the region lies in the selected mip of the texture and the rows in the buffer
                     // (checked above); the options name the plane of a combined format.
                     unsafe {
                         if *to_texture {
@@ -3689,7 +3694,7 @@ impl Metal {
                                 whole,
                                 &texture.tex,
                                 0,
-                                0,
+                                *mip,
                                 origin([0, 0, 0]),
                                 options,
                             )
@@ -3697,7 +3702,7 @@ impl Metal {
                             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                                 &texture.tex,
                                 0,
-                                0,
+                                *mip,
                                 origin([0, 0, 0]),
                                 whole,
                                 &buffer.0.buf,
@@ -4442,7 +4447,7 @@ impl Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         target: &Texture,
-        color: [f32; 4],
+        color: [f64; 4],
         rects: &[ClearRect],
         set_on_queue: bool,
         order: Ordering<'_>,
@@ -4598,10 +4603,10 @@ impl Metal {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
-                        red: v[0] as f64,
-                        green: v[1] as f64,
-                        blue: v[2] as f64,
-                        alpha: v[3] as f64,
+                        red: v[0],
+                        green: v[1],
+                        blue: v[2],
+                        alpha: v[3],
                     });
                 }
                 None => a.setLoadAction(MTLLoadAction::Load),
@@ -5417,7 +5422,7 @@ mod render_target_tests {
     use super::*;
     use objc2_foundation::NSString;
 
-    fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f32; 4]>, viewports: &[Option<Viewport>]) {
+    fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f64; 4]>, viewports: &[Option<Viewport>]) {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let library = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(r#"
             #include <metal_stdlib>

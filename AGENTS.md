@@ -1,6 +1,6 @@
-# Working on Native VIctory for macOS (for AI coding agents and humans)
+# Working on VIvid (for AI coding agents and humans)
 
-A native macOS port of VIctory, the Xbox Series emulator for GTA VI. The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/victory-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/victory-gpu`, `crates/victory-metal`, `crates/victory-shader`). Deep notes: `docs/native-host.md`. Open problems in priority order: `docs/ROADMAP.md`.
+VIvid (formerly Native VIctory for macOS) is a native macOS port of VIctory, the Xbox Series emulator for GTA VI. Internal names (`victory`, `victory-*`, `VICTORY_*`) are unchanged for now. The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/victory-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/victory-gpu`, `crates/victory-metal`, `crates/victory-shader`). Deep notes: `docs/native-host.md`. Open problems in priority order: `docs/ROADMAP.md`.
 
 ## Hard rules
 

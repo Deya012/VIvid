@@ -1710,6 +1710,79 @@ fn a_render_target_view_selects_its_mip_and_slice() {
     }
 }
 
+/// `ClearUnorderedAccessViewUint` through a title list: each channel gets the low bits of its
+/// value, with no format conversion (D3D12). Not the value as a float: 2^24 + 1 survives in an
+/// R32_UINT texture, the bits of 1.5 in an R32_FLOAT one, the byte 0x40 in an RGBA8_UNORM one
+/// (64.0 would saturate to 255), and an RGBA8_UINT one keeps the low byte of 0x102. Metal's
+/// clear writes back the bits of the normalized and half values the host passes. A depth
+/// texture's view is cleared on its twin's plane in the plane's own format (an R32_UINT view of
+/// a float plane holds the bits, an R16_UINT view of a unorm one the 16 bits), and an R16_UNORM
+/// view of a float plane (the console's 16-bit depth) holds the unorm value. BGRA takes the
+/// values red to alpha; all ones and zeros clear formats the host has no channels for (16-bit
+/// packed BGR5A1), as before. A twin plane is cleared to other values first, so its zero clear
+/// shows.
+#[test]
+fn unordered_access_uint_clears_copy_the_values_bits() {
+    const W: usize = 8;
+    // Render target (or depth) and unordered access, as a title's cleared view is.
+    const COLOR: u32 = 1 | 4;
+    const DEPTH: u32 = 2 | 4;
+    let Some(pool) = pool(9741, 16) else { return };
+    let heap = crate::descriptor::test_heap(false, 4);
+    let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    // Name, resource and view DXGI formats, resource flags, values, the texel they clear to.
+    type Case = (&'static str, u32, u32, u32, [u32; 4], &'static [u8]);
+    let cases: [Case; 16] = [
+        ("R32_UINT 2^24 + 1", 42, 42, COLOR, [0x0100_0001, 0, 0, 0], &[0x01, 0x00, 0x00, 0x01]),
+        ("R32_UINT all ones", 42, 42, COLOR, [u32::MAX, 0, 0, 0], &[0xff; 4]),
+        ("R32_FLOAT the bits of 1.5", 41, 41, COLOR, [0x3fc0_0000, 0, 0, 0], &[0x00, 0x00, 0xc0, 0x3f]),
+        ("RGBA8_UNORM bytes", 28, 28, COLOR, [0x40, 0x80, 0xff, 0x01], &[0x40, 0x80, 0xff, 0x01]),
+        ("RGBA8_UINT low bytes", 30, 30, COLOR, [0x1ff, 0x102, 3, 0x480], &[0xff, 0x02, 0x03, 0x80]),
+        ("RG16_FLOAT 1.0 and the least subnormal", 34, 34, COLOR, [0x3c00, 0x0001, 0, 0], &[0x00, 0x3c, 0x01, 0x00]),
+        ("RG16_UNORM halves", 35, 35, COLOR, [0x1_8000, 0x1234, 0, 0], &[0x00, 0x80, 0x34, 0x12]),
+        ("R10G10B10A2_UNORM fields", 24, 24, COLOR, [0x3ff, 0x155, 0x2aa, 2], &[0xff, 0x57, 0xa5, 0xaa]),
+        ("BGRA8_UNORM zeros", 87, 87, COLOR, [0; 4], &[0; 4]),
+        ("BGRA8_UNORM red to alpha", 87, 87, COLOR, [0x40, 0x80, 0xff, 0x01], &[0xff, 0x80, 0x40, 0x01]),
+        ("B5G5R5A1_UNORM all ones", 86, 86, COLOR, [u32::MAX; 4], &[0xff, 0xff]),
+        ("D32_FLOAT twin, R32_UINT view, the bits of 1.0", 40, 42, DEPTH, [0x3f80_0000, 0, 0, 0], &[0x00, 0x00, 0x80, 0x3f]),
+        ("D32_FLOAT twin, R32_UINT view, 2^24 + 1", 40, 42, DEPTH, [0x0100_0001, 0, 0, 0], &[0x01, 0x00, 0x00, 0x01]),
+        ("D32_FLOAT twin, R16_UNORM view, 0xffff", 40, 56, DEPTH, [0xffff, 0, 0, 0], &[0x00, 0x00, 0x80, 0x3f]),
+        ("D16_UNORM twin, R16_UINT view, 0x1234", 55, 57, DEPTH, [0x1234, 0, 0, 0], &[0x34, 0x12]),
+        ("D16_UNORM twin, R16_UINT view, zeros", 55, 57, DEPTH, [0; 4], &[0x00, 0x00]),
+    ];
+    for (i, (case, format, view, flags, values, texel)) in cases.into_iter().enumerate() {
+        let resource = crate::resource::test_texture_at(pool.va(i * 4096), (W as u64, W as u32), 1, format, Swizzle::LINEAR.0, flags);
+        let key = resource as usize;
+        let bytes = texel.len();
+        with_title(|t| {
+            let texture = t.texture_of(key).expect("realized texture");
+            if flags == COLOR {
+                t.host.backend.upload_texture(&texture, 0, 0, &vec![0x5a; W * W * bytes], W * bytes, 0);
+            }
+        }).expect("Metal title");
+        crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &[view, 4, 0, 0, 0, 0, 0, 0, 0, 0], handle);
+        let clear = |values: [u32; 4]| {
+            let list = crate::list::test_list(false, std::ptr::null());
+            let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const u8)>(list, 0x1a8);
+            clear(list, 0, handle, resource, &values, 0, std::ptr::null());
+            run_title_list(list);
+        };
+        // A twin plane is made by the first clear, as zeros: other values first.
+        if flags == DEPTH {
+            clear([0x5a5a_5a5a; 4]);
+        }
+        clear(values);
+        with_title(|t| {
+            // A depth texture's view shows plane 0 of its twin.
+            let texture = if flags == DEPTH { t.host.twin_plane_of(key, 0).expect("a twin plane") } else { t.texture_of(key).expect("realized texture") };
+            let mut out = vec![0u8; W * W * bytes];
+            t.host.backend.read_texture(&texture, 0, 0, &mut out, W * bytes, 0);
+            assert!(out.chunks_exact(bytes).all(|p| p == texel), "{case}: expected {texel:02x?}, got {:02x?}", &out[..bytes]);
+        }).expect("Metal title");
+        println!("{case}: {values:08x?} cleared to {texel:02x?}");
+    }
+}
+
 /// Described streams select an output-expansion variant for topology 17 and keep argument
 /// counts in console units until the Metal backend expands them. Topology changes cannot
 /// accidentally reuse the rectangle variant for an ordinary draw.
@@ -2226,6 +2299,88 @@ fn check_rectangular_color_clear(
             }
         }).expect("Metal title");
         println!("DXGI {view_format}, {name}: {} changed / {} preserved in view, adjacent subresources unchanged", required.len(), 12 - required.len());
+    }
+}
+
+/// A depth view names its mip and slice: clears reach it and nothing else, and draws bind it (a
+/// cascade's slice of a shadow array; after BareMetalVI 7667311d9, bulbulogludemir, GPL-3.0).
+#[test]
+fn depth_clears_and_draw_binding_use_the_dsv_mip_and_slice() {
+    let Some(pool) = pool(9742, 16) else { return };
+    let mut slots = [[0u64; 16]; 4];
+    // Two layers, two levels of D32_FLOAT_S8X24_UINT.
+    let resource = crate::resource::test_texture_array_at(pool.va(0), (8, 8), 2, 2, 20, Swizzle::LINEAR.0, 2);
+    let list = crate::list::test_list(false, std::ptr::null());
+    let mut views = Vec::new();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let (mip, slice) = (index / 2, index % 2);
+        // D3D12_DSV_DIMENSION_TEXTURE2DARRAY, no flags, mip, first slice, one slice.
+        let desc = [20, 4, 0, mip as u32, slice as u32, 1];
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(std::ptr::null(), resource, &desc, handle);
+        views.push((handle, mip, slice));
+        glue::clear_dsv(list, handle, 3, 0.125 * (index + 1) as f32, index as u8, 0);
+    }
+    // The last view bound for draws, then cleared again: one attachment for both.
+    let selected = views[3].0;
+    glue::targets(list, &[], selected);
+    glue::clear_dsv(list, selected, 1, 0.875, 0, 0);
+    with_list(list, |_, l| {
+        assert!(l.targets_ready);
+        assert_eq!(l.targets.depth, Some(Format::D32FloatS8));
+        let [.., super::super::list::Cmd::Clear { depth: Some((cleared, ..)), .. }] = l.list.cmds.as_slice() else {
+            panic!("the slice's clear is not recorded");
+        };
+        assert!(std::rc::Rc::ptr_eq(cleared, l.list.depth_target().expect("a depth target")), "draws bind what the clear clears");
+    })
+    .unwrap();
+    run_title_list(list);
+    with_title(|t| {
+        let texture = t.texture_of(resource as usize).unwrap();
+        for (index, (_, mip, slice)) in views.into_iter().enumerate() {
+            let view = ViewDesc { format: Format::D32FloatS8, dim: None, mips: (mip, 1), slices: (slice, 1), swizzle: ViewDesc::IDENTITY };
+            let level = t.host.backend.create_texture_view(&texture, &view).unwrap();
+            let w = 8 >> mip;
+            let mut got = vec![0; w * w * 4];
+            assert!(t.host.backend.debug_read_depth(&level, &mut got));
+            let want = if index == 3 { 0.875 } else { 0.125 * (index + 1) as f32 };
+            assert!(got.chunks_exact(4).all(|p| f32::from_ne_bytes(p.try_into().unwrap()) == want), "mip {mip} slice {slice}: {:?}", &got[..4]);
+        }
+    })
+    .unwrap();
+}
+
+/// One clear of a depth view of every slice (by its description or by none) clears each of them.
+#[test]
+fn a_clear_of_a_whole_depth_array_clears_every_slice() {
+    let Some(pool) = pool(9743, 32) else { return };
+    for (i, desc) in [Some([20u32, 4, 0, 0, 0, 3]), Some([20, 4, 0, 0, 1, u32::MAX]), None].into_iter().enumerate() {
+        let resource = crate::resource::test_texture_array_at(pool.va(i * 0x8000), (8, 8), 1, 3, 20, Swizzle::LINEAR.0, 2);
+        let mut slot = [0u64; 16];
+        let handle = slot.as_mut_ptr() as u64;
+        let list = crate::list::test_list(false, std::ptr::null());
+        let first = if i == 1 { 1 } else { 0 };
+        let clear = |desc: Option<&[u32; 6]>, depth: f32| {
+            crate::descriptor::create_dsv(std::ptr::null(), resource, desc.map_or(std::ptr::null(), std::ptr::from_ref), handle);
+            glue::clear_dsv(list, handle, 1, depth, 0, 0);
+        };
+        for slice in 0..3 {
+            clear(Some(&[20, 4, 0, 0, slice, 1]), 0.25);
+        }
+        clear(desc.as_ref(), 0.75);
+        run_title_list(list);
+        with_title(|t| {
+            let texture = t.texture_of(resource as usize).unwrap();
+            for slice in 0..3 {
+                let view = ViewDesc { format: Format::D32FloatS8, dim: None, mips: (0, 1), slices: (slice, 1), swizzle: ViewDesc::IDENTITY };
+                let level = t.host.backend.create_texture_view(&texture, &view).unwrap();
+                let mut got = vec![0; 8 * 8 * 4];
+                assert!(t.host.backend.debug_read_depth(&level, &mut got));
+                let want = if slice >= first { 0.75 } else { 0.25 };
+                assert!(got.chunks_exact(4).all(|p| f32::from_ne_bytes(p.try_into().unwrap()) == want), "case {i} slice {slice}: {:?}", &got[..4]);
+            }
+        })
+        .unwrap();
     }
 }
 

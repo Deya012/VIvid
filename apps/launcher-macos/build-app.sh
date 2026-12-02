@@ -1,7 +1,7 @@
 #!/bin/bash
-# Builds "VIctory Launcher.app" from this Swift package. The Command Line Tools are enough.
+# Builds "VIvid.app" from this Swift package. The Command Line Tools are enough.
 # Usage: apps/launcher-macos/build-app.sh [--debug]
-# Output: apps/launcher-macos/build/VIctory Launcher.app
+# Output: apps/launcher-macos/build/VIvid.app
 #
 # The app finds the port's checkout from the path written into it here; move the checkout and
 # it asks for the folder again (Settings > Port checkout).
@@ -22,7 +22,7 @@ swift build ${JOBS:+-j "$JOBS"} -c "$config" --product make-icon
 bin="$(swift build -c "$config" --show-bin-path)"
 
 out="$here/build"
-app="$out/VIctory Launcher.app"
+app="$out/VIvid.app"
 contents="$app/Contents"
 rm -rf "$app" "$out/AppIcon.iconset"
 mkdir -p "$contents/MacOS" "$contents/Resources"
@@ -44,8 +44,8 @@ cat > "$contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>VIctoryLauncher</string>
   <key>CFBundleIdentifier</key><string>org.nativevictory.launcher</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>VIctory Launcher</string>
-  <key>CFBundleDisplayName</key><string>VIctory Launcher</string>
+  <key>CFBundleName</key><string>VIvid</string>
+  <key>CFBundleDisplayName</key><string>VIvid</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleVersion</key><string>$build_number</string>

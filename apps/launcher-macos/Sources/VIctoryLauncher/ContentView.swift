@@ -247,7 +247,7 @@ private struct Hero: View {
             .tracking(compact ? -1 : -1.5)
             .fixedSize()
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("VIctory")
+            .accessibilityLabel("VIvid")
             Text("Native macOS port for Apple Silicon")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.82))

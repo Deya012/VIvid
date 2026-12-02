@@ -579,7 +579,7 @@ struct SettingsPage: View {
             HStack(spacing: 14) {
                 LogoTile(size: 40)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("VIctory Launcher \(Self.version)").font(.system(size: 14, weight: .bold))
+                    Text("VIvid \(Self.version)").font(.system(size: 14, weight: .bold))
                     Text("Unofficial. Needs your own copy of the game. GPL-3.0-or-later.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.muted)

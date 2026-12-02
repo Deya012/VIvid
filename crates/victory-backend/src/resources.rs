@@ -354,6 +354,10 @@ pub trait ResourceBackend: ComputeBackend {
         tex: &Self::Texture,
         view: &ViewDesc,
     ) -> Result<Self::Texture, String>;
+    /// Whether `view` is a view of `texture`.
+    fn is_texture_view_of(&self, _view: &Self::Texture, _texture: &Self::Texture) -> bool {
+        false
+    }
     /// A 2D, single-mip texture whose texels are the title memory at `title` (zero copy): no upload,
     /// CPU and GPU see the same bytes. `title` and `row_pitch` must be multiples of `linear_alignment`.
     fn create_texture_over_memory(
@@ -658,8 +662,9 @@ pub struct MeshPipelineDesc<'a> {
 
 pub struct ColorTarget<'a, B: GraphicsBackend + ?Sized> {
     pub texture: &'a B::Texture,
-    /// `None` loads the previous contents.
-    pub clear: Option<[f32; 4]>,
+    /// `None` loads the previous contents. Doubles, as Metal's clear colour: one holds every
+    /// 32-bit integer exactly (an integer target's clear).
+    pub clear: Option<[f64; 4]>,
 }
 
 pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
@@ -806,12 +811,13 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         row_pitch: usize,
         slice_pitch: usize,
     },
-    /// Level 0, slice 0 of one plane of a depth texture to (`to_texture`) or from a buffer, in
+    /// One mip at slice 0 of a plane of a depth texture to (`to_texture`) or from a buffer, in
     /// rows of `row_pitch` bytes: the depth plane as the texture has it (32-bit floats, or 16-bit
     /// normalised values), or with `stencil` the 8-bit stencil plane of a format that has one.
     /// How the native host moves a depth texture's contents to and from its writable twin.
     CopyDepthPlane {
         texture: &'a B::Texture,
+        mip: usize,
         stencil: bool,
         to_texture: bool,
         buffer: (&'a B::Buffer, *const u8),
@@ -826,7 +832,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
         target: &'a B::Texture,
-        color: [f32; 4],
+        color: [f64; 4],
         rects: &'a [ClearRect],
     },
 }

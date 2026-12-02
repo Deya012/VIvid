@@ -128,7 +128,7 @@ private func traced(_ time: String, _ message: String, _ fields: String) -> Stri
         try Data("#!/bin/bash\n".utf8).write(to: tools.appendingPathComponent("run-native.sh"))
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tools.appendingPathComponent("run-native.sh").path)
         try Data().write(to: tools.appendingPathComponent("native-binary.sh"))
-        let app = repo.appendingPathComponent("apps/launcher-macos/build/VIctory Launcher.app")
+        let app = repo.appendingPathComponent("apps/launcher-macos/build/VIvid.app")
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         #expect(PortRepository.find(from: app)?.path == repo.standardizedFileURL.path)
         #expect(PortRepository.locate(saved: nil, bundled: "/nowhere", bundleURL: app)?.path == repo.standardizedFileURL.path)

@@ -174,7 +174,7 @@ final class AppModel: ObservableObject {
     func chooseRepository() {
         let panel = NSOpenPanel()
         panel.title = "Choose the Port Checkout"
-        panel.message = "Select the Native-Victory-macOS folder (it contains tools/macos/run-native.sh)."
+        panel.message = "Select the VIvid folder (it contains tools/macos/run-native.sh)."
         panel.prompt = "Choose"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false

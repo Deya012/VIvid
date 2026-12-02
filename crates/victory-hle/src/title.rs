@@ -18,7 +18,8 @@
 /// slots, a table the title can call. Idempotent.
 ///
 /// # Safety
-/// `this` is a live object of ours, writable, with such a first word.
+/// `this` is a live object of ours whose first word is such a table pointer, kept in an
+/// `AtomicPtr`: the store goes through a shared pointer and may race other threads' reads.
 #[inline]
 pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *const T {
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
