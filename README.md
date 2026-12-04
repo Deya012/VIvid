@@ -59,6 +59,8 @@ Fewer layers means fewer places for things to break and less time lost on each f
 
 ## Where we are
 
+The experimental [Android APK](apps/android/README.md) runs a synthetic x86-64 PE entry on arm64 using Bionic Box64. The game milestones below apply to macOS.
+
 Our own estimates, on a 16 GB M4. A number only goes up with proof: a measurement, a test that failed before the fix and passes after, or paired screenshots.
 
 <p align="center">

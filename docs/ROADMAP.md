@@ -1,5 +1,7 @@
 # Roadmap and open problems
 
+**Android.** The [Android host](../apps/android/README.md) runs a synthetic x86-64 PE entry under Bionic Box64 on arm64. The next CPU milestone is the HLE probe with import binding, Windows thread state, TLS and exceptions. Graphics needs an Android rendering backend and shader translation suitable for it. Audio, input and game boot remain open.
+
 Updated 27 November 2026. Each problem lists what is already known, so you don't have to rediscover it. The deep detail, with addresses and every diagnostic switch, is in [native-host.md](native-host.md).
 
 **Where it stands:** the game boots, plays its boot movie, shows the start screen and every setup screen, loads story mode and reaches the prologue. It crashes a few seconds into the prologue. Getting the prologue to play through is the top priority.

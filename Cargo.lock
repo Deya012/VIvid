@@ -791,6 +791,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-android"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "victory-loader",
+ "victory-pe",
+]
+
+[[package]]
 name = "victory-backend"
 version = "0.1.0"
 
@@ -912,6 +921,7 @@ dependencies = [
 name = "victory-platform"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "windows-sys",
 ]
 

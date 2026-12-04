@@ -10,34 +10,36 @@
 //!
 //! `docs/native-host.md` explains the design and the interfaces other
 //! components (the Metal backend, the recompiler) code against.
+//! The Android host shares the image mapper and unwind tables.
 
+#[cfg(target_os = "macos")]
 pub mod dll;
 mod image;
 pub mod seh;
 
 pub use image::{NativeImage, TlsTemplate};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod bind;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub mod bridge;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub mod dump;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod run;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub mod teb;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub mod threadctl;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub use bind::bind_imports;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub use bridge::{
     bridged_copy_of, bridged_table, call_win64, declare_direct, declare_win64, exit_title_thread,
     expose_object, host_callbacks, is_bridged, is_title_code,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub use run::{
     attach, attach_dll, disable_thread_calls, register_dll_thread_notices,
     register_thread_callbacks, run_entry, run_entry_with, spawn_title_thread,

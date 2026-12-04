@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application' version '8.9.1'
+}
+
+android {
+    namespace 'org.vividemu.android'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'org.vividemu.android'
+        minSdk 31
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+    }
+    sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('runtime/lib')
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('runtime/assets')
+    packagingOptions.jniLibs {
+        useLegacyPackaging = true
+        keepDebugSymbols += ['**/libbox64.so', '**/libvictory_host.so']
+    }
+}
+
+def repo = file('../..')
+def cargoTarget = new File(repo, 'target/android-apk')
+def host = new File(cargoTarget, 'x86_64-linux-android/release/victory-android')
+def buildHost = tasks.register('buildHost', Exec) {
+    workingDir repo
+    commandLine 'cargo', 'ndk', '-t', 'x86_64', '--platform', '31', 'build', '--locked',
+        '--release', '-j4', '--target-dir', cargoTarget, '--package', 'victory-android'
+}
+
+def stageRuntime = tasks.register('stageRuntime', Sync) {
+    dependsOn buildHost
+    into layout.buildDirectory.dir('runtime')
+    def box = providers.gradleProperty('box64')
+    def license = providers.gradleProperty('box64License')
+    doFirst {
+        if (!box.present || !file(box.get()).isFile() || !license.present || !file(license.get()).isFile()) {
+            throw new GradleException('Supply -Pbox64 and -Pbox64License as described in apps/android/README.md')
+        }
+    }
+    from(box) { into 'lib/arm64-v8a'; rename { 'libbox64.so' } }
+    from(license) { into 'assets'; rename { 'Box64-LICENSE.txt' } }
+    // On ARM the host is data for Box64. Install both executables read-only
+    // with the APK so neither has to be executed from writable app storage.
+    ['arm64-v8a', 'x86_64'].each { abi ->
+        from(host) { into "lib/${abi}"; rename { 'libvictory_host.so' } }
+    }
+}
+tasks.named('preBuild') { dependsOn stageRuntime }

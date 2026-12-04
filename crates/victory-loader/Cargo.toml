@@ -15,7 +15,7 @@ thiserror.workspace = true
 tracing.workspace = true
 blake3.workspace = true
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+[target.'cfg(any(windows, target_os = "macos", target_os = "android"))'.dependencies]
 victory-platform.workspace = true
 
 [target.'cfg(windows)'.dependencies]

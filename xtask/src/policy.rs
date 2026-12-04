@@ -183,7 +183,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // port, never game content), and only in docs/images.
     let readme_art = path.starts_with("docs/images/")
         && matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "gif"));
-    let allowed = readme_art
+    let android_source = matches!(path, "apps/android/build.gradle" | "apps/android/settings.gradle"
+        | "apps/android/src/main/AndroidManifest.xml")
+        || (path.starts_with("apps/android/src/main/java/") && ext.as_deref() == Some("java"));
+    let allowed = android_source || readme_art
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -301,6 +304,14 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn android_packaging_accepts_source_and_rejects_binary_payloads() {
+        assert!(check("apps/android/src/main/AndroidManifest.xml", b"<manifest />").is_empty());
+        assert!(!check("apps/android/src/main/java/Host.java", b"MZ\0").is_empty());
+        assert!(!check("apps/android/lib/arm64-v8a/libbox64.so", b"ELF").is_empty());
+        assert!(!check("elsewhere/AndroidManifest.xml", b"<manifest />").is_empty());
     }
 
     #[test]

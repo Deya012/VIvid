@@ -7,9 +7,9 @@
 //!
 //! `docs/native-host.md` lists every Win32 API still called directly and the
 //! order in which they move here. Only memory, threads and synchronisation
-//! have landed. On any other OS the crate is empty.
+//! have landed. Android implements the memory operations for PE image mapping.
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 pub mod mem;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod sync;

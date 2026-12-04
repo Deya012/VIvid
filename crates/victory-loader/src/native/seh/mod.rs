@@ -33,28 +33,28 @@
 pub mod context;
 pub mod unwind;
 
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(all(target_os = "macos", any(target_arch = "x86_64", test)))]
 mod step_over;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod dispatch;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub mod signal;
 
 /// Called at a first-chance access violation with the general registers, in `CONTEXT` order
 /// (diagnostics; nothing calls it where the dispatch is not built).
 pub static FAULT_NOTE: std::sync::OnceLock<fn(&[u64; 16])> = std::sync::OnceLock::new();
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub use dispatch::{
     backtrace,
     Handler, add_vectored_handler, remove_vectored_handler, set_unhandled_filter,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub use signal::install;
 
 /// The functions title code calls (bound by name in `victory-hle`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub mod api {
     pub use super::dispatch::api::*;
 }

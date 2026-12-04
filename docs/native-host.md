@@ -2798,3 +2798,9 @@ up, a garden wall), not the cell.
 With `VICTORY_POOL_WINDOWS` a program that computes an address in a window that is not live finds the null view: it reads zeros and its writes are dropped, and nothing said so. `VICTORY_POOL_WINDOWS_LOOK=1` avoids it by making every window with a page in memory live, read or not. To know which windows are really read, `VICTORY_TRACE_MISSES=1` (off by default) translates programs so that such an access sets its page's bit in one bitmap of the 40-bit address space (root UAV `u0` of the memory space; reads and writes apart), and every five seconds logs the windows with pages missed since the last line ("pages shaders missed by address"), and whether each is live by then. Use it with `VICTORY_POOL_WINDOWS_LOOK=0`.
 
 Limits: an access counts by its first byte's page alone; a line does not say when the miss was or whether the value mattered; fragment programs that store lose their early depth test and every translation differs (another cache key), so no speed is measured with it. With it off, a translation is byte for byte what it was.
+
+## Android CPU host
+
+The Android application installs Bionic Box64 and an x86-64 Android host in its read-only native library directory. Box64 starts the host as an ELF executable. The host maps the synthetic PE through the same `NativeImage` code used on macOS. Android supplies anonymous mappings and page protections through Bionic. A requested image base is tried as a hint and checked before use. Android's x86-64 emulator also runs the host directly.
+
+The on-device probe maps its own single-section PE, finalizes its executable pages and invokes its entry with the Windows x64 ABI. Arguments 3, 7, 13 and 19 return 42. Files selected through the Android document picker go only to the read-only inspector. See the [Android build and verification instructions](../apps/android/README.md).

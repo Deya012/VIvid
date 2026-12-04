@@ -17,4 +17,8 @@ mod imp;
 #[path = "macos/mem.rs"]
 mod imp;
 
+#[cfg(target_os = "android")]
+#[path = "android/mem.rs"]
+mod imp;
+
 pub use imp::*;

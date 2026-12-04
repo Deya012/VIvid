@@ -1,0 +1,18 @@
+[package]
+name = "victory-android"
+description = "VIvid's x86-64 Android host for Bionic Box64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+victory-pe.workspace = true
+
+[target.'cfg(all(target_os = "android", target_arch = "x86_64"))'.dependencies]
+victory-loader.workspace = true
+
+[lints]
+workspace = true

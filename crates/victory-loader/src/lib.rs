@@ -27,7 +27,7 @@
 #[cfg(windows)]
 mod crash;
 pub mod masked;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 pub mod native;
 pub mod prepare;
 pub(crate) mod publish;
