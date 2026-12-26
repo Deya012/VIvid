@@ -41,6 +41,8 @@ enum Stmt {
     Read(usize),
     /// `v_readfirstlane_b32` of a compared register, taken into `v2` too.
     First(usize),
+    /// `v_readlane_b32` of a compared register, that lane in EXEC or not, taken into `v2` too.
+    Lane(usize, u32),
     If { cond: Cond, skip: bool, then: Vec<Stmt>, other: Vec<Stmt> },
     /// A branch the whole wave takes: on how many lanes the condition holds for.
     Wave { cond: Cond, more_than: u32, then: Vec<Stmt> },
@@ -76,7 +78,7 @@ impl Rng {
 fn block(r: &mut Rng, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
     for _ in 0..1 + r.below(3) {
         let d = r.mask();
-        out.push(match r.below(if depth < 3 { 15 } else { 10 }) {
+        out.push(match r.below(if depth < 3 { 16 } else { 11 }) {
             0 | 1 => Stmt::Cmp(d, r.cond()),
             2 => Stmt::Const(d, r.below(2) == 0),
             3 => Stmt::Copy(d, r.src()),
@@ -85,7 +87,8 @@ fn block(r: &mut Rng, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
             7 => Stmt::Merge(d, r.mask(), r.cond()),
             8 => Stmt::Read(d),
             9 => Stmt::First(r.below(4) as usize),
-            10..=12 => {
+            10 => Stmt::Lane(r.below(4) as usize, r.below(16) as u32),
+            11..=13 => {
                 let (mut then, mut other) = (vec![], vec![]);
                 block(r, depth + 1, loops, &mut then);
                 if r.below(2) == 0 {
@@ -93,7 +96,7 @@ fn block(r: &mut Rng, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
                 }
                 Stmt::If { cond: r.cond(), skip: r.below(3) != 0, then, other }
             }
-            13 => {
+            14 => {
                 let mut then = vec![];
                 block(r, depth + 1, loops, &mut then);
                 Stmt::Wave { cond: r.cond(), more_than: r.below(40) as u32, then }
@@ -175,6 +178,7 @@ impl Wave {
                     let lane = if self.exec == 0 { 0 } else { self.exec.trailing_zeros() };
                     self.take(data(self.first + lane)[reg]);
                 }
+                Stmt::Lane(reg, lane) => self.take(data(self.first + lane)[reg]),
                 Stmt::If { cond, skip, ref then, ref other } => {
                     let save = self.exec;
                     self.exec = self.cmp(cond);
@@ -314,6 +318,11 @@ impl Asm {
                 Stmt::First(reg) => {
                     // v_readfirstlane_b32 s12, v[3 + reg]
                     self.code.push(0x7E00_0000 | 12 << 17 | 2 << 9 | (256 + 3 + reg as u32));
+                    self.code.extend(TAKE);
+                }
+                Stmt::Lane(reg, lane) => {
+                    // v_readlane_b32 s12, v[3 + reg], lane
+                    self.code.extend([0xD760_000C, (128 + lane) << 9 | (256 + 3 + reg as u32)]);
                     self.code.extend(TAKE);
                 }
                 Stmt::If { cond, skip, ref then, ref other } => {
@@ -491,6 +500,13 @@ fn a_wave64s_masks_read_as_numbers_are_the_consoles() {
     check(64, 64);
 }
 
+/// One console wave, and two whose branches differ.
+#[test]
+fn a_wave32s_masks_read_as_numbers_are_the_consoles() {
+    check(32, 32);
+    check(64, 32);
+}
+
 /// A join only another join reads as a number (a copy of it in an if's else part, and a loop's
 /// join brought to one inside the loop as data) is read while the joins are filled: each of its
 /// edges brings its number too, not 0.
@@ -530,5 +546,43 @@ fn a_join_read_only_by_a_later_join_brings_its_numbers() {
     ];
     for body in [copied, merged, looped] {
         assert_eq!(translated(&body, 64, 64).unwrap(), model(&body, 64, 64), "{body:?}");
+    }
+}
+
+/// `body` as the title's programs are translated for a 32-lane host, with LDS or not.
+fn emitted(body: &[Stmt], threads: u32, lds: bool) -> Result<super::HostShader, ShaderError> {
+    let mut native = native(body, threads, 32);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= u32::from(lds) << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    let empty = [&b"DXBC"[..], &[0; 16], &[1, 0, 0, 0], &[32, 0, 0, 0], &[0; 4]].concat();
+    let c = crate::dxbc::Container::parse(&empty)?;
+    let options = super::Options { wave32_host: true, ..Default::default() };
+    super::emit_with(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// A loop writes a mask in an if some of its lanes skip: the lanes that left the loop hold what
+/// the wave wrote last, which no lane's own path tells. Refused lane by lane, so lockstep takes
+/// it for any number of full waves, but not with LDS.
+#[test]
+fn a_wave32_mask_a_divergent_loop_leaves_is_read_in_lockstep() {
+    let c = |reg, k| Cond { reg, k, not: true };
+    let then = vec![Stmt::Cmp(1, c(3, 3))];
+    let body = [
+        Stmt::Loop { reg: 0, body: vec![Stmt::If { cond: c(1, 6), skip: true, then, other: vec![] }] },
+        Stmt::Read(1),
+    ];
+    for threads in [32, 64, 128] {
+        if let Err(e) = emitted(&body, threads, false) {
+            panic!("{threads} threads: {e}");
+        }
+    }
+    for (threads, lds) in [(48, false), (64, true)] {
+        let Err(e) = emitted(&body, threads, lds) else { panic!("{threads} threads, LDS {lds}: translated") };
+        assert!(e.to_string().contains("a divergent join"), "{e}");
     }
 }

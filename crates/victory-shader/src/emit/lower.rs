@@ -45,6 +45,7 @@ mod mesh;
 mod predicate;
 mod retry;
 mod console;
+pub(super) use console::whole_wave32;
 mod thread_limits;
 mod synchronized;
 mod title_barriers;

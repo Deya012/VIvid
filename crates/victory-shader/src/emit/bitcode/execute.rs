@@ -276,7 +276,6 @@ impl TestProgram {
                         }
                         Op::AtomicRmw(op, p, v) => {
                             let p = g(*p);
-                            assert_eq!(Some(p[0]), self.lds, "LDS atomic fixture");
                             let key = (p[0], p[1]);
                             let old = shared.get(&key).expect("initialized LDS atomic")[0] as u32;
                             let v = n(*v) as u32;
@@ -293,7 +292,10 @@ impl TestProgram {
                                 Rmw::UMax => old.max(v),
                             };
                             shared.insert(key, vec![new as u64]);
-                            out.lds_atomics.push((id, p[1] as usize, old, new));
+                            // (Else the counter host waves claim their thread ids from.)
+                            if Some(p[0]) == self.lds {
+                                out.lds_atomics.push((id, p[1] as usize, old, new));
+                            }
                             vec![old as u64]
                         }
                         Op::CmpXchg(p, expected, new) => {
@@ -446,6 +448,12 @@ impl TestProgram {
                                 0,
                                 0,
                             ],
+                            // The sum over the wave, or over the lanes before this one.
+                            "dx.op.waveActiveOp.i32" | "dx.op.wavePrefixOp.i32" if arg(2, id) == 0 => {
+                                let to = if name == "dx.op.waveActiveOp.i32" { end } else { id };
+                                let sum = (start..to).fold(0, |x: u32, l| x.wrapping_add(arg(1, l) as u32));
+                                vec![u64::from(sum)]
+                            }
                             _ => panic!("unimplemented value-test wave op {name}"),
                         }
                     })
