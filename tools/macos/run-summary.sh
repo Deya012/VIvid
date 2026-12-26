@@ -28,6 +28,7 @@ function tomsec(v,   n) {
   if (v ~ /ms$/ || v !~ /[0-9]s$/) return n
   return n * 1000
 }
+/^# env / { next } # a setting of the run: its value ("refused", a path) is not a finding
 {
   ts = ""
   if ($0 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { ts = $1; t = secs(ts); if (!tset) { t0 = t; tset = 1 } tlast = t; nlines++ }

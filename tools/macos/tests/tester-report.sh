@@ -66,7 +66,7 @@ while IFS= read -r label; do
   grep -Fx "### $label" "$root/body" >/dev/null || fail "body lacks section: $label"
 done <<< "$labels"
 for want in 'Apple M9 Test, 16 GB, macOS 99.1' 'Console: series-s' 'Shader converter: 3.0.4 (from VICTORY_MSC_DYLIB) (warned' \
-  'VICTORY_MSC_DYLIB=<home>/lib/libmetalirconverter.dylib' '<pick one: Setup or build failed / ' \
+  "VICTORY_* variables in this shell (the log does not list the run's): VICTORY_MSC_DYLIB=<home>/lib/libmetalirconverter.dylib" '<pick one: Setup or build failed / ' \
   'last frame reached: 128' "$(basename "$gz") (sha256 $sha)" '0000000 (from the log; the checkout is now at'; do
   grep -F -- "$want" "$root/body" >/dev/null || fail "body lacks: $want"
 done

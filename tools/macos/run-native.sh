@@ -58,6 +58,10 @@ log="$run_dir/victory.log"
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  # For tester-report.sh, one line each: what was set for this run, before the defaults below.
+  settings=$(compgen -e VICTORY_)
+  [[ -n "$settings" ]] || echo "# env none"
+  for name in $settings; do printf '# env %s=%s\n' "$name" "$(printf '%s' "${!name}" | tr '\n' ' ')"; done
 } > "$log"
 
 # Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.

@@ -631,6 +631,8 @@ A mesh program's halves are limited by room (16 elements for 128 vertices), so t
 
 ## Bring-up diagnostics (native path)
 
+`run-native.sh` lists the `VICTORY_*` variables set for a run at the top of its log (`# env NAME=value` lines, or `# env none`; its own defaults are left out), and `tester-report.sh` copies them into the report. A log without these lines gets the variables of the shell the report is made in, and the report says so.
+
 Off by default, environment variables of the host process. The native host's switches that draws and submissions check are read once, at their first check (`env_set!`, and `VICTORY_TRACE_CONTENT`'s options), so setting one after the process started has no effect:
 
 - `VICTORY_COUNT_GREEN=1`: each presented frame has nine pixels copied out after it is drawn (`victory_metal::present`); a frame whose pixels are mostly pure green (zero YCbCr planes, a movie frame sampled blank) is counted. Once a second stderr gets `present pacing t=<s> presents=<n> longest_ms=<gap> green=<n> partly_green=<n> green_total=<n>`: presents in that second, the longest gap between two, and green frames. Costs one small blit a frame.
