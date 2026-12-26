@@ -19,9 +19,16 @@
 //! `v_readfirstlane_b32` (the first lane of the wide EXEC). LDS gets a group barrier after each
 //! write, outside its guard.
 //!
-//! Only programs whose group is one console wave (64 lanes or fewer) run this way: in a group of
-//! several waves, one wave's branches are not the others'.
+//! Only wave64 programs whose group is one console wave (64 lanes or fewer) run this way: in a
+//! group of several, one wave's branches are not the others', and the halves meet at group
+//! barriers.
+//!
+//! A wave32 program needs no such meeting: each host wave is a whole console wave, so the mask's
+//! number is the host wave's own ballot, and a branch need only be uniform across that wave.
+//! Groups of any number of full waves run so ([`fits_wave32`]). Barriers are added only to a group
+//! of one wave with LDS, whose own the console compiler leaves out.
 
+use super::lower::{clear_of_439, once_blocks};
 use super::{HostShader, Options, emit_fast};
 use crate::dxbc::Container;
 use crate::gfx10::{self, Fields};
@@ -35,17 +42,31 @@ use crate::resource::Resources;
 /// A branch the lockstep structuriser could not make uniform.
 pub(crate) const NOT_UNIFORM: &str = "a branch not uniform across a console wave run in lockstep";
 
-/// Whether a refused program may run in lockstep: wave64 compute on a 32-lane host whose group is
-/// one console wave.
-pub(super) fn fits(native: &NativeProgram, st: &Structured, options: &Options) -> bool {
+/// Whether a refused program may run in lockstep: compute on a 32-lane host, wave64 whose group is
+/// one console wave, or wave32 as [`fits_wave32`] says.
+pub(super) fn fits(native: &NativeProgram, p: &Program, st: &Structured, res: &Resources, options: &Options) -> bool {
     let StageIo::Cs(cs) = &native.io else { return false };
+    let group = cs.threads.iter().product::<u32>();
+    let waves = if native.wave64 { group <= 64 } else { group % 32 == 0 && fits_wave32(native, p, res) };
     options.wave32_host
         && native.stage == HwStage::Cs
-        && native.wave64
+        && waves
         && !st.lockstep
-        && cs.threads.iter().product::<u32>() <= 64
         // VICTORY_NO_LOCKSTEP=1: refuse as the fast path does (for comparisons).
         && std::env::var_os("VICTORY_NO_LOCKSTEP").is_none()
+}
+
+/// Whether a wave32 program in full waves (a mask's number would miss the bits `s_not` sets for
+/// absent lanes) may run in lockstep. Each `s_barrier` must be one every wave comes to once: a
+/// host group barrier waits for them all. Not whole-wave sections or ray queries (untested here),
+/// nor what [`clear_of_439`] leaves out (title memory together with LDS).
+fn fits_wave32(native: &NativeProgram, p: &Program, res: &Resources) -> bool {
+    let once = once_blocks(p);
+    let has = |b: &crate::ir::Block, f: fn(&str) -> bool| b.insts.iter().any(|i| f(i.name()));
+    p.blocks.iter().zip(once).all(|(b, once)| {
+        !has(b, |n| n.starts_with("image_bvh")) && (once || !has(b, |n| n == "s_barrier"))
+    }) && !super::wave::has_sections(p)
+        && clear_of_439(native, p, res)
 }
 
 /// The lockstep translation of `p` (see the module).
@@ -160,8 +181,8 @@ pub(crate) fn split_branch(
     })
 }
 
-/// `p` with each branch on EXEC or VCC (`s_cbranch_execz` and the like) made a 64-bit compare of
-/// the mask with 0 and a branch on its SCC.
+/// `p` with each branch on EXEC or VCC (`s_cbranch_execz` and the like) made a compare of the
+/// whole mask with 0 and a branch on its SCC.
 pub(crate) fn branches(p: &Program) -> Program {
     let mut q = p.clone();
     let mut next = max_value(p).map_or(0, |v| v.0 + 1);
@@ -177,13 +198,17 @@ pub(crate) fn branches(p: &Program) -> Program {
             "s_cbranch_vccnz" => (VCC, false),
             _ => continue,
         };
-        let (Some(lo), Some(hi)) = (last.read(Reg::S(reg)), last.read(Reg::S(reg + 1))) else {
+        let dwords = if p.wave64 { 2 } else { 1 };
+        let mask: Vec<_> = (reg..reg + dwords).filter_map(|r| Some((Reg::S(r), last.read(Reg::S(r))?))).collect();
+        if mask.len() != usize::from(dwords) {
             continue;
-        };
+        }
         let scc = Value(next);
         next += 1;
-        // s_cmp_eq_u64 / s_cmp_lg_u64 reg, 0; s_cbranch_scc1, the branch's distance kept.
-        let cmp = 0xBF00_8000 | u32::from(0x12 + u8::from(!eq)) << 16 | u32::from(reg);
+        // s_cmp_eq_u64 / s_cmp_lg_u64 reg, 0 (_u32 in a wave32 program); s_cbranch_scc1, the
+        // branch's distance kept.
+        let op = if p.wave64 { 0x12 } else { 0x06 };
+        let cmp = 0xBF00_8000 | u32::from(op + u8::from(!eq)) << 16 | u32::from(reg);
         let branch = 0xBF85_0000 | last.machine.words[0] & 0xFFFF;
         let offset = last.machine.offset;
         let made = |word: u32, reads: Vec<(Reg, Value)>, writes: Vec<(Reg, Value)>| {
@@ -196,7 +221,7 @@ pub(crate) fn branches(p: &Program) -> Program {
             Some(Inst { machine, fields, reads, writes })
         };
         // The distance decodes from offset 0: made at a distance of 0, then given the branch's.
-        let Some(cmp) = made(cmp, vec![(Reg::S(reg), lo), (Reg::S(reg + 1), hi)], vec![(Reg::Scc, scc)])
+        let Some(cmp) = made(cmp, mask, vec![(Reg::Scc, scc)])
         else {
             continue;
         };

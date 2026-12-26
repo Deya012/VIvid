@@ -45,6 +45,7 @@ mod mesh;
 mod predicate;
 mod retry;
 mod console;
+pub(super) use console::clear_of_439;
 mod thread_limits;
 mod synchronized;
 mod title_barriers;
@@ -1588,7 +1589,8 @@ impl<'a> Lower<'a> {
             let mut synced = false;
             let lanes = group;
             host32 = x.wave32_host && x.native.wave64;
-            if one_wave_lds || host32 && one_wave && lanes > 32 && s.lds_dwords > 0 {
+            let lockstep32 = x.st.lockstep && !x.native.wave64 && one_wave && s.lds_dwords > 0;
+            if one_wave_lds || lockstep32 || host32 && one_wave && lanes > 32 && s.lds_dwords > 0 {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
@@ -20551,7 +20553,7 @@ impl<'a> Lower<'a> {
             }
             self.fill_data_phis(&data)?;
             self.fill_mask_phis()?;
-            if !self.x.st.literal || before == self.read_phis.len() {
+            if before == self.read_phis.len() {
                 break;
             }
         }
@@ -20708,6 +20710,13 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Counts the joins among `lo` and `hi` as read, as [`Lower::get`] does: a mask join takes
+    /// a lane's bit of their number, so each of their edges must bring its own.
+    fn read_number(&mut self, lo: Value, hi: Option<Value>) {
+        let joins = [Some(lo), hi].into_iter().flatten().filter(|v| self.phi_at.contains_key(v));
+        self.read_phis.extend(joins);
+    }
+
     fn fill_mask_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let mut mesh_split = None;
@@ -20830,6 +20839,7 @@ impl<'a> Lower<'a> {
                             Some(&Val::I32(hi)) if self.x.native.wave64 => Some(hi),
                             _ => None,
                         };
+                        self.read_number(arg, high.map(|h| h.args[n]));
                         self.lane_bit(qb, word, hi)
                     }
                     (None, _) if self.console_cf => {
@@ -20856,6 +20866,7 @@ impl<'a> Lower<'a> {
                         } else {
                             hi
                         };
+                        self.read_number(arg, high.map(|h| h.args[n]));
                         self.lane_bit(qb, word, hi)
                     }
                     (None, _) if !uniform && self.no_mask_lane_on_edge(b, &phi.args, n) => {
@@ -20905,6 +20916,7 @@ impl<'a> Lower<'a> {
                     {
                         match v {
                             Some(&Val::I32(word)) if self.console_lanes => {
+                                self.read_number(arg, None);
                                 self.lane_bit(qb, word, None)
                             }
                             _ => self.s.m.bool(false),

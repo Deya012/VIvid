@@ -32,9 +32,10 @@ fn refusal(words: &[u32]) -> Option<String> {
     try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
 }
 
-/// [`refusal`] of a program of 32-lane waves, one a group.
+/// [`refusal`] of a program of 32-lane waves (a wave and a half a group: lockstep takes only full
+/// ones).
 fn refusal32(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 32, false, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, 48, false, shaders::options()).err().map(|e| e.to_string())
 }
 
 /// [`run`] of a program of 32-lane waves, one a group.
@@ -1461,6 +1462,9 @@ fn a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a
     }
     assert_eq!(got[..10], [1; 10]);
     assert_eq!(got[10..], [0; 22]);
+    // The look-alike in a group of one full wave, which lockstep takes: `s8` held `s2`, so the
+    // console's number is the same mask.
+    assert_eq!(run32(&other, 0), got);
 }
 
 #[test]
