@@ -1216,7 +1216,7 @@ fn lane_values(
     let io = io::raise(&p, &native)?;
     // Lockstep's program: its branches on masks made compares of the whole mask.
     let q = super::lockstep::branches(&p);
-    let st = if lockstep { structure::lockstep(&q)? } else { fast };
+    let st = if lockstep { structure::lockstep(&q, false)? } else { fast };
     let parts = Parts {
         atomic_lock_rounds: false,
         atomic_umax: false,

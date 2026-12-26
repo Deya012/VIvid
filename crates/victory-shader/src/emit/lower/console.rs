@@ -48,7 +48,7 @@ pub(super) fn one_wave32(x: &Parts) -> bool {
         && x.wave32_host
         && !x.native.wave64
         && !title_memory
-        && clear_of_439(x)
+        && clear_of_439(x.native, x.p, x.res)
 }
 
 pub(super) fn eligible(x: &Parts) -> bool {
@@ -58,24 +58,23 @@ pub(super) fn eligible(x: &Parts) -> bool {
     if !x.wave32_host || !x.native.wave64 || cs.threads.iter().product::<u32>() > 64 {
         return false;
     }
-    clear_of_439(x)
+    clear_of_439(x.native, x.p, x.res)
 }
 
 /// What #439 left out of console flow.
-fn clear_of_439(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else {
+pub(in crate::emit) fn clear_of_439(native: &NativeProgram, p: &Program, res: &Resources) -> bool {
+    let StageIo::Cs(cs) = native.io else {
         return false;
     };
-    let insts = || x.p.blocks.iter().flat_map(|b| &b.insts);
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
     // Preserve #439's title-memory exclusion: enabling only part of the
     // ray-structure builder was reported to hang a GPU. Its cause is unknown.
-    let memory = x
-        .res
+    let memory = res
         .scalar
         .iter()
         .any(|s| matches!(s.1.param, MEMORY | USER_DATA))
         || insts().any(|i| i.name().starts_with("image_bvh"));
-    let sections = super::super::wave::has_sections(x.p);
+    let sections = super::super::wave::has_sections(p);
     !(insts().any(|i| i.name().contains("permute") && i.name() != "ds_bpermute_b32")
         || memory
             && (cs.lds_bytes() > 0 || sections || insts().any(|i| i.name().contains("permute"))))

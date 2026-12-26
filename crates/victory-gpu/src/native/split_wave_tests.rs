@@ -26,15 +26,17 @@ const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 /// Pool offset of `dst`, at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
 
-/// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
+/// What the fast path refuses `words` for (five user SGPRs, a wave64 wave and a half a group, which
 /// lockstep does not take).
 fn refusal(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, 96, true, shaders::options()).err().map(|e| e.to_string())
 }
 
-/// [`refusal`] of a program of 32-lane waves, one a group.
+/// [`refusal`] of a program of 32-lane waves (with a load of title memory and LDS, which lockstep
+/// does not take together).
 fn refusal32(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 32, false, shaders::options()).err().map(|e| e.to_string())
+    let w = [&[0xF400_0780, 0xFA00_0000], words].concat(); // s_load_dword s30, s[0:1], 0
+    try_translate_wave(&w, 5, 1 << 15, 64, false, shaders::options()).err().map(|e| e.to_string())
 }
 
 /// [`run`] of a program of 32-lane waves, one a group.
@@ -1461,6 +1463,9 @@ fn a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a
     }
     assert_eq!(got[..10], [1; 10]);
     assert_eq!(got[10..], [0; 22]);
+    // The look-alike in a group of one full wave, which lockstep takes: `s8` held `s2`, so the
+    // console's number is the same mask.
+    assert_eq!(run32(&other, 0), got);
 }
 
 #[test]

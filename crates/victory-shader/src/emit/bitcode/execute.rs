@@ -30,6 +30,36 @@ pub(crate) struct Execution {
     pub memory: HashMap<usize, u32>,
 }
 
+/// Title memory for a program that finds it through the page table (`Lower::memory_entry`): one
+/// 64 KiB page at `base`, its dwords by index (0 where none is given).
+pub(crate) struct Title {
+    pub base: u64,
+    pub words: HashMap<usize, u32>,
+}
+
+/// The handles of the page table and of its dirty bitmap, and the title page's two views (read,
+/// written).
+const TABLE: u64 = 0x1_0000;
+const DIRTY: u64 = 0x1_0001;
+const VIEW: u64 = 0x4000;
+
+impl Title {
+    /// The page table's dword at byte `at`.
+    fn entry(&self, at: u64) -> u64 {
+        // Level 1: the block of the 256 MiB `base` lies in; then the blocks, two dwords a page.
+        let page = 1 << 12 | (self.base >> 16 & 0xFFF);
+        if at == (self.base >> 28) * 4 {
+            1
+        } else if at == 0x4000 + page * 8 {
+            VIEW
+        } else if at == 0x4000 + page * 8 + 4 {
+            self.base & 0xFFFF_FFFF
+        } else {
+            0
+        }
+    }
+}
+
 struct Lane {
     block: usize,
     at: usize,
@@ -146,6 +176,17 @@ impl TestProgram {
     }
 
     pub(crate) fn run_with_user_data(&self, threads: usize, input: &[u32], reverse: bool, user: &[u32]) -> Execution {
+        self.run_with_title(threads, input, reverse, user, &mut Title { base: 0, words: HashMap::new() })
+    }
+
+    pub(crate) fn run_with_title(
+        &self,
+        threads: usize,
+        input: &[u32],
+        reverse: bool,
+        user: &[u32],
+        title: &mut Title,
+    ) -> Execution {
         let mut lanes: Vec<_> = (0..threads)
             .map(|_| Lane {
                 block: 0,
@@ -276,7 +317,6 @@ impl TestProgram {
                         }
                         Op::AtomicRmw(op, p, v) => {
                             let p = g(*p);
-                            assert_eq!(Some(p[0]), self.lds, "LDS atomic fixture");
                             let key = (p[0], p[1]);
                             let old = shared.get(&key).expect("initialized LDS atomic")[0] as u32;
                             let v = n(*v) as u32;
@@ -293,7 +333,10 @@ impl TestProgram {
                                 Rmw::UMax => old.max(v),
                             };
                             shared.insert(key, vec![new as u64]);
-                            out.lds_atomics.push((id, p[1] as usize, old, new));
+                            // (Else the counter host waves claim their thread ids from.)
+                            if Some(p[0]) == self.lds {
+                                out.lds_atomics.push((id, p[1] as usize, old, new));
+                            }
                             vec![old as u64]
                         }
                         Op::CmpXchg(p, expected, new) => {
@@ -326,9 +369,33 @@ impl TestProgram {
                                         .collect()
                                 }
                                 "dx.op.createHandleFromBinding" => {
-                                    vec![u64::from(g(args[1])[2] != 0)]
+                                    let bind = g(args[1]);
+                                    vec![match (title.base, bind[0], bind[2], bind[3]) {
+                                        (1.., 0, 2, 0) => TABLE,
+                                        (1.., 0, 2, 1) => DIRTY,
+                                        _ => u64::from(bind[2] != 0),
+                                    }]
+                                }
+                                "dx.op.createHandleFromHeap" if title.base != 0 && a[1] & !1 == VIEW => {
+                                    vec![a[1]]
                                 }
                                 "dx.op.createHandleFromHeap" | "dx.op.createHandle" => vec![1],
+                                "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32" if a[1] == TABLE => {
+                                    (0..4).map(|k| title.entry(a[2] + 4 * k)).chain([1]).collect()
+                                }
+                                "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32" if a[1] == VIEW => {
+                                    let at = a[2] as usize / 4;
+                                    (0..4)
+                                        .map(|k| u64::from(title.words.get(&(at + k)).copied().unwrap_or(0)))
+                                        .chain([1])
+                                        .collect()
+                                }
+                                "dx.op.rawBufferStore.i32" if a[1] == VIEW + 1 => {
+                                    let at = a[2] as usize / 4;
+                                    title.words.extend((0..4).filter(|k| a[8] >> k & 1 != 0).map(|k| (at + k, a[4 + k] as u32)));
+                                    vec![0]
+                                }
+                                "dx.op.atomicBinOp.i32" if a[1] == DIRTY => vec![0],
                                 "dx.op.annotateHandle" => g(args[1]),
                                 "dx.op.rawBufferStore.i32" => {
                                     let at = a[2] as usize / 4;
@@ -446,6 +513,12 @@ impl TestProgram {
                                 0,
                                 0,
                             ],
+                            // The sum over the wave, or over the lanes before this one.
+                            "dx.op.waveActiveOp.i32" | "dx.op.wavePrefixOp.i32" if arg(2, id) == 0 => {
+                                let to = if name == "dx.op.waveActiveOp.i32" { end } else { id };
+                                let sum = (start..to).fold(0, |x: u32, l| x.wrapping_add(arg(1, l) as u32));
+                                vec![u64::from(sum)]
+                            }
                             _ => panic!("unimplemented value-test wave op {name}"),
                         }
                     })

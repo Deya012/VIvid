@@ -300,6 +300,8 @@ mod export_tests;
 #[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
+mod mask_random_tests;
+#[cfg(test)]
 mod mask_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
@@ -1270,8 +1272,8 @@ pub fn emit(
     emit_with(c, native, p, st, io, res, Options::default())
 }
 
-/// [`emit`] made as `options` say. A refused compute program of one console wave on a 32-lane
-/// host is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's.
+/// [`emit`] made as `options` say. A refused compute program whose console waves the 32-lane host
+/// can follow whole is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's.
 pub fn emit_with(
     c: &Container,
     native: &NativeProgram,
@@ -1290,7 +1292,7 @@ fn emit_kept(
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
     match emit_fast(c, native, p, st, io, res, options, keep, fit) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, p, st, res, &options) => {
             lockstep::retry(c, native, p, io, res, options)
         }
         r => r,

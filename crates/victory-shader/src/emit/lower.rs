@@ -45,6 +45,7 @@ mod mesh;
 mod predicate;
 mod retry;
 mod console;
+pub(super) use console::clear_of_439;
 mod thread_limits;
 mod synchronized;
 mod title_barriers;
@@ -371,16 +372,38 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     }
 }
 
+/// `VICTORY_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
+/// value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
+/// can compute wrong lane values). The switch is part of the translation cache key.
+fn console_flow_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_CONSOLE_FLOW").is_some_and(|v| v == "1"))
+}
+
+/// Whether the console flow takes a program of several full wave64 waves a group.
+pub(super) fn several_waves(native: &NativeProgram, p: &Program, res: &Resources, options: &super::Options) -> bool {
+    let StageIo::Cs(cs) = &native.io else { return false };
+    cs.threads.iter().product::<u32>().is_multiple_of(64)
+        && predicate::fits(native, p, res)
+        && predicate::enabled(native, p, options)
+        && !console_flow_off()
+}
+
 fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
+        // Each wave of a group of several follows its own program counter (`predicate.rs`,
+        // `synchronized.rs`). Without one, waves that branch apart never meet at a barrier.
+        let several = matches!(&parts.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
+        if parts.native.wave64 && several {
+            if !several_waves(parts.native, parts.p, parts.res, &options) {
+                return Err(ShaderError::Unsupported { offset: 0, what: DIVERGENT_EXCHANGE });
+            }
+            return lower_program(parts, guessed, true, keep, options.per_vertex_center, false);
+        }
         return lower_program_limited(parts, guessed, keep, &options);
     }
-    // `VICTORY_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
-    // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
-    // can compute wrong lane values). The switch is part of the translation cache key.
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_CONSOLE_FLOW").is_some_and(|v| v == "1")) {
+    if console_flow_off() {
         return lower_program_limited(parts, guessed, keep, &options);
     }
     let eligible = console::eligible(parts);
@@ -399,7 +422,8 @@ fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options
             Err(ShaderError::Unsupported { what, .. })
                 if console::join_reason(what) && console::one_wave32(parts) => why = what,
             Err(original @ ShaderError::Unsupported { what: DIVERGENT_EXCHANGE, .. })
-                if predicate::eligible(parts) && predicate::enabled(parts, options) =>
+                if predicate::eligible(parts)
+                    && predicate::enabled(parts.native, parts.p, &options) =>
             {
                 let result = crate::structure::structure_console(parts.p).and_then(|st| {
                     let mut converted = parts.clone();
@@ -1520,6 +1544,7 @@ impl<'a> Lower<'a> {
                 && matches!(cs.threads, [8, 4 | 8, 1] | [4, 4, 2])
                 && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o"));
             console_lanes = console || console_cf || compute_sample_quad || x.st.literal
+                || x.st.lockstep
                 || insts().any(|i| {
                     let n = i.name();
                     n.starts_with("ds_swizzle")
@@ -1588,7 +1613,8 @@ impl<'a> Lower<'a> {
             let mut synced = false;
             let lanes = group;
             host32 = x.wave32_host && x.native.wave64;
-            if one_wave_lds || host32 && one_wave && lanes > 32 && s.lds_dwords > 0 {
+            let lockstep32 = x.st.lockstep && !x.native.wave64 && one_wave && s.lds_dwords > 0;
+            if one_wave_lds || lockstep32 || host32 && one_wave && lanes > 32 && s.lds_dwords > 0 {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
@@ -1645,7 +1671,7 @@ impl<'a> Lower<'a> {
                     for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
                         *o |= at_barrier;
                     }
-                    s.xchg_dwords = if synchronized && predicate::shares(x) {
+                    s.xchg_dwords = if synchronized && predicate::shares(x.native, x.p) {
                         // Eight independent scalar exchanges share two fences;
                         // each needs only one slot per host half.
                         lanes.div_ceil(64) * 2 * 8
@@ -1795,7 +1821,7 @@ impl<'a> Lower<'a> {
             predication: (multi_console && !synchronized)
                 .then(predicate::Predication::default),
             synchronized,
-            communicating: synchronized && predicate::shares(x),
+            communicating: synchronized && predicate::shares(x.native, x.p),
             numeric_masks: Map::default(),
             atom_ballots: Map::default(),
             pending_numeric_masks: Vec::new(),
@@ -3010,6 +3036,11 @@ impl<'a> Lower<'a> {
         self.inputs()?;
         if p.thread_counts {
             self.launched();
+        } else if self.x.st.lockstep
+            && let Some(&(_, exec)) = p.inputs.iter().find(|i| i.0 == Reg::S(EXEC))
+        {
+            let on = self.s.m.bool(true);
+            self.lane_bits.insert(exec, on);
         }
         self.meet_prologue();
         if let Some(mesh) = self.s.mesh {
@@ -6937,6 +6968,18 @@ impl<'a> Lower<'a> {
                 let hi = hi.map(word).transpose()?;
                 let hi = if self.x.wave32_host { None } else { hi };
                 Ok(self.lane_bit(at, lo, hi))
+            }
+            // In lockstep every scalar is the console wave's, a mask's dword its ballot.
+            Atom::OpaquePair(lo, hi) if self.x.st.lockstep => {
+                if !self.opaque_open.insert(lo) {
+                    return Err("an opaque lane mask");
+                }
+                let was = std::mem::replace(&mut self.mask_ok, true);
+                let words = self.i32_of(lo).and_then(|x| Ok((x, self.i32_of(hi)?)));
+                self.mask_ok = was;
+                self.opaque_open.remove(&lo);
+                let (lo, hi) = words?;
+                Ok(self.lane_bit(at, lo, Some(hi)))
             }
             Atom::OpaquePair(lo, hi) => {
                 if !self.group_scalars.contains(&lo) || !self.group_scalars.contains(&hi) {
@@ -13325,11 +13368,17 @@ impl<'a> Lower<'a> {
                 }
                 let cin = if name.ends_with("_ci_u32") {
                     let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
+                        Some(&Operand::Scalar { code, .. }) => {
+                            inst.read(Reg::S(code)).map(|m| (m, inst.read(Reg::S(code + 1))))
+                        }
                         _ => None,
                     };
+                    let st = self.x.st;
                     let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
+                        .and_then(|(m, high)| match st.lockstep {
+                            true => st.select_mask(m, high),
+                            false => st.masks.get(&m).copied(),
+                        })
                         .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
                 } else {
@@ -20551,7 +20600,7 @@ impl<'a> Lower<'a> {
             }
             self.fill_data_phis(&data)?;
             self.fill_mask_phis()?;
-            if !self.x.st.literal || before == self.read_phis.len() {
+            if before == self.read_phis.len() {
                 break;
             }
         }
@@ -20708,6 +20757,13 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Counts the joins among `lo` and `hi` as read, as [`Lower::get`] does: a mask join takes
+    /// a lane's bit of their number, so each of their edges must bring its own.
+    fn read_number(&mut self, lo: Value, hi: Option<Value>) {
+        let joins = [Some(lo), hi].into_iter().flatten().filter(|v| self.phi_at.contains_key(v));
+        self.read_phis.extend(joins);
+    }
+
     fn fill_mask_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let mut mesh_split = None;
@@ -20830,6 +20886,7 @@ impl<'a> Lower<'a> {
                             Some(&Val::I32(hi)) if self.x.native.wave64 => Some(hi),
                             _ => None,
                         };
+                        self.read_number(arg, high.map(|h| h.args[n]));
                         self.lane_bit(qb, word, hi)
                     }
                     (None, _) if self.console_cf => {
@@ -20856,6 +20913,7 @@ impl<'a> Lower<'a> {
                         } else {
                             hi
                         };
+                        self.read_number(arg, high.map(|h| h.args[n]));
                         self.lane_bit(qb, word, hi)
                     }
                     (None, _) if !uniform && self.no_mask_lane_on_edge(b, &phi.args, n) => {
@@ -20905,6 +20963,7 @@ impl<'a> Lower<'a> {
                     {
                         match v {
                             Some(&Val::I32(word)) if self.console_lanes => {
+                                self.read_number(arg, None);
                                 self.lane_bit(qb, word, None)
                             }
                             _ => self.s.m.bool(false),
