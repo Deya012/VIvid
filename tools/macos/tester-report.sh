@@ -93,7 +93,13 @@ else commit="$log_commit (from the log; the checkout is now at $head)"; fi
 mac="$(sysctl -n machdep.cpu.brand_string), $(( $(sysctl -n hw.memsize) / 1073741824 )) GB, $(sw_vers -productName) $(sw_vers -productVersion)"
 options=$(awk '/options:/{o = 1; next} o && /^ *- /{sub(/^ *- /, ""); printf "%s%s", s, $0; s = " / "; next} o{exit}' \
   "$root/.github/ISSUE_TEMPLATE/tester-report.yml" 2>/dev/null)
-vars=$(for v in $(compgen -e); do case "$v" in (VICTORY_*) printf '%s=%s\n' "$v" "${!v}" ;; esac; done)
+# run-native.sh lists the run's variables in the log's header; this shell's may be others.
+vars_of="of the run"
+vars=$(sed -n -e '/^#/!q' -e 's/^# env //p' "$tmp/plain.log")
+if [ -z "$vars" ]; then
+  vars_of="in this shell (the log does not list the run's)"
+  vars=$(for v in $(compgen -e); do case "$v" in (VICTORY_*) printf '%s=%s\n' "$v" "${!v}" ;; esac; done)
+fi
 
 {
   printf '### Mac\n\n%s\n\n' "$mac"
@@ -101,7 +107,7 @@ vars=$(for v in $(compgen -e); do case "$v" in (VICTORY_*) printf '%s=%s\n' "$v"
   printf '### How far did it get?\n\n<pick one: %s>\n\n' "$options"
   printf '### What happened\n\n<In your own words: what you saw, what you pressed, when it stopped.>\n\n'
   printf 'Console: %s\nShader converter: %s\n' "${console:-not in the log}" "${converter:-not in the log}"
-  printf 'VICTORY_* variables in this shell: %s\n\n' "${vars:-none}"
+  printf 'VICTORY_* variables %s: %s\n\n' "$vars_of" "${vars:-none}"
   printf '<details><summary>run-summary.sh</summary>\n\n```\n'
   /bin/bash "$root/tools/macos/run-summary.sh" "$tmp/victory.log" | sed 1d
   printf '```\n\n</details>\n\n'
