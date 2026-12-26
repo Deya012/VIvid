@@ -1,10 +1,12 @@
 //! Lane masks read as numbers in lockstep (`lockstep.rs`), in random programs: nested per-lane ifs
 //! and loops and wave-wide branches that write a few masks and read their dwords, translated and
 //! run by the test executor (`bitcode::execute`), against a model of the console's wave (one EXEC,
-//! whole registers).
+//! whole registers). Some also read and write title memory, or pass values through LDS between
+//! the group's barriers.
 
+use super::bitcode::Title;
 use super::lower::{self, Parts};
-use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
 use crate::{ShaderError, io, ir, resource, structure};
 
 const EXEC: u32 = 126;
@@ -43,6 +45,16 @@ enum Stmt {
     First(usize),
     /// `v_readlane_b32` of a compared register, that lane in EXEC or not, taken into `v2` too.
     Lane(usize, u32),
+    /// A dword of title memory into `v2`: thread `id ^ k`'s, or for the whole wave (`s_load`) `k`.
+    Load(u32),
+    Scalar(u32),
+    /// `v2` to the thread's own dword of title memory, the second of two if set.
+    Store(bool),
+    /// `v2` to the thread's own LDS dword, and thread `id ^ k`'s dword into `v2`.
+    Put,
+    Get(u32),
+    /// The group's barrier, only at the top.
+    Barrier,
     If { cond: Cond, skip: bool, then: Vec<Stmt>, other: Vec<Stmt> },
     /// A branch the whole wave takes: on how many lanes the condition holds for.
     Wave { cond: Cond, more_than: u32, then: Vec<Stmt> },
@@ -75,9 +87,29 @@ impl Rng {
     }
 }
 
-fn block(r: &mut Rng, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
+/// The memory statements a block may hold: title memory's, or one side of the LDS between two
+/// barriers (each thread writes its own dword, or all only read).
+#[derive(Clone, Copy, PartialEq)]
+enum Memory {
+    None,
+    Title,
+    Put,
+    Get,
+}
+
+fn block(r: &mut Rng, memory: Memory, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
     for _ in 0..1 + r.below(3) {
         let d = r.mask();
+        if memory != Memory::None && r.below(4) == 0 {
+            let k = r.below(32) as u32;
+            out.push(match (memory, r.below(3)) {
+                (Memory::Put, _) => Stmt::Put,
+                (Memory::Get, _) => Stmt::Get(k),
+                (_, 0) => Stmt::Load(k),
+                (_, 1) => Stmt::Scalar(k),
+                _ => Stmt::Store(k & 1 != 0),
+            });
+        }
         out.push(match r.below(if depth < 3 { 16 } else { 11 }) {
             0 | 1 => Stmt::Cmp(d, r.cond()),
             2 => Stmt::Const(d, r.below(2) == 0),
@@ -90,20 +122,20 @@ fn block(r: &mut Rng, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
             10 => Stmt::Lane(r.below(4) as usize, r.below(16) as u32),
             11..=13 => {
                 let (mut then, mut other) = (vec![], vec![]);
-                block(r, depth + 1, loops, &mut then);
+                block(r, memory, depth + 1, loops, &mut then);
                 if r.below(2) == 0 {
-                    block(r, depth + 1, loops, &mut other);
+                    block(r, memory, depth + 1, loops, &mut other);
                 }
                 Stmt::If { cond: r.cond(), skip: r.below(3) != 0, then, other }
             }
             14 => {
                 let mut then = vec![];
-                block(r, depth + 1, loops, &mut then);
+                block(r, memory, depth + 1, loops, &mut then);
                 Stmt::Wave { cond: r.cond(), more_than: r.below(40) as u32, then }
             }
             _ if loops < 2 => {
                 let mut body = vec![];
-                block(r, depth + 1, loops + 1, &mut body);
+                block(r, memory, depth + 1, loops + 1, &mut body);
                 Stmt::Loop { reg: r.below(2) as usize, body }
             }
             _ => Stmt::Copy(d, Src::M(r.mask())),
@@ -111,13 +143,38 @@ fn block(r: &mut Rng, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
     }
 }
 
+/// One of: no memory, title memory, LDS.
 fn program(seed: u64) -> Vec<Stmt> {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut out = vec![];
-    block(&mut r, 0, 0, &mut out);
+    match seed % 3 {
+        0 => block(&mut r, Memory::None, 0, 0, &mut out),
+        1 => block(&mut r, Memory::Title, 0, 0, &mut out),
+        _ => {
+            for _ in 0..1 + r.below(2) {
+                out.push(Stmt::Put);
+                block(&mut r, Memory::Put, 1, 0, &mut out);
+                out.push(Stmt::Barrier);
+                block(&mut r, Memory::Get, 1, 0, &mut out);
+                out.push(Stmt::Barrier);
+            }
+        }
+    }
     out.extend((0..MASKS).filter(|_| r.below(2) == 0).map(Stmt::Read).collect::<Vec<_>>());
     out.push(Stmt::Read(r.mask()));
     out
+}
+
+/// Whether `f` holds for a statement of `body`, inside others too.
+fn any(body: &[Stmt], f: &dyn Fn(&Stmt) -> bool) -> bool {
+    body.iter().any(|s| {
+        f(s) || match s {
+            Stmt::If { then, other, .. } => any(then, f) || any(other, f),
+            Stmt::Wave { then, .. } => any(then, f),
+            Stmt::Loop { body, .. } => any(body, f),
+            _ => false,
+        }
+    })
 }
 
 // ---- the console's wave ----
@@ -125,6 +182,17 @@ fn program(seed: u64) -> Vec<Stmt> {
 /// `v3` to `v6` of thread `id`: what the conditions compare.
 fn data(id: u32) -> [u32; 4] {
     [id & 3, id >> 2 & 7, id & 63, id.wrapping_mul(5) & 63]
+}
+
+/// Title memory's dword `i` before the program: threads read the first 64 and write the next.
+fn title(i: u32) -> u32 {
+    i.wrapping_mul(0x9E37_79B1) ^ 0x5A5A
+}
+
+/// What the group's waves share.
+struct Shared {
+    lds: [u32; 128],
+    stored: std::collections::BTreeMap<usize, u32>,
 }
 
 struct Wave {
@@ -147,8 +215,11 @@ impl Wave {
     }
     /// `v2 = v2 * 7 + x` in the lanes in EXEC.
     fn take(&mut self, x: u32) {
-        for l in (0..64).filter(|l| self.exec >> l & 1 != 0) {
-            self.v2[l] = self.v2[l].wrapping_mul(7).wrapping_add(x);
+        self.take_each(|_| x);
+    }
+    fn take_each(&mut self, x: impl Fn(u32) -> u32) {
+        for l in self.lanes_on() {
+            self.v2[l] = self.v2[l].wrapping_mul(7).wrapping_add(x(self.first + l as u32));
         }
     }
     fn src(&self, s: Src) -> u64 {
@@ -157,7 +228,11 @@ impl Wave {
             Src::Exec => self.exec,
         }
     }
-    fn run(&mut self, body: &[Stmt]) {
+    fn lanes_on(&self) -> impl Iterator<Item = usize> + use<> {
+        let exec = self.exec;
+        (0..64).filter(move |l| exec >> l & 1 != 0)
+    }
+    fn run(&mut self, body: &[Stmt], shared: &mut Shared) {
         for s in body {
             match *s {
                 Stmt::Cmp(d, c) => self.m[d] = self.cmp(c),
@@ -179,30 +254,41 @@ impl Wave {
                     self.take(data(self.first + lane)[reg]);
                 }
                 Stmt::Lane(reg, lane) => self.take(data(self.first + lane)[reg]),
+                Stmt::Load(k) => self.take_each(|id| title((id ^ k) & 63)),
+                Stmt::Scalar(k) => self.take(title(k)),
+                Stmt::Store(second) => {
+                    for l in self.lanes_on() {
+                        let at = 64 + 128 * usize::from(second) + self.first as usize + l;
+                        shared.stored.insert(at, self.v2[l]);
+                    }
+                }
+                Stmt::Put => self.lanes_on().for_each(|l| shared.lds[self.first as usize + l] = self.v2[l]),
+                Stmt::Get(k) => self.take_each(|id| shared.lds[(id ^ k) as usize]),
+                Stmt::Barrier => unreachable!("only at the top"),
                 Stmt::If { cond, skip, ref then, ref other } => {
                     let save = self.exec;
                     self.exec = self.cmp(cond);
                     let on = self.exec;
                     if on != 0 || !skip {
-                        self.run(then);
+                        self.run(then, shared);
                     }
                     if !other.is_empty() {
                         self.exec = save & !on;
                         if self.exec != 0 || !skip {
-                            self.run(other);
+                            self.run(other, shared);
                         }
                     }
                     self.exec = save;
                 }
                 Stmt::Wave { cond, more_than, ref then } => {
                     if self.cmp(cond).count_ones() > more_than {
-                        self.run(then);
+                        self.run(then, shared);
                     }
                 }
                 Stmt::Loop { reg, ref body } => {
                     let (save, mut brk, mut n) = (self.exec, 0u64, 0);
                     loop {
-                        self.run(body);
+                        self.run(body, shared);
                         n += 1;
                         let out = (0..self.lanes).filter(|&l| data(self.first + l)[reg] & 3 < n);
                         brk |= out.fold(0, |m, l| m | 1 << l) & self.exec;
@@ -218,14 +304,18 @@ impl Wave {
     }
 }
 
-fn model(body: &[Stmt], threads: u32, lanes: u32) -> Vec<u32> {
-    (0..threads.div_ceil(lanes))
-        .flat_map(|w| {
-            let mut wave = Wave { first: w * lanes, lanes, exec: !0 >> (64 - lanes), m: [0; MASKS], v2: [0; 64] };
-            wave.run(body);
-            wave.v2[..lanes as usize].to_vec()
-        })
-        .collect()
+/// Each thread's `v2`, and the dwords of title memory written.
+type Outcome = (Vec<u32>, std::collections::BTreeMap<usize, u32>);
+
+fn model(body: &[Stmt], threads: u32, lanes: u32) -> Outcome {
+    let mut shared = Shared { lds: [0; 128], stored: Default::default() };
+    let mut waves: Vec<_> = (0..threads / lanes)
+        .map(|w| Wave { first: w * lanes, lanes, exec: !0 >> (64 - lanes), m: [0; MASKS], v2: [0; 64] })
+        .collect();
+    for part in body.split(|s| matches!(s, Stmt::Barrier)) {
+        waves.iter_mut().for_each(|w| w.run(part, &mut shared));
+    }
+    (waves.iter().flat_map(|w| w.v2[..lanes as usize].to_vec()).collect(), shared.stored)
 }
 
 // ---- its GFX10 code ----
@@ -259,9 +349,13 @@ const TAKE: [u32; 3] = [
     0x4A04_040C, // v_add_nc_u32 v2, s12, v2
 ];
 
+/// `v2 = v2 * 7 + v8`.
+const TAKE_V8: [u32; 3] = [TAKE[0], TAKE[1], 0x4A04_0508];
+
 struct Asm {
     /// 1 in a wave64 program, 0 in a wave32 one.
     wide: usize,
+    one_wave: bool,
     code: Vec<u32>,
     /// Save registers in use (pairs from s40), loop counters (from v10).
     saves: u32,
@@ -278,6 +372,11 @@ impl Asm {
     fn branch(&mut self, op: u32) -> usize {
         self.code.push(0xBF80_0000 | op << 16);
         self.code.len()
+    }
+    /// `v9` = 4 * (thread ^ `k`).
+    fn address(&mut self, k: u32) {
+        self.code.push(0x3A12_0000 | (128 + k)); // v_xor_b32 v9, k, v0
+        self.code.push(0x3412_1282); // v_lshlrev_b32 v9, 2, v9
     }
     fn land(&mut self, from: usize) {
         let to = self.code.len();
@@ -325,6 +424,32 @@ impl Asm {
                     self.code.extend([0xD760_000C, (128 + lane) << 9 | (256 + 3 + reg as u32)]);
                     self.code.extend(TAKE);
                 }
+                Stmt::Load(k) => {
+                    self.address(k);
+                    self.code.extend([0xDC30_8000, 0x080E_0009]); // global_load_dword v8, v9, s[14:15]
+                    self.code.extend(TAKE_V8);
+                }
+                Stmt::Scalar(k) => {
+                    self.code.extend([0xF400_0307, 0xFA00_0000 | (k * 4)]); // s_load_dword s12, s[14:15], k * 4
+                    self.code.extend(TAKE);
+                }
+                Stmt::Store(second) => {
+                    self.address(0);
+                    let offset = 256 + 512 * u32::from(second);
+                    self.code.extend([0xDC70_8000 | offset, 0x000E_0209]); // global_store_dword v9, v2, s[14:15]
+                }
+                Stmt::Put => {
+                    self.address(0);
+                    self.code.extend([0xD834_0000, 0x0000_0209]); // ds_write_b32 v9, v2
+                }
+                Stmt::Get(k) => {
+                    self.address(k);
+                    self.code.extend([0xD8D8_0000, 0x0800_0009]); // ds_read_b32 v8, v9
+                    self.code.extend(TAKE_V8);
+                }
+                // The console compiler leaves out the barrier of a group that is one wave.
+                Stmt::Barrier if self.one_wave => {}
+                Stmt::Barrier => self.code.push(0xBF8A_0000), // s_barrier
                 Stmt::If { cond, skip, ref then, ref other } => {
                     let save = 40 + 2 * self.saves;
                     self.saves += 1;
@@ -348,8 +473,8 @@ impl Asm {
                 }
                 Stmt::Wave { cond, more_than, ref then } => {
                     self.cmp(cond);
-                    self.code.push(sop1(BCNT[w], 14, VCC));
-                    self.code.push(0xBF08_0000 | (128 + more_than) << 8 | 14); // s_cmp_gt_u32
+                    self.code.push(sop1(BCNT[w], 16, VCC));
+                    self.code.push(0xBF08_0000 | (128 + more_than) << 8 | 16); // s_cmp_gt_u32
                     let past = self.branch(4);
                     self.emit(then);
                     self.land(past);
@@ -388,13 +513,16 @@ fn assemble(body: &[Stmt], threads: u32, lanes: u32) -> Vec<u32> {
     let wide = usize::from(lanes == 64);
     let mut a = Asm {
         wide,
+        one_wave: threads <= lanes,
         code: vec![
+            0xBE8E_0301, // s_mov_b32 s14, s1
+            0xBE8F_0302, // s_mov_b32 s15, s2
+            0x9308_FF03,
+            threads * 4, // s_mul_i32 s8, s3, threads * 4
             0xBE82_0300, // s_mov_b32 s2, s0
             0xBE83_0380, // s_mov_b32 s3, 0
             0xF408_0101,
             0xFA00_0000, // s_load_dwordx4 s[4:7], s[2:3], 0
-            0x9308_FF01,
-            threads * 4, // s_mul_i32 s8, s1, threads * 4
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0x7E04_0280, // v_mov_b32 v2, 0
             0x3606_0083, // v_and_b32 v3, 3, v0
@@ -425,22 +553,30 @@ fn native(body: &[Stmt], threads: u32, lanes: u32) -> NativeProgram {
         stage: HwStage::Cs,
         wave64: lanes == 64,
         vgprs: 256,
-        layout: vec![crate::native::RootParam {
-            root: crate::native::RootType::Table,
-            table_offset_dwords: 0,
-            sgprs: 1,
-            base_register: 0,
-            user_data: 0,
-            slot: 0,
-        }],
+        // The output's table in s0, title memory's address in s[1:2]; the group's id is s3.
+        layout: [(RootType::Table, 1, 0), (RootType::Constants, 2, 1)]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (root, sgprs, user_data))| RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs,
+                base_register: 0,
+                user_data,
+                slot: slot as u8,
+            })
+            .collect(),
         used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1 | 1 << 7, threads: [threads, 1, 1] }),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 3 << 1 | 1 << 7 | u32::from(any(body, &|s| matches!(s, Stmt::Put))) << 15,
+            threads: [threads, 1, 1],
+        }),
         code: assemble(body, threads, lanes).iter().flat_map(|w| w.to_le_bytes()).collect(),
     }
 }
 
 /// The lanes' values of `body` in lockstep on the 32-lane host.
-fn translated(body: &[Stmt], threads: u32, lanes: u32) -> Result<Vec<u32>, ShaderError> {
+fn translated(body: &[Stmt], threads: u32, lanes: u32) -> Result<Outcome, ShaderError> {
     let native = native(body, threads, lanes);
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let fast = structure::structure(&p)?;
@@ -482,9 +618,16 @@ fn translated(body: &[Stmt], threads: u32, lanes: u32) -> Result<Vec<u32>, Shade
         super::Options::default(),
     )?;
     let program = l.values.expect("a test's program");
-    let values = program.run(threads as usize, &[], false).output;
-    assert_eq!(values, program.run(threads as usize, &[], true).output, "the same in any order");
-    Ok(values)
+    let run = |reverse| {
+        const BASE: u64 = 0x12_3451_0000;
+        let mut memory = Title { base: BASE, words: (0..64).map(|i| (i, title(i as u32))).collect() };
+        let user = [0, BASE as u32, (BASE >> 32) as u32, 0];
+        let v2 = program.run_with_title(threads as usize, &[], reverse, &user, &mut memory).output;
+        (v2, memory.words.into_iter().filter(|w| w.0 >= 64).collect())
+    };
+    let out: Outcome = run(false);
+    assert_eq!(out, run(true), "the same whichever thread runs first");
+    Ok(out)
 }
 
 fn check(threads: u32, lanes: u32) {
@@ -549,12 +692,9 @@ fn a_join_read_only_by_a_later_join_brings_its_numbers() {
     }
 }
 
-/// `body` as the title's programs are translated for a 32-lane host, with LDS or not.
-fn emitted(body: &[Stmt], threads: u32, lds: bool) -> Result<super::HostShader, ShaderError> {
-    let mut native = native(body, threads, 32);
-    if let StageIo::Cs(cs) = &mut native.io {
-        cs.rsrc2 |= u32::from(lds) << 15;
-    }
+/// `body` as the title's programs are translated for a 32-lane host.
+fn emitted(body: &[Stmt], threads: u32) -> Result<super::HostShader, ShaderError> {
+    let native = native(body, threads, 32);
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -567,22 +707,28 @@ fn emitted(body: &[Stmt], threads: u32, lds: bool) -> Result<super::HostShader, 
 
 /// A loop writes a mask in an if some of its lanes skip: the lanes that left the loop hold what
 /// the wave wrote last, which no lane's own path tells. Refused lane by lane, so lockstep takes
-/// it for any number of full waves, but not with LDS.
+/// it for any number of full waves, with title memory or LDS, but not where some waves may miss
+/// a barrier or with both memories.
 #[test]
 fn a_wave32_mask_a_divergent_loop_leaves_is_read_in_lockstep() {
     let c = |reg, k| Cond { reg, k, not: true };
-    let then = vec![Stmt::Cmp(1, c(3, 3))];
-    let body = [
-        Stmt::Loop { reg: 0, body: vec![Stmt::If { cond: c(1, 6), skip: true, then, other: vec![] }] },
-        Stmt::Read(1),
-    ];
-    for threads in [32, 64, 128] {
-        if let Err(e) = emitted(&body, threads, false) {
-            panic!("{threads} threads: {e}");
+    let with = |more: &[Stmt]| {
+        let then = vec![Stmt::Cmp(1, c(3, 3))];
+        let body = vec![Stmt::If { cond: c(1, 6), skip: true, then, other: vec![] }];
+        [&[Stmt::Loop { reg: 0, body }, Stmt::Read(1)], more].concat()
+    };
+    let title = [Stmt::Load(5), Stmt::Scalar(3), Stmt::Store(false)];
+    let lds = [Stmt::Put, Stmt::Barrier, Stmt::Get(3)];
+    for more in [&[][..], &title, &lds] {
+        for threads in [32, 64, 128] {
+            if let Err(e) = emitted(&with(more), threads) {
+                panic!("{threads} threads, {more:?}: {e}");
+            }
         }
     }
-    for (threads, lds) in [(48, false), (64, true)] {
-        let Err(e) = emitted(&body, threads, lds) else { panic!("{threads} threads, LDS {lds}: translated") };
+    let missed = [Stmt::Wave { cond: c(3, 3), more_than: 30, then: vec![Stmt::Barrier] }];
+    for (threads, more) in [(48, &[][..]), (64, &missed), (64, &[&title[..], &lds].concat())] {
+        let Err(e) = emitted(&with(more), threads) else { panic!("{threads} threads, {more:?}: translated") };
         assert!(e.to_string().contains("a divergent join"), "{e}");
     }
 }

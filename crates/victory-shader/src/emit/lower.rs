@@ -45,7 +45,7 @@ mod mesh;
 mod predicate;
 mod retry;
 mod console;
-pub(super) use console::whole_wave32;
+pub(super) use console::clear_of_439;
 mod thread_limits;
 mod synchronized;
 mod title_barriers;
@@ -1589,7 +1589,8 @@ impl<'a> Lower<'a> {
             let mut synced = false;
             let lanes = group;
             host32 = x.wave32_host && x.native.wave64;
-            if one_wave_lds || host32 && one_wave && lanes > 32 && s.lds_dwords > 0 {
+            let lockstep32 = x.st.lockstep && !x.native.wave64 && one_wave && s.lds_dwords > 0;
+            if one_wave_lds || lockstep32 || host32 && one_wave && lanes > 32 && s.lds_dwords > 0 {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
@@ -2945,7 +2946,10 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             output_store_args: self.s.m.written_prefix_call_args("dx.op.storeOutput."),
             #[cfg(test)]
-            values: Some(self.s.m.test_program()),
+            // Also the console flow's and lockstep's, whose every thread runs every block: tests
+            // of their lanes' values.
+            values: (self.synchronized || self.console_cf || self.x.st.lockstep)
+                .then(|| self.s.m.test_program()),
             #[cfg(test)]
             uses_lane_index: self.s.m.has_function("dx.op.waveGetLaneIndex"),
             #[cfg(test)]
