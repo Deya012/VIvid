@@ -4425,3 +4425,31 @@ fn an_exec_written_one_dword_at_a_time_is_its_two_numbers() {
         panic!("{e}");
     }
 }
+
+/// An image descriptor's size fields read as data, by dword (`descriptor_data`): the same for a
+/// cube map as for a 2D image but for the type. A cube map's layers are refused: a cube array has
+/// the same `dim`, and its count is not one cube's.
+#[test]
+fn a_cube_maps_size_is_read_from_its_descriptor() {
+    let dword = |dim: u32, k: u32| {
+        let body = [
+            0xF40C_0401,
+            0xFA00_0020, // s_load_dwordx8 s[16:23], s[2:3], 0x20
+            0x7E10_0280, // v_mov_b32 v8, 0
+            0xF038_0F00 | dim << 3,
+            0x0004_0808, // image_get_resinfo v[8:11], v8, s[16:23] dmask:0xf
+            0x7E04_0210 + k, // v_mov_b32 v2, s[16 + k]
+        ];
+        super::mask_tests::lane_values(&body, false, 32, true).map(|v| v[0])
+    };
+    for (dim, ty) in [(1, 9), (3, 11)] {
+        assert_eq!(dword(dim, 1).unwrap(), 255 << 30, "width - 1, low bits");
+        assert_eq!(dword(dim, 2).unwrap(), 255 >> 2 | 127 << 14, "width - 1, height - 1");
+        assert_eq!(dword(dim, 3).unwrap(), 0xFAC | 8 << 16 | ty << 28, "swizzle, last level, type");
+    }
+    assert_eq!(dword(1, 4).unwrap(), 0);
+    let layers = dword(3, 4).unwrap_err().to_string();
+    assert!(layers.contains("a cube map's dword 4 (layers)"), "{layers}");
+    let msaa = dword(6, 2).unwrap_err().to_string();
+    assert!(msaa.contains("an image dimension (MSAA"), "{msaa}");
+}

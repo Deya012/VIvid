@@ -330,6 +330,8 @@ impl TestProgram {
                                 }
                                 "dx.op.createHandleFromHeap" | "dx.op.createHandle" => vec![1],
                                 "dx.op.annotateHandle" => g(args[1]),
+                                // Every view is 256 x 128 with 9 levels (a cube's third is undefined).
+                                "dx.op.getDimensions" => vec![256, 128, 77, 9],
                                 "dx.op.rawBufferStore.i32" => {
                                     let at = a[2] as usize / 4;
                                     assert!(at < threads, "output address {at}");
