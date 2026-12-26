@@ -1168,7 +1168,7 @@ fn an_exec_written_by_32_bit_operations_is_counted_as_data() {
 /// `console_tests::lower_body`; `s[4:7]` and `s8` are theirs). `lockstep`: as the lockstep retry
 /// lowers it (`lockstep::retry`); otherwise the console flow must be what translates it. `Err`:
 /// that lowering's refusal.
-fn lane_values(
+pub(super) fn lane_values(
     body: &[u32],
     wave64: bool,
     threads: u32,

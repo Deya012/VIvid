@@ -1773,6 +1773,8 @@ first.
 title's pieces, the host's options. The story-load log of issue #110 (Series S) has three
 compute programs refused with the old message.
 
+A cube map's size fields are rebuilt the same way (type 11), where they were refused as "an image dimension (cube or MSAA)". Its dword 4, the last layer, stays refused by name: a cube array has the same `dim` in the instruction, so the program does not tell one cube from several. Test: `a_cube_maps_size_is_read_from_its_descriptor`, on the test executor; not run on a GPU.
+
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `VICTORY_BVH_BUILDER=1`.

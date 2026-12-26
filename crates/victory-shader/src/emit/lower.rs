@@ -9928,6 +9928,8 @@ impl<'a> Lower<'a> {
             "a descriptor's address or format read as data: a buffer's dword 3 (format and type)";
         const OUTSIDE: Why =
             "a descriptor's address or format read as data: a dword outside the descriptor";
+        const CUBE_LAYERS: Why =
+            "a descriptor's address or format read as data: a cube map's dword 4 (layers)";
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -10008,9 +10010,10 @@ impl<'a> Lower<'a> {
                     0 => 1,
                     1 => 2,
                     2 => 4,
+                    3 if !uav => 5,
                     4 => 6,
                     5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
+                    _ => return Err("an image dimension (MSAA or a writable cube)"),
                 };
                 ((kind | u, 0x409), Some(kind))
             }
@@ -10115,7 +10118,7 @@ impl<'a> Lower<'a> {
                 let w = field(self, 0);
                 let (height, depth) = match kind {
                     1 => (one, one),
-                    2 => (field(self, 1), one),
+                    2 | 5 => (field(self, 1), one),
                     6 => (one, field(self, 1)),
                     _ => (field(self, 1), field(self, 2)),
                 };
@@ -10153,7 +10156,7 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                let ty = [0, 8, 9, 0, 10, 11, 12, 13][kind as usize];
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
@@ -10179,6 +10182,8 @@ impl<'a> Lower<'a> {
                     (6, zero),
                     (7, zero),
                 ];
+                // A cube array has a cube's `dim`, so the count of layers is not known.
+                v.retain(|w| kind != 5 || w.0 != 4);
                 v.extend(words);
                 v
             }
@@ -10195,6 +10200,7 @@ impl<'a> Lower<'a> {
                 None => {
                     let why = match (image.is_some(), rel) {
                         (false, 3) => BUFFER_FORMAT,
+                        (true, 4) => CUBE_LAYERS,
                         _ => OUTSIDE,
                     };
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
