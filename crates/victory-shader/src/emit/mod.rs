@@ -300,6 +300,8 @@ mod export_tests;
 #[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
+mod mask_random_tests;
+#[cfg(test)]
 mod mask_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
