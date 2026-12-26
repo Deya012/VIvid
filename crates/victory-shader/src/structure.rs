@@ -595,9 +595,13 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 /// The form a console wave run in lockstep takes (`emit/lockstep.rs`): every branch tests a
 /// value the same in all lanes (the program's EXEC and VCC branches made SCC tests of the
 /// whole mask first, [`crate::emit`]'s `lockstep_branches`), so every lane reaches every block
-/// and each vector instruction keeps EXEC as its guard.
-pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true)
+/// and each vector instruction keeps EXEC as its guard. `partial`: the group does not fill its
+/// last wave, so EXEC on entry is a mask of its own, not every lane (`s_not` of it sets the bits
+/// of the lanes the group lacks).
+pub fn lockstep(program: &Program, partial: bool) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    (l.lockstep, l.partial) = (true, partial);
+    structure_lanes(l, true)
 }
 
 /// [`structure`] for a compute program whose dispatch may end in a part of
@@ -706,6 +710,8 @@ struct Lanes<'a> {
     literal: bool,
     /// EXEC on entry holds the lanes the dispatch runs ([`structure_limited`]).
     limited: bool,
+    /// The last wave of a [`lockstep`] group is not full.
+    partial: bool,
     pair_joins: Map<Key, Vec<Key>>,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
@@ -858,6 +864,7 @@ impl<'a> Lanes<'a> {
             console_pending: Vec::new(),
             literal,
             limited: false,
+            partial: false,
             pair_joins: Map::default(),
             order,
             index,
@@ -1012,7 +1019,7 @@ impl<'a> Lanes<'a> {
             // gives each lane its bit).
             let on = if self.limited {
                 self.b.atom(Atom::Dispatched, 0)
-            } else if p.thread_counts {
+            } else if p.thread_counts || self.partial {
                 self.b.atom(Atom::Lane(lo), 0)
             } else {
                 Bool::TRUE

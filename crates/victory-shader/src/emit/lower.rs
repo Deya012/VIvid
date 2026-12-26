@@ -3013,6 +3013,11 @@ impl<'a> Lower<'a> {
         self.inputs()?;
         if p.thread_counts {
             self.launched();
+        } else if self.x.st.lockstep
+            && let Some(&(_, exec)) = p.inputs.iter().find(|i| i.0 == Reg::S(EXEC))
+        {
+            let on = self.s.m.bool(true);
+            self.lane_bits.insert(exec, on);
         }
         self.meet_prologue();
         if let Some(mesh) = self.s.mesh {

@@ -4016,13 +4016,15 @@ fn a_join_of_swapped_copies_of_one_value_is_that_value() {
 
 /// [`SWAPPED_COPIES`] with `s21` set to 8 before the branch: the edges bring 8 and 7, so what the
 /// register holds after the join depends on the path the wave ran last, and it stays refused lane
-/// by lane (a wave and a half a group: lockstep, which follows that path, takes full waves).
+/// by lane (with a load of title memory and LDS: lockstep, which follows that path, does not take
+/// both).
 #[test]
 fn a_join_of_copies_of_two_values_stays_refused() {
     let w: Vec<u32> =
         SWAPPED_COPIES.iter().map(|&x| if x == 0xBE95_0314 { 0xBE95_0388 } else { x }).collect();
     assert_ne!(w, SWAPPED_COPIES);
-    let err = emit_cs(&w, false, 48, false).err().map(|e| e.to_string()).unwrap_or_default();
+    let both = [&[0xF400_0780, 0xFA00_0000], &w[..]].concat(); // s_load_dword s30, s[0:1], 0
+    let err = emit_cs(&both, false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains("a lane mask read as data"), "{err:?}");
     assert!(emit_cs(&w, false, 32, false).is_ok());
 }

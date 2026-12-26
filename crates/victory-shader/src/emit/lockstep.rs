@@ -25,7 +25,7 @@
 //!
 //! A wave32 program needs no such meeting: each host wave is a whole console wave, so the mask's
 //! number is the host wave's own ballot, and a branch need only be uniform across that wave.
-//! Groups of any number of full waves run so ([`fits_wave32`]). Barriers are added only to a group
+//! Groups of any number of waves run so ([`fits_wave32`]). Barriers are added only to a group
 //! of one wave with LDS, whose own the console compiler leaves out.
 
 use super::lower::{clear_of_439, once_blocks};
@@ -47,7 +47,7 @@ pub(crate) const NOT_UNIFORM: &str = "a branch not uniform across a console wave
 pub(super) fn fits(native: &NativeProgram, p: &Program, st: &Structured, res: &Resources, options: &Options) -> bool {
     let StageIo::Cs(cs) = &native.io else { return false };
     let group = cs.threads.iter().product::<u32>();
-    let waves = if native.wave64 { group <= 64 } else { group % 32 == 0 && fits_wave32(native, p, res) };
+    let waves = if native.wave64 { group <= 64 } else { fits_wave32(native, p, res) };
     options.wave32_host
         && native.stage == HwStage::Cs
         && waves
@@ -56,10 +56,9 @@ pub(super) fn fits(native: &NativeProgram, p: &Program, st: &Structured, res: &R
         && std::env::var_os("VICTORY_NO_LOCKSTEP").is_none()
 }
 
-/// Whether a wave32 program in full waves (a mask's number would miss the bits `s_not` sets for
-/// absent lanes) may run in lockstep. Each `s_barrier` must be one every wave comes to once: a
-/// host group barrier waits for them all. Not whole-wave sections or ray queries (untested here),
-/// nor what [`clear_of_439`] leaves out (title memory together with LDS).
+/// Whether a wave32 program may run in lockstep. Each `s_barrier` must be one every wave comes to
+/// once: a host group barrier waits for them all. Not whole-wave sections or ray queries (untested
+/// here), nor what [`clear_of_439`] leaves out (title memory together with LDS).
 fn fits_wave32(native: &NativeProgram, p: &Program, res: &Resources) -> bool {
     let once = once_blocks(p);
     let has = |b: &crate::ir::Block, f: fn(&str) -> bool| b.insts.iter().any(|i| f(i.name()));
@@ -67,6 +66,12 @@ fn fits_wave32(native: &NativeProgram, p: &Program, res: &Resources) -> bool {
         !has(b, |n| n.starts_with("image_bvh")) && (once || !has(b, |n| n == "s_barrier"))
     }) && !super::wave::has_sections(p)
         && clear_of_439(native, p, res)
+}
+
+/// Whether a compute group does not fill its last console wave.
+pub(super) fn partial(native: &NativeProgram) -> bool {
+    let StageIo::Cs(cs) = &native.io else { return false };
+    cs.threads.iter().product::<u32>() % if native.wave64 { 64 } else { 32 } != 0
 }
 
 /// The lockstep translation of `p` (see the module).
@@ -79,7 +84,7 @@ pub(super) fn retry(
     options: Options,
 ) -> Result<HostShader, ShaderError> {
     let q = branches(p);
-    let st = structure::lockstep(&q)?;
+    let st = structure::lockstep(&q, partial(native))?;
     if let Some(offset) = divergent(&q, &st) {
         return Err(ShaderError::Unsupported { offset, what: NOT_UNIFORM });
     }
@@ -270,7 +275,7 @@ mod tests {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let fast = crate::ir::build(&code, true, 256).unwrap();
         let p = branches(&fast);
-        let st = structure::lockstep(&p).unwrap();
+        let st = structure::lockstep(&p, false).unwrap();
         let table = |user_data| RootParam {
             root: RootType::Table,
             table_offset_dwords: 0,

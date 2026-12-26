@@ -737,7 +737,7 @@ pub(super) fn lockstep(native: &NativeProgram) -> Result<TestProgram, ShaderErro
     let res = resource::track(&p, &native.layout, native.stage, Some(&fast))?;
     let io = io::raise(&p, native)?;
     let q = super::lockstep::branches(&p);
-    let st = structure::lockstep(&q)?;
+    let st = structure::lockstep(&q, super::lockstep::partial(native))?;
     let l = lower::lower_graphics_pruned(
         &Parts {
             atomic_lock_rounds: false,
@@ -777,6 +777,10 @@ pub(super) fn lockstep(native: &NativeProgram) -> Result<TestProgram, ShaderErro
 fn check(threads: u32, lanes: u32) {
     for seed in 0..800 {
         let body = program(seed, (seed >= 400).then_some(lanes == 64));
+        // A thread that is not there writes no LDS another could read.
+        if !threads.is_multiple_of(lanes) && any(&body, &|s| matches!(s, Stmt::Get(_))) {
+            continue;
+        }
         let got = translated(&body, threads, lanes).unwrap_or_else(|e| panic!("{seed}: {e}: {body:?}"));
         assert_eq!(got, model(&body, threads, lanes), "{seed}: {body:?}");
     }
@@ -785,6 +789,14 @@ fn check(threads: u32, lanes: u32) {
 #[test]
 fn a_wave64s_masks_read_as_numbers_are_the_consoles() {
     check(64, 64);
+}
+
+/// Groups that leave lanes out of their last wave: `s_not` of EXEC sets those lanes' bits.
+#[test]
+fn a_part_full_waves_masks_read_as_numbers_are_the_consoles() {
+    for (threads, lanes) in [(48, 64), (32, 64), (20, 64), (20, 32), (48, 32)] {
+        check(threads, lanes);
+    }
 }
 
 /// One console wave, and two whose branches differ.
@@ -904,7 +916,7 @@ fn emitted(body: &[Stmt], threads: u32) -> Result<super::HostShader, ShaderError
 
 /// A loop writes a mask in an if some of its lanes skip: the lanes that left the loop hold what
 /// the wave wrote last, which no lane's own path tells. Refused lane by lane, so lockstep takes
-/// it for any number of full waves, with title memory or LDS, but not where some waves may miss
+/// it for any number of waves, with title memory or LDS, but not where some waves may miss
 /// a barrier or with both memories.
 #[test]
 fn a_wave32_mask_a_divergent_loop_leaves_is_read_in_lockstep() {
@@ -917,15 +929,15 @@ fn a_wave32_mask_a_divergent_loop_leaves_is_read_in_lockstep() {
     let title = [Stmt::Load(5), Stmt::Scalar(3), Stmt::Store(false)];
     let lds = [Stmt::Put, Stmt::Barrier, Stmt::Get(3)];
     for more in [&[][..], &title, &lds] {
-        for threads in [32, 64, 128] {
+        for threads in [20, 32, 48, 64, 128] {
             if let Err(e) = emitted(&with(more), threads) {
                 panic!("{threads} threads, {more:?}: {e}");
             }
         }
     }
     let missed = [Stmt::Wave { cond: c(3, 3), more_than: 30, then: vec![Stmt::Barrier] }];
-    for (threads, more) in [(48, &[][..]), (64, &missed), (64, &[&title[..], &lds].concat())] {
-        let Err(e) = emitted(&with(more), threads) else { panic!("{threads} threads, {more:?}: translated") };
+    for more in [&missed[..], &[&title[..], &lds].concat()] {
+        let Err(e) = emitted(&with(more), 64) else { panic!("{more:?}: translated") };
         assert!(e.to_string().contains("a divergent join"), "{e}");
     }
 }

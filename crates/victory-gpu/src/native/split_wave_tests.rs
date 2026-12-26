@@ -32,10 +32,11 @@ fn refusal(words: &[u32]) -> Option<String> {
     try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
 }
 
-/// [`refusal`] of a program of 32-lane waves (a wave and a half a group: lockstep takes only full
-/// ones).
+/// [`refusal`] of a program of 32-lane waves (with a load of title memory and LDS, which lockstep
+/// does not take together).
 fn refusal32(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 48, false, shaders::options()).err().map(|e| e.to_string())
+    let w = [&[0xF400_0780, 0xFA00_0000], words].concat(); // s_load_dword s30, s[0:1], 0
+    try_translate_wave(&w, 5, 1 << 15, 64, false, shaders::options()).err().map(|e| e.to_string())
 }
 
 /// [`run`] of a program of 32-lane waves, one a group.
