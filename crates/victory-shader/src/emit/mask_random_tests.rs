@@ -230,9 +230,11 @@ fn any(body: &[Stmt], f: &dyn Fn(&Stmt) -> bool) -> bool {
 
 // ---- the console's wave ----
 
-/// `v3` to `v6` of thread `id`: what the conditions compare.
+/// `v3` to `v6` of thread `id`: what the conditions compare. Each 64 threads have others, so waves
+/// take different branches and leave loops at different turns.
 fn data(id: u32) -> [u32; 4] {
-    [id & 3, id >> 2 & 7, id & 63, id.wrapping_mul(5) & 63]
+    let w = id >> 6;
+    [(id & 3) + w, (id >> 2 & 7).checked_shr(2 * w).unwrap_or(0), (id & 63) + 32 * w, id.wrapping_mul(5) & 63]
 }
 
 /// Title memory's dword `i` before the program: threads read the first 64 and write the next.
@@ -672,6 +674,12 @@ fn assemble(body: &[Stmt], threads: u32, lanes: u32) -> Vec<u32> {
             0x340C_0082, // v_lshlrev_b32 v6, 2, v0
             0x4A0C_0106, // v_add_nc_u32 v6, v6, v0
             0x360C_0CBF, // v_and_b32 v6, 63, v6
+            0x2C0E_0086, // v_lshrrev_b32 v7, 6, v0
+            0x4A06_0707, // v_add_nc_u32 v3, v7, v3
+            0x2C08_0907, // v_lshrrev_b32 v4, v7, v4
+            0x2C08_0907, // v_lshrrev_b32 v4, v7, v4
+            0x340E_0E85, // v_lshlrev_b32 v7, 5, v7
+            0x4A0A_0B07, // v_add_nc_u32 v5, v7, v5
         ],
         saves: 0,
         loops: 0,
@@ -736,8 +744,7 @@ pub(super) fn lockstep(native: &NativeProgram) -> Result<TestProgram, ShaderErro
     let fast = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&fast))?;
     let io = io::raise(&p, native)?;
-    let q = super::lockstep::branches(&p);
-    let st = structure::lockstep(&q, super::lockstep::partial(native))?;
+    let (q, st) = super::lockstep::structured(native, &p)?;
     let l = lower::lower_graphics_pruned(
         &Parts {
             atomic_lock_rounds: false,
@@ -804,6 +811,60 @@ fn a_part_full_waves_masks_read_as_numbers_are_the_consoles() {
 fn a_wave32s_masks_read_as_numbers_are_the_consoles() {
     check(32, 32);
     check(64, 32);
+}
+
+/// Groups of several wave64 waves, each with its own program counter (`lower/synchronized.rs`). A
+/// few that write a mask's dwords as numbers in an if stay refused, and over 256 threads those with
+/// no loop, LDS or atomic.
+#[test]
+fn several_wave64s_masks_read_as_numbers_are_the_consoles() {
+    for (threads, seeds, least) in [(128, 400, 300), (320, 240, 15)] {
+        let mut right = 0;
+        for seed in 0..seeds {
+            let body = program(seed, (seed >= seeds / 2).then_some(true));
+            // The model has title memory for 64 threads' reads, and LDS for 128.
+            let beyond = |s: &Stmt| match s {
+                Stmt::Load(_) => true,
+                Stmt::Store(_) | Stmt::Put | Stmt::Get(_) => threads > 128,
+                _ => false,
+            };
+            if any(&body, &beyond) {
+                continue;
+            }
+            match translated(&body, threads, 64) {
+                Ok(got) => {
+                    assert_eq!(got, model(&body, threads, 64), "{seed}: {body:?}");
+                    right += 1;
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    let known = ["an opaque lane mask", "lanes depend on its own value"];
+                    let large = threads > 256 && !any(&body, &|s| matches!(s, Stmt::Loop { .. }));
+                    let known = large && e.contains(lower::DIVERGENT_EXCHANGE)
+                        || seed >= seeds / 2 && known.iter().any(|k| e.contains(k));
+                    assert!(known, "{seed}: {e}: {body:?}");
+                }
+            }
+        }
+        assert!(right > least, "{threads} threads: {right}");
+    }
+}
+
+/// A mask read where lanes that skipped its write join: refused lane by lane, so lockstep takes it
+/// for full groups of one wave64 wave or several, but not where the last of several has lanes
+/// missing (values were wrong there).
+#[test]
+fn a_wave64_mask_read_at_a_divergent_join_runs_in_lockstep() {
+    let c = Cond { reg: 0, k: 2, not: false };
+    let then = vec![Stmt::Bin(1, 0, Src::M(2), Src::Exec)];
+    let body = [Stmt::If { cond: c, skip: true, then, other: vec![] }, Stmt::Read(0)];
+    for threads in [64, 128, 256] {
+        if let Err(e) = emitted(&body, threads, 64) {
+            panic!("{threads} threads: {e}");
+        }
+    }
+    let Err(e) = emitted(&body, 96, 64) else { panic!("translated") };
+    assert!(e.to_string().contains("a lane mask read as data"), "{e}");
 }
 
 /// A mask one of whose dwords an instruction writes alone (on one path, or after the other): each
@@ -902,8 +963,8 @@ fn a_join_read_only_by_a_later_join_brings_its_numbers() {
 }
 
 /// `body` as the title's programs are translated for a 32-lane host.
-fn emitted(body: &[Stmt], threads: u32) -> Result<super::HostShader, ShaderError> {
-    let native = native(body, threads, 32);
+fn emitted(body: &[Stmt], threads: u32, lanes: u32) -> Result<super::HostShader, ShaderError> {
+    let native = native(body, threads, lanes);
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -930,14 +991,14 @@ fn a_wave32_mask_a_divergent_loop_leaves_is_read_in_lockstep() {
     let lds = [Stmt::Put, Stmt::Barrier, Stmt::Get(3)];
     for more in [&[][..], &title, &lds] {
         for threads in [20, 32, 48, 64, 128] {
-            if let Err(e) = emitted(&with(more), threads) {
+            if let Err(e) = emitted(&with(more), threads, 32) {
                 panic!("{threads} threads, {more:?}: {e}");
             }
         }
     }
     let missed = [Stmt::Wave { cond: c(3, 3), more_than: 30, then: vec![Stmt::Barrier] }];
     for more in [&missed[..], &[&title[..], &lds].concat()] {
-        let Err(e) = emitted(&with(more), 64) else { panic!("{more:?}: translated") };
+        let Err(e) = emitted(&with(more), 64, 32) else { panic!("{more:?}: translated") };
         assert!(e.to_string().contains("a divergent join"), "{e}");
     }
 }

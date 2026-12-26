@@ -82,27 +82,27 @@ fn lds_memory(i: &Inst) -> bool {
 /// Classify by the earliest round which could admit this candidate. In particular,
 /// round 2 already admitted cyclic buffer/global add, and round 3 must not silently
 /// re-enable a disabled round 1 or 2. The normal successful path runs before this.
-pub(super) fn enabled(x: &Parts, o: super::super::Options) -> bool {
-    let loops = cyclic(x.p);
-    let communicating = communicating(x);
+pub(super) fn enabled(native: &NativeProgram, p: &Program, o: &super::super::Options) -> bool {
+    let loops = cyclic(p);
+    let communicating = communicating(native, p);
     if communicating { !o.no_comm_waves }
     else if loops { !o.no_sync_loops }
     else { !o.no_if_convert }
 }
 
-pub(super) fn communicating(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else { return false };
-    cs.lds_bytes() != 0 || shares(x)
+pub(super) fn communicating(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = native.io else { return false };
+    cs.lds_bytes() != 0 || shares(native, p)
 }
 
 /// The programs that take the cheaper communicating schedule. An LDS
 /// allocation no instruction uses is still gated by the round 3 switch
 /// (`communicating`), but it must not change the emitted program.
-pub(super) fn shares(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else { return false };
-    let loops = cyclic(x.p);
+pub(super) fn shares(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = native.io else { return false };
+    let loops = cyclic(p);
     cs.threads.iter().product::<u32>() > 256
-        || x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             lds_memory(i) || i.name() == "s_barrier"
                 || i.name().contains("atomic")
                     && !(loops && matches!(i.name(), "buffer_atomic_add" | "global_atomic_add"))
@@ -110,28 +110,29 @@ pub(super) fn shares(x: &Parts) -> bool {
 }
 
 pub(super) fn eligible(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else {
+    // `emit_fast` already retries by keeping lanes at a bare end with EXEC off. Let that
+    // smaller transformation run first; two corpus programs already translate that way.
+    x.wave32_host && crate::ir::keep_lanes_to_end(x.p).is_none() && fits(x.native, x.p, x.res)
+}
+
+/// Whether every operation of a program of several wave64 waves a group has a form here.
+pub(super) fn fits(native: &NativeProgram, p: &Program, res: &Resources) -> bool {
+    let StageIo::Cs(cs) = native.io else {
         return false;
     };
     let lanes = cs.threads.iter().product::<u32>();
-    if !x.wave32_host
-        || !x.native.wave64
+    if !native.wave64
         || !(65..=1024).contains(&lanes)
-        || lanes > 256 && !scheduled(x.p)
-        || !x.res.waterfall.reads.is_empty()
+        || lanes > 256 && !scheduled(p)
+        || !res.waterfall.reads.is_empty()
     {
         return false;
     }
-    // `emit_fast` already retries by keeping lanes at a bare end with EXEC off. Let that
-    // smaller transformation run first; two corpus programs already translate that way.
-    if crate::ir::keep_lanes_to_end(x.p).is_some() {
-        return false;
-    }
-    let order = crate::ir::reverse_postorder(&x.p.blocks);
-    let once = once_blocks(x.p);
-    let loops = cyclic(x.p);
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let once = once_blocks(p);
+    let loops = cyclic(p);
     order.iter().all(|&b| {
-        let block = &x.p.blocks[b];
+        let block = &p.blocks[b];
         !matches!(block.exit, Exit::Indirect)
             && block.insts.iter().all(|i| match &i.fields {
                 // Preserve mode writes already reached by every wave. The existing round-mode

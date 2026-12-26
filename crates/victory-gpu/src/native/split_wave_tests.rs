@@ -26,10 +26,10 @@ const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 /// Pool offset of `dst`, at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
 
-/// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
+/// What the fast path refuses `words` for (five user SGPRs, a wave64 wave and a half a group, which
 /// lockstep does not take).
 fn refusal(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, 96, true, shaders::options()).err().map(|e| e.to_string())
 }
 
 /// [`refusal`] of a program of 32-lane waves (with a load of title memory and LDS, which lockstep

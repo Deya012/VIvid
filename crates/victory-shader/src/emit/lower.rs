@@ -372,16 +372,38 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     }
 }
 
+/// `VICTORY_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
+/// value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
+/// can compute wrong lane values). The switch is part of the translation cache key.
+fn console_flow_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_CONSOLE_FLOW").is_some_and(|v| v == "1"))
+}
+
+/// Whether the console flow takes a program of several full wave64 waves a group.
+pub(super) fn several_waves(native: &NativeProgram, p: &Program, res: &Resources, options: &super::Options) -> bool {
+    let StageIo::Cs(cs) = &native.io else { return false };
+    cs.threads.iter().product::<u32>().is_multiple_of(64)
+        && predicate::fits(native, p, res)
+        && predicate::enabled(native, p, options)
+        && !console_flow_off()
+}
+
 fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
+        // Each wave of a group of several follows its own program counter (`predicate.rs`,
+        // `synchronized.rs`). Without one, waves that branch apart never meet at a barrier.
+        let several = matches!(&parts.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
+        if parts.native.wave64 && several {
+            if !several_waves(parts.native, parts.p, parts.res, &options) {
+                return Err(ShaderError::Unsupported { offset: 0, what: DIVERGENT_EXCHANGE });
+            }
+            return lower_program(parts, guessed, true, keep, options.per_vertex_center, false);
+        }
         return lower_program_limited(parts, guessed, keep, &options);
     }
-    // `VICTORY_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
-    // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
-    // can compute wrong lane values). The switch is part of the translation cache key.
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_CONSOLE_FLOW").is_some_and(|v| v == "1")) {
+    if console_flow_off() {
         return lower_program_limited(parts, guessed, keep, &options);
     }
     let eligible = console::eligible(parts);
@@ -400,7 +422,8 @@ fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options
             Err(ShaderError::Unsupported { what, .. })
                 if console::join_reason(what) && console::one_wave32(parts) => why = what,
             Err(original @ ShaderError::Unsupported { what: DIVERGENT_EXCHANGE, .. })
-                if predicate::eligible(parts) && predicate::enabled(parts, options) =>
+                if predicate::eligible(parts)
+                    && predicate::enabled(parts.native, parts.p, &options) =>
             {
                 let result = crate::structure::structure_console(parts.p).and_then(|st| {
                     let mut converted = parts.clone();
@@ -1648,7 +1671,7 @@ impl<'a> Lower<'a> {
                     for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
                         *o |= at_barrier;
                     }
-                    s.xchg_dwords = if synchronized && predicate::shares(x) {
+                    s.xchg_dwords = if synchronized && predicate::shares(x.native, x.p) {
                         // Eight independent scalar exchanges share two fences;
                         // each needs only one slot per host half.
                         lanes.div_ceil(64) * 2 * 8
@@ -1798,7 +1821,7 @@ impl<'a> Lower<'a> {
             predication: (multi_console && !synchronized)
                 .then(predicate::Predication::default),
             synchronized,
-            communicating: synchronized && predicate::shares(x),
+            communicating: synchronized && predicate::shares(x.native, x.p),
             numeric_masks: Map::default(),
             atom_ballots: Map::default(),
             pending_numeric_masks: Vec::new(),

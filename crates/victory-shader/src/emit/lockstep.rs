@@ -19,16 +19,17 @@
 //! `v_readfirstlane_b32` (the first lane of the wide EXEC). LDS gets a group barrier after each
 //! write, outside its guard.
 //!
-//! Only wave64 programs whose group is one console wave (64 lanes or fewer) run this way: in a
-//! group of several, one wave's branches are not the others', and the halves meet at group
-//! barriers.
+//! In a wave64 group of several waves, one wave's branches are not the others', and the halves
+//! meet at group barriers. There every thread visits every block in one order, each wave doing the
+//! work of the blocks its own program counter names (`lower/predicate.rs`, `lower/synchronized.rs`:
+//! the console flow's schedules, here with this module's branches and masks). Full waves only.
 //!
 //! A wave32 program needs no such meeting: each host wave is a whole console wave, so the mask's
 //! number is the host wave's own ballot, and a branch need only be uniform across that wave.
 //! Groups of any number of waves run so ([`fits_wave32`]). Barriers are added only to a group
 //! of one wave with LDS, whose own the console compiler leaves out.
 
-use super::lower::{clear_of_439, once_blocks};
+use super::lower::{clear_of_439, once_blocks, several_waves};
 use super::{HostShader, Options, emit_fast};
 use crate::dxbc::Container;
 use crate::gfx10::{self, Fields};
@@ -43,11 +44,15 @@ use crate::resource::Resources;
 pub(crate) const NOT_UNIFORM: &str = "a branch not uniform across a console wave run in lockstep";
 
 /// Whether a refused program may run in lockstep: compute on a 32-lane host, wave64 whose group is
-/// one console wave, or wave32 as [`fits_wave32`] says.
+/// one console wave or several full ones ([`several_waves`]), or wave32 as [`fits_wave32`] says.
 pub(super) fn fits(native: &NativeProgram, p: &Program, st: &Structured, res: &Resources, options: &Options) -> bool {
     let StageIo::Cs(cs) = &native.io else { return false };
     let group = cs.threads.iter().product::<u32>();
-    let waves = if native.wave64 { group <= 64 } else { fits_wave32(native, p, res) };
+    let waves = if native.wave64 {
+        group <= 64 || several_waves(native, p, res, options)
+    } else {
+        fits_wave32(native, p, res)
+    };
     options.wave32_host
         && native.stage == HwStage::Cs
         && waves
@@ -69,9 +74,16 @@ fn fits_wave32(native: &NativeProgram, p: &Program, res: &Resources) -> bool {
 }
 
 /// Whether a compute group does not fill its last console wave.
-pub(super) fn partial(native: &NativeProgram) -> bool {
+fn partial(native: &NativeProgram) -> bool {
     let StageIo::Cs(cs) = &native.io else { return false };
     cs.threads.iter().product::<u32>() % if native.wave64 { 64 } else { 32 } != 0
+}
+
+/// `p` with branches lockstep can follow, and its structure.
+pub(super) fn structured(native: &NativeProgram, p: &Program) -> Result<(Program, Structured), ShaderError> {
+    let q = branches(p);
+    let st = structure::lockstep(&q, partial(native))?;
+    Ok((q, st))
 }
 
 /// The lockstep translation of `p` (see the module).
@@ -83,8 +95,7 @@ pub(super) fn retry(
     res: &Resources,
     options: Options,
 ) -> Result<HostShader, ShaderError> {
-    let q = branches(p);
-    let st = structure::lockstep(&q, partial(native))?;
+    let (q, st) = structured(native, p)?;
     if let Some(offset) = divergent(&q, &st) {
         return Err(ShaderError::Unsupported { offset, what: NOT_UNIFORM });
     }
