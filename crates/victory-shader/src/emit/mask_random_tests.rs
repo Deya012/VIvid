@@ -2,9 +2,9 @@
 //! and loops and wave-wide branches that write a few masks and read their dwords, translated and
 //! run by the test executor (`bitcode::execute`), against a model of the console's wave (one EXEC,
 //! whole registers). Some also read and write title memory, or pass values through LDS between
-//! the group's barriers.
+//! the group's barriers, and some write the masks' registers as numbers, one dword at a time too.
 
-use super::bitcode::Title;
+use super::bitcode::{TestProgram, Title};
 use super::lower::{self, Parts};
 use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
 use crate::{ShaderError, io, ir, resource, structure};
@@ -34,7 +34,7 @@ enum Stmt {
     Cmp(usize, Cond),
     Const(usize, bool),
     Copy(usize, Src),
-    /// `s_and`, `s_or`, `s_xor`, `s_andn2` (0 to 3).
+    /// `s_and`, `s_or`, `s_xor`, `s_andn2`, `s_orn2`, `s_nand`, `s_nor`, `s_xnor` (0 to 7).
     Bin(u32, usize, Src, Src),
     Not(usize, Src),
     /// The compiler's merge: `s_andn2 vcc, old, exec`, a compare, `s_or d`.
@@ -55,6 +55,22 @@ enum Stmt {
     Get(u32),
     /// The group's barrier, only at the top.
     Barrier,
+    /// A mask's register written as a number: one dword of it (0 or 1), by a literal, by a 32-bit
+    /// operation of `Bin`'s on two masks' dwords, or by adding a constant to one.
+    Num(usize, u32, u32),
+    Half(u32, usize, u32, Src, Src),
+    Add(usize, u32, Src, u32),
+    /// `s_lshl` (or `s_lshr`), `s_bfm` and `s_load_dword(x2)` from title memory's dword.
+    Shift(bool, usize, Src, u32),
+    Bfm(usize, u32, u32),
+    Fetch(usize, u32),
+    /// `s_cselect` on how many lanes the condition holds for.
+    Pick(Cond, u32, usize, Src, Src),
+    /// The lane's own bit of a mask into `v2`, by `v_cndmask` or as a carry in.
+    Use(usize, bool),
+    /// An if on a mask, and a branch the whole wave takes if a mask is not 0.
+    Masked { mask: usize, skip: bool, then: Vec<Stmt>, other: Vec<Stmt> },
+    Any { mask: usize, then: Vec<Stmt> },
     If { cond: Cond, skip: bool, then: Vec<Stmt>, other: Vec<Stmt> },
     /// A branch the whole wave takes: on how many lanes the condition holds for.
     Wave { cond: Cond, more_than: u32, then: Vec<Stmt> },
@@ -97,8 +113,42 @@ enum Memory {
     Get,
 }
 
-fn block(r: &mut Rng, memory: Memory, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
+/// A statement that reads or writes a mask's register as a number, or uses a mask as one.
+fn number(r: &mut Rng, wide: bool, memory: Memory, depth: u32, loops: u32) -> Stmt {
+    let (d, half) = (r.mask(), if wide { r.below(2) as u32 } else { 0 });
+    match r.below(if depth < 3 { 13 } else { 10 }) {
+        0 => Stmt::Num(d, half, [5, 0xFFFF, 0x8000_0001, r.next() as u32][r.below(4) as usize]),
+        1 => Stmt::Half(r.below(4) as u32, d, half, Src::M(r.mask()), r.src()),
+        2 => Stmt::Add(d, half, Src::M(r.mask()), 1 + r.below(9) as u32),
+        3 => Stmt::Shift(r.below(2) == 0, d, r.src(), r.below(if wide { 64 } else { 32 }) as u32),
+        4 => Stmt::Bfm(d, r.below(32) as u32, r.below(32) as u32),
+        5 if memory == Memory::Title => Stmt::Fetch(d, r.below(63) as u32),
+        5 | 6 => Stmt::Pick(r.cond(), r.below(40) as u32, d, Src::M(r.mask()), r.src()),
+        7 => Stmt::Bin(4 + r.below(4) as u32, d, Src::M(r.mask()), r.src()),
+        8 | 9 => Stmt::Use(d, r.below(4) == 0),
+        10 | 11 => {
+            let (mut then, mut other) = (vec![], vec![]);
+            block(r, Some(wide), memory, depth + 1, loops, &mut then);
+            if r.below(2) == 0 {
+                block(r, Some(wide), memory, depth + 1, loops, &mut other);
+            }
+            Stmt::Masked { mask: d, skip: r.below(3) != 0, then, other }
+        }
+        _ => {
+            let mut then = vec![];
+            block(r, Some(wide), memory, depth + 1, loops, &mut then);
+            Stmt::Any { mask: d, then }
+        }
+    }
+}
+
+/// `numbers`: with [`number`]'s statements, of a wave64 program or not.
+fn block(r: &mut Rng, numbers: Option<bool>, memory: Memory, depth: u32, loops: u32, out: &mut Vec<Stmt>) {
     for _ in 0..1 + r.below(3) {
+        if let Some(wide) = numbers && r.below(2) == 0 {
+            out.push(number(r, wide, memory, depth, loops));
+            continue;
+        }
         let d = r.mask();
         if memory != Memory::None && r.below(4) == 0 {
             let k = r.below(32) as u32;
@@ -122,20 +172,20 @@ fn block(r: &mut Rng, memory: Memory, depth: u32, loops: u32, out: &mut Vec<Stmt
             10 => Stmt::Lane(r.below(4) as usize, r.below(16) as u32),
             11..=13 => {
                 let (mut then, mut other) = (vec![], vec![]);
-                block(r, memory, depth + 1, loops, &mut then);
+                block(r, numbers, memory, depth + 1, loops, &mut then);
                 if r.below(2) == 0 {
-                    block(r, memory, depth + 1, loops, &mut other);
+                    block(r, numbers, memory, depth + 1, loops, &mut other);
                 }
                 Stmt::If { cond: r.cond(), skip: r.below(3) != 0, then, other }
             }
             14 => {
                 let mut then = vec![];
-                block(r, memory, depth + 1, loops, &mut then);
+                block(r, numbers, memory, depth + 1, loops, &mut then);
                 Stmt::Wave { cond: r.cond(), more_than: r.below(40) as u32, then }
             }
             _ if loops < 2 => {
                 let mut body = vec![];
-                block(r, memory, depth + 1, loops + 1, &mut body);
+                block(r, numbers, memory, depth + 1, loops + 1, &mut body);
                 Stmt::Loop { reg: r.below(2) as usize, body }
             }
             _ => Stmt::Copy(d, Src::M(r.mask())),
@@ -144,18 +194,18 @@ fn block(r: &mut Rng, memory: Memory, depth: u32, loops: u32, out: &mut Vec<Stmt
 }
 
 /// One of: no memory, title memory, LDS.
-fn program(seed: u64) -> Vec<Stmt> {
+fn program(seed: u64, numbers: Option<bool>) -> Vec<Stmt> {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut out = vec![];
     match seed % 3 {
-        0 => block(&mut r, Memory::None, 0, 0, &mut out),
-        1 => block(&mut r, Memory::Title, 0, 0, &mut out),
+        0 => block(&mut r, numbers, Memory::None, 0, 0, &mut out),
+        1 => block(&mut r, numbers, Memory::Title, 0, 0, &mut out),
         _ => {
             for _ in 0..1 + r.below(2) {
                 out.push(Stmt::Put);
-                block(&mut r, Memory::Put, 1, 0, &mut out);
+                block(&mut r, numbers, Memory::Put, 1, 0, &mut out);
                 out.push(Stmt::Barrier);
-                block(&mut r, Memory::Get, 1, 0, &mut out);
+                block(&mut r, numbers, Memory::Get, 1, 0, &mut out);
                 out.push(Stmt::Barrier);
             }
         }
@@ -170,7 +220,8 @@ fn any(body: &[Stmt], f: &dyn Fn(&Stmt) -> bool) -> bool {
     body.iter().any(|s| {
         f(s) || match s {
             Stmt::If { then, other, .. } => any(then, f) || any(other, f),
-            Stmt::Wave { then, .. } => any(then, f),
+            Stmt::Masked { then, other, .. } => any(then, f) || any(other, f),
+            Stmt::Wave { then, .. } | Stmt::Any { then, .. } => any(then, f),
             Stmt::Loop { body, .. } => any(body, f),
             _ => false,
         }
@@ -193,6 +244,11 @@ fn title(i: u32) -> u32 {
 struct Shared {
     lds: [u32; 128],
     stored: std::collections::BTreeMap<usize, u32>,
+}
+
+/// `Bin`'s operations.
+fn binary(op: u32, a: u64, b: u64) -> u64 {
+    [a & b, a | b, a ^ b, a & !b, a | !b, !(a & b), !(a | b), !(a ^ b)][op as usize]
 }
 
 struct Wave {
@@ -232,6 +288,28 @@ impl Wave {
         let exec = self.exec;
         (0..64).filter(move |l| exec >> l & 1 != 0)
     }
+    /// Writes dword `half` of mask `d`.
+    fn set(&mut self, d: usize, half: u32, x: u32) {
+        self.m[d] = self.m[d] & !(0xFFFF_FFFF << (32 * half)) | u64::from(x) << (32 * half);
+    }
+    fn half(&self, s: Src, half: u32) -> u32 {
+        (self.src(s) >> (32 * half)) as u32
+    }
+    /// Runs `then` with EXEC `on`, `other` with the rest of EXEC.
+    fn split(&mut self, on: u64, skip: bool, then: &[Stmt], other: &[Stmt], shared: &mut Shared) {
+        let save = self.exec;
+        self.exec = on;
+        if on != 0 || !skip {
+            self.run(then, shared);
+        }
+        if !other.is_empty() {
+            self.exec = save & !on;
+            if self.exec != 0 || !skip {
+                self.run(other, shared);
+            }
+        }
+        self.exec = save;
+    }
     fn run(&mut self, body: &[Stmt], shared: &mut Shared) {
         for s in body {
             match *s {
@@ -240,7 +318,7 @@ impl Wave {
                 Stmt::Copy(d, a) => self.m[d] = self.src(a),
                 Stmt::Bin(op, d, a, b) => {
                     let (a, b) = (self.src(a), self.src(b));
-                    self.m[d] = [a & b, a | b, a ^ b, a & !b][op as usize];
+                    self.m[d] = binary(op, a, b) & self.all();
                 }
                 Stmt::Not(d, a) => self.m[d] = !self.src(a) & self.all(),
                 Stmt::Merge(d, old, c) => self.m[d] = self.m[old] & !self.exec | self.cmp(c),
@@ -266,19 +344,34 @@ impl Wave {
                 Stmt::Get(k) => self.take_each(|id| shared.lds[(id ^ k) as usize]),
                 Stmt::Barrier => unreachable!("only at the top"),
                 Stmt::If { cond, skip, ref then, ref other } => {
-                    let save = self.exec;
-                    self.exec = self.cmp(cond);
-                    let on = self.exec;
-                    if on != 0 || !skip {
+                    self.split(self.cmp(cond), skip, then, other, shared);
+                }
+                Stmt::Masked { mask, skip, ref then, ref other } => {
+                    self.split(self.m[mask] & self.exec, skip, then, other, shared);
+                }
+                Stmt::Any { mask, ref then } => {
+                    if self.m[mask] != 0 {
                         self.run(then, shared);
                     }
-                    if !other.is_empty() {
-                        self.exec = save & !on;
-                        if self.exec != 0 || !skip {
-                            self.run(other, shared);
-                        }
-                    }
-                    self.exec = save;
+                }
+                Stmt::Num(d, half, x) => self.set(d, half, x),
+                Stmt::Half(op, d, half, a, b) => {
+                    let x = binary(op, self.half(a, half).into(), self.half(b, half).into());
+                    self.set(d, half, x as u32);
+                }
+                Stmt::Add(d, half, a, k) => self.set(d, half, self.half(a, half).wrapping_add(k)),
+                Stmt::Shift(left, d, a, n) => {
+                    let a = self.src(a);
+                    self.m[d] = if left { a << n } else { a >> n } & self.all();
+                }
+                Stmt::Bfm(d, w, o) => self.m[d] = ((1 << w) - 1) << o & self.all(),
+                Stmt::Fetch(d, k) => self.m[d] = (u64::from(title(k + 1)) << 32 | u64::from(title(k))) & self.all(),
+                Stmt::Pick(c, more_than, d, a, b) => {
+                    self.m[d] = self.src(if self.cmp(c).count_ones() > more_than { a } else { b });
+                }
+                Stmt::Use(d, _) => {
+                    let (m, first) = (self.m[d], self.first);
+                    self.take_each(|id| (m >> (id - first)) as u32 & 1);
                 }
                 Stmt::Wave { cond, more_than, ref then } => {
                     if self.cmp(cond).count_ones() > more_than {
@@ -309,13 +402,17 @@ type Outcome = (Vec<u32>, std::collections::BTreeMap<usize, u32>);
 
 fn model(body: &[Stmt], threads: u32, lanes: u32) -> Outcome {
     let mut shared = Shared { lds: [0; 128], stored: Default::default() };
-    let mut waves: Vec<_> = (0..threads / lanes)
-        .map(|w| Wave { first: w * lanes, lanes, exec: !0 >> (64 - lanes), m: [0; MASKS], v2: [0; 64] })
+    let mut waves: Vec<_> = (0..threads.div_ceil(lanes))
+        .map(|w| {
+            let on = lanes.min(threads - w * lanes);
+            Wave { first: w * lanes, lanes, exec: !0 >> (64 - on), m: [0; MASKS], v2: [0; 64] }
+        })
         .collect();
     for part in body.split(|s| matches!(s, Stmt::Barrier)) {
         waves.iter_mut().for_each(|w| w.run(part, &mut shared));
     }
-    (waves.iter().flat_map(|w| w.v2[..lanes as usize].to_vec()).collect(), shared.stored)
+    let v2 = waves.iter().flat_map(|w| w.v2[..lanes as usize].to_vec());
+    (v2.take(threads as usize).collect(), shared.stored)
 }
 
 // ---- its GFX10 code ----
@@ -339,7 +436,6 @@ const BCNT: [u32; 2] = [0x0F, 0x10];
 const AND_SAVEEXEC: [u32; 2] = [0x3C, 0x24];
 const AND: [u32; 2] = [14, 15];
 const OR: [u32; 2] = [16, 17];
-const XOR: [u32; 2] = [18, 19];
 const ANDN2: [u32; 2] = [20, 21];
 
 /// `v2 = v2 * 7 + s12`.
@@ -382,6 +478,33 @@ impl Asm {
         let to = self.code.len();
         self.code[from - 1] |= (to as i64 - from as i64) as u32 & 0xFFFF;
     }
+    /// SCC: whether `c` holds for more lanes than `k`.
+    fn more_than(&mut self, c: Cond, k: u32) {
+        self.cmp(c);
+        self.code.push(sop1(BCNT[self.wide], 16, VCC));
+        self.code.push(0xBF08_0000 | (128 + k) << 8 | 16); // s_cmp_gt_u32
+    }
+    /// `then` for the lanes in `mask`, `other` for the rest.
+    fn split(&mut self, mask: u32, skip: bool, then: &[Stmt], other: &[Stmt]) {
+        let (w, save) = (self.wide, 40 + 2 * self.saves);
+        self.saves += 1;
+        self.code.push(sop1(AND_SAVEEXEC[w], save, mask));
+        let past = skip.then(|| self.branch(8));
+        self.emit(then);
+        if let Some(past) = past {
+            self.land(past);
+        }
+        if !other.is_empty() {
+            self.code.push(sop2(ANDN2[w], EXEC, save, EXEC));
+            let past = skip.then(|| self.branch(8));
+            self.emit(other);
+            if let Some(past) = past {
+                self.land(past);
+            }
+        }
+        self.code.push(sop1(MOV[w], EXEC, save));
+        self.saves -= 1;
+    }
     fn emit(&mut self, body: &[Stmt]) {
         let w = self.wide;
         for s in body {
@@ -393,7 +516,7 @@ impl Asm {
                 Stmt::Const(d, on) => self.code.push(sop1(MOV[w], sreg(Src::M(d)), if on { 193 } else { 128 })),
                 Stmt::Copy(d, a) => self.code.push(sop1(MOV[w], sreg(Src::M(d)), sreg(a))),
                 Stmt::Bin(op, d, a, b) => {
-                    self.code.push(sop2([AND, OR, XOR, ANDN2][op as usize][w], sreg(Src::M(d)), sreg(a), sreg(b)));
+                    self.code.push(sop2(AND[w] + 2 * op, sreg(Src::M(d)), sreg(a), sreg(b)));
                 }
                 Stmt::Not(d, a) => self.code.push(sop1(NOT[w], sreg(Src::M(d)), sreg(a))),
                 Stmt::Merge(d, old, c) => {
@@ -450,31 +573,48 @@ impl Asm {
                 // The console compiler leaves out the barrier of a group that is one wave.
                 Stmt::Barrier if self.one_wave => {}
                 Stmt::Barrier => self.code.push(0xBF8A_0000), // s_barrier
+                Stmt::Num(d, half, x) => self.code.extend([sop1(MOV[0], sreg(Src::M(d)) + half, 255), x]),
+                Stmt::Half(op, d, half, a, b) => {
+                    self.code.push(sop2(AND[0] + 2 * op, sreg(Src::M(d)) + half, sreg(a) + half, sreg(b) + half));
+                }
+                Stmt::Add(d, half, a, k) => {
+                    self.code.push(sop2(0, sreg(Src::M(d)) + half, sreg(a) + half, 128 + k)); // s_add_u32
+                }
+                Stmt::Shift(left, d, a, n) => {
+                    let op = if left { 30 } else { 32 } + w as u32; // s_lshl, s_lshr
+                    self.code.push(sop2(op, sreg(Src::M(d)), sreg(a), 128 + n));
+                }
+                Stmt::Bfm(d, bits, o) => self.code.push(sop2(36 + w as u32, sreg(Src::M(d)), 128 + bits, 128 + o)),
+                Stmt::Fetch(d, k) => {
+                    let d = sreg(Src::M(d));
+                    self.code.extend([0xF400_0007 | (w as u32) << 18 | d << 6, 0xFA00_0000 | (k * 4)]);
+                }
+                Stmt::Pick(c, more_than, d, a, b) => {
+                    self.more_than(c, more_than);
+                    self.code.push(sop2(10 + w as u32, sreg(Src::M(d)), sreg(a), sreg(b))); // s_cselect
+                }
+                Stmt::Use(d, carry) => {
+                    // v_cndmask_b32 v8, 0, 1, m, or v_add_co_ci_u32 v8, vcc, 0, 0, m
+                    let (op, one) = if carry { (0xD528_6A08, 128) } else { (0xD501_0008, 129) };
+                    self.code.extend([op, 128 | one << 9 | sreg(Src::M(d)) << 18]);
+                    self.code.extend(TAKE_V8);
+                }
                 Stmt::If { cond, skip, ref then, ref other } => {
-                    let save = 40 + 2 * self.saves;
-                    self.saves += 1;
                     self.cmp(cond);
-                    self.code.push(sop1(AND_SAVEEXEC[w], save, VCC));
-                    let past = skip.then(|| self.branch(8));
+                    self.split(VCC, skip, then, other);
+                }
+                Stmt::Masked { mask, skip, ref then, ref other } => {
+                    self.split(sreg(Src::M(mask)), skip, then, other);
+                }
+                Stmt::Any { mask, ref then } => {
+                    let ne = [7, 0x13][w]; // s_cmp_lg_u32, s_cmp_lg_u64
+                    self.code.push(0xBF00_8000 | ne << 16 | sreg(Src::M(mask)));
+                    let past = self.branch(4);
                     self.emit(then);
-                    if let Some(past) = past {
-                        self.land(past);
-                    }
-                    if !other.is_empty() {
-                        self.code.push(sop2(ANDN2[w], EXEC, save, EXEC));
-                        let past = skip.then(|| self.branch(8));
-                        self.emit(other);
-                        if let Some(past) = past {
-                            self.land(past);
-                        }
-                    }
-                    self.code.push(sop1(MOV[w], EXEC, save));
-                    self.saves -= 1;
+                    self.land(past);
                 }
                 Stmt::Wave { cond, more_than, ref then } => {
-                    self.cmp(cond);
-                    self.code.push(sop1(BCNT[w], 16, VCC));
-                    self.code.push(0xBF08_0000 | (128 + more_than) << 8 | 16); // s_cmp_gt_u32
+                    self.more_than(cond, more_than);
                     let past = self.branch(4);
                     self.emit(then);
                     self.land(past);
@@ -577,11 +717,25 @@ fn native(body: &[Stmt], threads: u32, lanes: u32) -> NativeProgram {
 
 /// The lanes' values of `body` in lockstep on the 32-lane host.
 fn translated(body: &[Stmt], threads: u32, lanes: u32) -> Result<Outcome, ShaderError> {
-    let native = native(body, threads, lanes);
+    let program = lockstep(&native(body, threads, lanes))?;
+    let run = |reverse| {
+        const BASE: u64 = 0x12_3451_0000;
+        let mut memory = Title { base: BASE, words: (0..64).map(|i| (i, title(i as u32))).collect() };
+        let user = [0, BASE as u32, (BASE >> 32) as u32, 0];
+        let v2 = program.run_with_title(threads as usize, &[], reverse, &user, &mut memory).output;
+        (v2, memory.words.into_iter().filter(|w| w.0 >= 64).collect())
+    };
+    let out: Outcome = run(false);
+    assert_eq!(out, run(true), "the same whichever thread runs first");
+    Ok(out)
+}
+
+/// `native`, a compute program, in lockstep on the 32-lane host.
+pub(super) fn lockstep(native: &NativeProgram) -> Result<TestProgram, ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let fast = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&fast))?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise(&p, native)?;
     let q = super::lockstep::branches(&p);
     let st = structure::lockstep(&q)?;
     let l = lower::lower_graphics_pruned(
@@ -592,7 +746,7 @@ fn translated(body: &[Stmt], threads: u32, lanes: u32) -> Result<Outcome, Shader
             host_wave32: false,
             racy_minmax: false,
             uav_size_level0: false,
-            native: &native,
+            native,
             p: &q,
             st: &st,
             io: &io,
@@ -617,22 +771,12 @@ fn translated(body: &[Stmt], threads: u32, lanes: u32) -> Result<Outcome, Shader
         None,
         super::Options::default(),
     )?;
-    let program = l.values.expect("a test's program");
-    let run = |reverse| {
-        const BASE: u64 = 0x12_3451_0000;
-        let mut memory = Title { base: BASE, words: (0..64).map(|i| (i, title(i as u32))).collect() };
-        let user = [0, BASE as u32, (BASE >> 32) as u32, 0];
-        let v2 = program.run_with_title(threads as usize, &[], reverse, &user, &mut memory).output;
-        (v2, memory.words.into_iter().filter(|w| w.0 >= 64).collect())
-    };
-    let out: Outcome = run(false);
-    assert_eq!(out, run(true), "the same whichever thread runs first");
-    Ok(out)
+    Ok(l.values.expect("a test's program"))
 }
 
 fn check(threads: u32, lanes: u32) {
-    for seed in 0..400 {
-        let body = program(seed);
+    for seed in 0..800 {
+        let body = program(seed, (seed >= 400).then_some(lanes == 64));
         let got = translated(&body, threads, lanes).unwrap_or_else(|e| panic!("{seed}: {e}: {body:?}"));
         assert_eq!(got, model(&body, threads, lanes), "{seed}: {body:?}");
     }
@@ -648,6 +792,59 @@ fn a_wave64s_masks_read_as_numbers_are_the_consoles() {
 fn a_wave32s_masks_read_as_numbers_are_the_consoles() {
     check(32, 32);
     check(64, 32);
+}
+
+/// A mask one of whose dwords an instruction writes alone (on one path, or after the other): each
+/// lane's bit is of the two numbers its registers hold, not of the mask the low dword came from.
+#[test]
+fn a_mask_whose_dwords_are_written_apart_is_the_numbers_in_them() {
+    let c = Cond { reg: 1, k: 1, not: false };
+    for body in [
+        vec![Stmt::Add(3, 1, Src::M(3), 6), Stmt::Use(3, false)],
+        vec![Stmt::Add(3, 1, Src::M(3), 6), Stmt::Use(3, true)],
+        vec![
+            Stmt::Masked { mask: 2, skip: false, then: vec![Stmt::Num(1, 1, 5)], other: vec![] },
+            Stmt::Use(1, false),
+        ],
+        vec![Stmt::Any { mask: 2, then: vec![Stmt::Add(3, 0, Src::M(2), 1)] }, Stmt::Use(3, false)],
+        vec![
+            Stmt::Cmp(3, c),
+            Stmt::Any { mask: 3, then: vec![Stmt::Add(3, 0, Src::M(0), 8)] },
+            Stmt::Merge(2, 3, c),
+            Stmt::Read(2),
+        ],
+        vec![
+            Stmt::Bin(5, 3, Src::M(1), Src::Exec),
+            Stmt::If { cond: c, skip: true, then: vec![Stmt::Add(3, 1, Src::M(3), 9)], other: vec![] },
+            Stmt::Pick(c, 34, 2, Src::M(0), Src::M(3)),
+            Stmt::Read(3),
+        ],
+        vec![
+            Stmt::Bin(5, 0, Src::M(1), Src::Exec),
+            Stmt::Masked {
+                mask: 3,
+                skip: true,
+                then: vec![Stmt::Masked { mask: 1, skip: true, then: vec![Stmt::Num(0, 0, 65535)], other: vec![] }],
+                other: vec![],
+            },
+            Stmt::Use(0, false),
+            Stmt::Read(3),
+            Stmt::Read(1),
+        ],
+    ] {
+        assert_eq!(translated(&body, 64, 64).unwrap(), model(&body, 64, 64), "{body:?}");
+    }
+}
+
+/// A mask joined with data where nothing else needs a thread's console lane: lockstep has it.
+#[test]
+fn a_wave32_join_of_a_mask_and_data_takes_the_lanes_bit() {
+    for body in [
+        vec![Stmt::Any { mask: 2, then: vec![Stmt::Add(2, 0, Src::M(2), 5)] }, Stmt::Use(2, false)],
+        vec![Stmt::Num(1, 0, 65535), Stmt::Any { mask: 2, then: vec![Stmt::Use(1, false)] }],
+    ] {
+        assert_eq!(translated(&body, 64, 32).unwrap(), model(&body, 64, 32), "{body:?}");
+    }
 }
 
 /// A join only another join reads as a number (a copy of it in an if's else part, and a loop's

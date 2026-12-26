@@ -1521,6 +1521,7 @@ impl<'a> Lower<'a> {
                 && matches!(cs.threads, [8, 4 | 8, 1] | [4, 4, 2])
                 && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o"));
             console_lanes = console || console_cf || compute_sample_quad || x.st.literal
+                || x.st.lockstep
                 || insts().any(|i| {
                     let n = i.name();
                     n.starts_with("ds_swizzle")
@@ -6939,6 +6940,18 @@ impl<'a> Lower<'a> {
                 let hi = hi.map(word).transpose()?;
                 let hi = if self.x.wave32_host { None } else { hi };
                 Ok(self.lane_bit(at, lo, hi))
+            }
+            // In lockstep every scalar is the console wave's, a mask's dword its ballot.
+            Atom::OpaquePair(lo, hi) if self.x.st.lockstep => {
+                if !self.opaque_open.insert(lo) {
+                    return Err("an opaque lane mask");
+                }
+                let was = std::mem::replace(&mut self.mask_ok, true);
+                let words = self.i32_of(lo).and_then(|x| Ok((x, self.i32_of(hi)?)));
+                self.mask_ok = was;
+                self.opaque_open.remove(&lo);
+                let (lo, hi) = words?;
+                Ok(self.lane_bit(at, lo, Some(hi)))
             }
             Atom::OpaquePair(lo, hi) => {
                 if !self.group_scalars.contains(&lo) || !self.group_scalars.contains(&hi) {
@@ -13327,11 +13340,17 @@ impl<'a> Lower<'a> {
                 }
                 let cin = if name.ends_with("_ci_u32") {
                     let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
+                        Some(&Operand::Scalar { code, .. }) => {
+                            inst.read(Reg::S(code)).map(|m| (m, inst.read(Reg::S(code + 1))))
+                        }
                         _ => None,
                     };
+                    let st = self.x.st;
                     let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
+                        .and_then(|(m, high)| match st.lockstep {
+                            true => st.select_mask(m, high),
+                            false => st.masks.get(&m).copied(),
+                        })
                         .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
                 } else {

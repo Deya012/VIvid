@@ -550,7 +550,7 @@ pub struct Structured {
 
 impl Structured {
     pub(crate) fn select_mask(&self, low: Value, high: Option<Value>) -> Option<Bool> {
-        if self.literal {
+        if self.literal || self.lockstep && high.is_some() {
             let key = (low, high?);
             self.paired_masks
                 .get(&key)
@@ -1443,18 +1443,25 @@ impl<'a> Lanes<'a> {
         }
         // A partially overwritten pair can be read as a mask, but its two
         // dwords do not denote a single numeric definition.
-        let words = self.masks.iter().filter(|&(&(lo, hi), _)| {
-            !self.literal
+        let paired = self.literal || self.lockstep && self.p.wave64;
+        let one = |&(&(lo, hi), _): &(&Key, &Bool)| {
+            !paired
                 || self.defs.get(&lo) == self.defs.get(&hi)
                     && self.phis.get(&lo).map(|x| x.0) == self.phis.get(&hi).map(|x| x.0)
-        });
+        };
+        let words = self.masks.iter().filter(one);
         Ok(Structured {
             literal: self.literal,
             limited: self.limited,
             mask_inputs,
             scc_votes: self.scc_votes,
             masks: words.clone().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            other: self
+                .other
+                .iter()
+                .filter(|x| !self.lockstep || one(x))
+                .map(|(&(lo, _), &m)| (lo, m))
+                .collect(),
             highs: words
                 .filter(|&(&(lo, hi), _)| lo != hi)
                 .map(|(&(lo, hi), _)| (hi, lo))
@@ -1464,7 +1471,7 @@ impl<'a> Lanes<'a> {
             } else {
                 Map::default()
             },
-            paired_other: if self.literal {
+            paired_other: if paired {
                 self.other
             } else {
                 Map::default()
@@ -2000,13 +2007,12 @@ impl<'a> Lanes<'a> {
                     let (m, d) = self.mask(src);
                     (m, d || exec_w)
                 } else {
-                    let born = self.born(k.0);
-                    let atom = if self.literal {
-                        Atom::OpaquePair(k.0, k.1)
+                    if self.literal || self.split(k) {
+                        (self.pair(k), exec_w)
                     } else {
-                        Atom::Opaque(k.0)
-                    };
-                    (self.b.atom(atom, born), exec_w)
+                        let born = self.born(k.0);
+                        (self.b.atom(Atom::Opaque(k.0), born), exec_w)
+                    }
                 }
             }
         };
@@ -2017,6 +2023,36 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    /// The lane's bit of the numbers in a pair's two dwords.
+    fn pair(&mut self, k: Key) -> Bool {
+        let born = if self.literal { self.born(k.0) } else { self.born(k.0).max(self.born(k.1)) };
+        self.b.atom(Atom::OpaquePair(k.0, k.1), born)
+    }
+
+    /// In a wave64 program in [`lockstep`]: whether the dwords of `k` are not one 64-bit value (an
+    /// instruction wrote one of them alone, on some path). The low dword's own high dword is then
+    /// not the pair's, so nothing may stand for the pair by its low dword only.
+    fn split(&self, k: Key) -> bool {
+        if !self.lockstep || !self.p.wave64 {
+            return false;
+        }
+        let (mut seen, mut todo) = (Set::default(), vec![k]);
+        while let Some(k) = todo.pop() {
+            if !seen.insert(k) {
+                continue;
+            }
+            match (self.phis.get(&k.0), self.phis.get(&k.1)) {
+                (Some(&(b, lo)), Some(&(c, hi))) if b == c => {
+                    let phis = &self.p.blocks[b].phis;
+                    todo.extend(phis[lo].args.iter().copied().zip(phis[hi].args.iter().copied()));
+                }
+                (None, None) if self.defs.get(&k.0) == self.defs.get(&k.1) => {}
+                _ => return true,
+            }
+        }
+        false
     }
 
     fn move_source(&self, mut value: Value) -> Value {
@@ -2085,6 +2121,9 @@ impl<'a> Lanes<'a> {
             && forward.iter().all(|f| f.1 == m)
         {
             return Some((m, derived));
+        }
+        if self.split(k) {
+            return Some((self.pair(k), derived));
         }
         if self.literal {
             self.pair_joins.insert(k, args);

@@ -4,6 +4,7 @@
 //! remain refused). Encodings assembled with `llvm-mc -mcpu=gfx1030` (plus
 //! `-mattr=+wavefrontsize64` for wave64).
 
+use super::bitcode::Title;
 use super::container::SigElement;
 use super::lower::{self, Lowered, Parts};
 use super::{Options, graphics, translate_with};
@@ -3922,6 +3923,36 @@ const SKIP: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// What each of 64 lanes stores at `s[2:3]` + 4 * its number in lockstep, given `s4`.
+fn stored(words: &[u32], s4: u32) -> Vec<u32> {
+    const BASE: u64 = 0x12_3451_0000;
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![root_const(0, 5)],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+        code: bytes_of(words),
+    };
+    let program = super::mask_random_tests::lockstep(&native).unwrap();
+    let mut memory = Title { base: BASE, words: Default::default() };
+    program.run_with_title(64, &[], false, &[0, 0, BASE as u32, (BASE >> 32) as u32, s4], &mut memory);
+    (0..64).map(|i| memory.words[&i]).collect()
+}
+
+/// `words` with each `(old, new)` word replaced.
+fn replaced(words: &[u32], by: &[(u32, &[u32])]) -> Vec<u32> {
+    let mut w = Vec::new();
+    for x in words {
+        match by.iter().find(|(old, _)| old == x) {
+            Some((_, new)) => w.extend(*new),
+            None => w.push(*x),
+        }
+    }
+    w
+}
+
 /// An SGPR joined after an EXEC skip, read only ANDed with EXEC, in a program the lockstep path
 /// translates (there every join is uniform and an SGPR join is taken as a number): on the edge
 /// the skip takes EXEC is empty, so what the SGPR holds there is not needed. Here its low dword
@@ -3936,13 +3967,15 @@ fn a_join_read_only_with_exec_needs_nothing_from_an_exec_skip() {
 }
 
 /// [`SKIP`] with `s_cbranch_execz` made `s_cbranch_execnz`: the edge the branch takes to the join
-/// now brings a non-empty EXEC, so the data `s[10:11]` holds there is needed and stays refused.
+/// now brings a non-empty EXEC, so the lanes read their bits of the data `s[10:11]` holds there:
+/// its low dword written alone, or both by `s_mov_b64 s[10:11], 5`.
 #[test]
 fn a_join_read_with_exec_needs_the_data_an_execnz_branch_brings() {
-    let w: Vec<u32> = SKIP.iter().map(|&x| if x == 0xBF88_0005 { 0xBF89_0005 } else { x }).collect();
-    assert_ne!(w, SKIP);
-    let err = emit_wave64_cs(&w, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("data whose high dword is not known"), "{err:?}");
+    for data in [0xBE8A_0385, 0xBE8A_0485] {
+        let w = replaced(SKIP, &[(0xBE8A_0385, &[data]), (0xBF88_0005, &[0xBF89_0005])]);
+        let want: Vec<u32> = (0..64).map(|i| if i == 0 || i == 2 { 7 } else { 0 }).collect();
+        assert_eq!(stored(&w, 0), want, "{data:#x}");
+    }
 }
 
 /// A 32-lane program rotates a value through a lane mask's register by two swaps of three XORs
@@ -3996,19 +4029,20 @@ fn a_join_of_copies_of_two_values_stays_refused() {
 
 /// [`SKIP`] with the skip written as `s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1` and the region
 /// entered by lanes 32 and up: in a wave64 program that compare sees only EXEC's low half, so the
-/// high lanes reach the join with the data and it stays refused.
+/// high lanes reach the join with the data and read their bits of it (as in
+/// `a_wave64_relay_skip_on_exec_lo_alone_does_not_make_an_edge_unneeded`).
 #[test]
 fn a_wave64_skip_on_exec_lo_alone_does_not_make_an_edge_unneeded() {
-    let mut w = Vec::new();
-    for &x in SKIP {
-        match x {
-            0x7D88_00A8 => w.push(0x7D86_00A0), // v_cmp_le_u32 vcc, 32, v0
-            0xBF88_0005 => w.extend([0xBF06_807E, 0xBF85_0005]), // s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1
-            _ => w.push(x),
-        }
+    for (data, lanes) in [(0xBE8A_0385, 32..40), (0xBE8A_04C1, 32..64)] {
+        let w = replaced(SKIP, &[
+            (0x0202_0090, &[0x0202_00A8]), // v_cmp_gt_u32 s[10:11], 40, v0
+            (0xBE8A_0385, &[data]),
+            (0x7D88_00A8, &[0x7D86_00A0]), // v_cmp_le_u32 vcc, 32, v0
+            (0xBF88_0005, &[0xBF06_807E, 0xBF85_0005]), // s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1
+        ]);
+        let want: Vec<u32> = (0..64).map(|i| if lanes.contains(&i) { 7 } else { 0 }).collect();
+        assert_eq!(stored(&w, 0), want, "{data:#x}");
     }
-    let err = emit_wave64_cs(&w, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("data whose high dword is not known"), "{err:?}");
 }
 
 /// [`SKIP`] with a second EXEC skip inside the region: the join `s[10:11]` reaches is not read in
@@ -4053,30 +4087,37 @@ fn a_join_relayed_by_a_jump_and_read_only_with_exec_needs_nothing_from_an_exec_s
 }
 
 /// [`RELAY`] with J1 making EXEC `s_mov_b64 exec, s[6:7]`: the relay block now writes EXEC, so the
-/// EXEC J2 reads is not the one the skip found empty and the data is needed: still refused.
+/// EXEC J2 reads is not the one the skip found empty and the lanes read their bits of the data.
 #[test]
 fn a_relay_block_that_rewrites_exec_still_needs_the_data() {
-    let w: Vec<u32> = RELAY.iter().map(|&x| if x == 0xBE89_0380 { 0xBEFE_0406 } else { x }).collect();
-    assert_ne!(w, RELAY);
-    let err = emit_wave64_cs(&w, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("lane-mask join") && err.contains("0x44"), "{err:?}");
+    for data in [0xBE8A_0385, 0xBE8A_0485] {
+        let w = replaced(RELAY, &[(0xBE8A_0385, &[data]), (0xBE89_0380, &[0xBEFE_0406])]);
+        let want: Vec<u32> = (0..64).map(|i| if i == 0 || i == 2 { 7 } else { 0 }).collect();
+        assert_eq!(stored(&w, 0), want, "{data:#x}: no lane is in the region");
+        let want: Vec<u32> =
+            (0..64).map(|i| if i < 8 { 1042 } else if i < 40 { 1035 } else { 0 }).collect();
+        assert_eq!(stored(&w, 64), want, "{data:#x}: some are");
+    }
 }
 
 /// [`RELAY`] with the inner skip written as `s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1`: in wave64
-/// that sees only half of EXEC, so the edge is not proved empty and stays refused.
+/// that sees only half of EXEC, so lanes 32 and up take the edge and read their bits of the data
+/// there: lanes 32-39 in the high dword a compare left, or all in `s_mov_b64 s[10:11], -1`.
 #[test]
 fn a_wave64_relay_skip_on_exec_lo_alone_does_not_make_an_edge_unneeded() {
-    let mut w = Vec::new();
-    for &x in RELAY {
-        match x {
-            0xBF88_0005 => w.extend([0xBF06_807E, 0xBF85_0005]), // s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1 J1
-            0xBF88_0008 => w.push(0xBF88_0009), // the outer branch, one word further
-            _ => w.push(x),
-        }
+    for (data, lanes) in [(0xBE8A_0385, 32..40), (0xBE8A_04C1, 32..64)] {
+        let w = replaced(RELAY, &[
+            (0x0202_0090, &[0x0202_00A8]), // v_cmp_gt_u32 s[10:11], 40, v0
+            (0xBE8A_0385, &[data]),
+            (0x7D88_00A8, &[0x7D86_00A0]), // v_cmp_le_u32 vcc, 32, v0
+            (0xBF88_0005, &[0xBF06_807E, 0xBF85_0005]), // s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1 J1
+            (0xBF88_0008, &[0xBF88_0009]), // the outer branch, one word further
+        ]);
+        let want: Vec<u32> = (0..64).map(|i| if lanes.contains(&i) { 7 } else { 0 }).collect();
+        assert_eq!(stored(&w, 64), want, "{data:#x}");
     }
-    let err = emit_wave64_cs(&w, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("lane-mask join") && err.contains("0x48"), "{err:?}");
 }
+
 /// A lane mask held as the saved EXEC (every lane), joined with data on the
 /// skip edge, is refused naming the exact case: the data is on the host's
 /// lanes (the synthetic GPU test runs this shape on Windows).
