@@ -21238,59 +21238,10 @@ pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
     once
 }
 
-/// Where a compute group that is one console wave needs group barriers
-/// when the host splits it into narrower waves: (block, instruction) to
-/// sync before, instruction index = the block's length for its end.
-///
-/// The console runs such a group in lockstep, so its compiler leaves out
-/// the barrier between one lane's LDS write and another's read. Here a
-/// read (or atomic) of LDS that a write may have changed since the last
-/// barrier gets one before it. Barriers need every lane of the group, so
-/// they go only in blocks each lane runs exactly once (no cycle through
-/// them, on every path from the entry to an end); such a block still dirty
-/// at its end syncs there when a successor is not one, so divergent code
-/// after it reads clean LDS. `None`: a read in divergent code may see a
-/// write made in divergent code since the last such block.
+/// [`split_wave_barriers_with_step`] on the native host: barriers need every lane of the group, so
+/// they go only in the blocks of [`wave_blocks`], which each lane runs once at most.
 pub(crate) fn split_wave_barriers_native(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
-    let n = p.blocks.len();
-    let succ = |b: usize| p.blocks[b].exit.successors();
-    let uniform = wave_blocks(p, st);
-    let order = crate::ir::reverse_postorder(&p.blocks);
-    let mut dirty_out = vec![false; n];
-    loop {
-        let mut at = Set::default();
-        let mut changed = false;
-        for &b in &order {
-            let mut dirty = p.blocks[b].preds.iter().any(|&q| dirty_out[q]);
-            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                let name = inst.name();
-                if name == "s_barrier" {
-                    dirty = false;
-                }
-                if !matches!(inst.fields, Fields::Ds { .. })
-                    || name.starts_with("ds_swizzle")
-                    || name.contains("permute")
-                {
-                    continue;
-                }
-                if dirty && !name.starts_with("ds_write") {
-                    if !uniform[b] {
-                        return None;
-                    }
-                    at.insert((b, i));
-                }
-                dirty = !name.starts_with("ds_read");
-            }
-            if dirty && uniform[b] && succ(b).iter().any(|&s| !uniform[s]) {
-                at.insert((b, p.blocks[b].insts.len()));
-                dirty = false;
-            }
-            changed |= std::mem::replace(&mut dirty_out[b], dirty) != dirty;
-        }
-        if !changed {
-            return Some(at);
-        }
-    }
+    split_wave_barriers_with_step(p, &wave_blocks(p, st))
 }
 
 #[cfg(test)]
@@ -23136,6 +23087,35 @@ mod native_tests {
         // Narrow waves (D3DMetal) take pragyaangaur's placement, which syncs the uniform block
         // before the divergent code once (none inside it).
         assert_eq!(split_barriers(&w, 64, true), 1);
+    }
+
+    #[test]
+    fn a_native_write_after_another_lanes_read_syncs() {
+        let native = |w: &[u32]| {
+            let p = wave64(w);
+            let at = super::split_wave_barriers_native(&p, &structure::structure(&p).unwrap());
+            at.map(|at| at.into_iter().collect::<Vec<_>>())
+        };
+        let mut w = vec![V_LSHLREV_V1_2_V0];
+        w.extend(DS_READ_V2_V1_4);
+        w.extend(DS_WRITE_V1_V0);
+        w.push(S_ENDPGM);
+        assert_eq!(native(&w), Some(vec![(0, 2)]));
+        // Where only some lanes write, the lanes meet before the branch.
+        let mut w = vec![V_LSHLREV_V1_2_V0];
+        w.extend(DS_READ_V2_V1_4);
+        w.extend([SAVE_EXEC, CMPX_V0_EQ_0, skip(2)]);
+        w.extend(DS_WRITE_V1_V0);
+        w.push(RESTORE_EXEC);
+        w.push(S_ENDPGM);
+        assert_eq!(native(&w), Some(vec![(0, wave64(&w).blocks[0].insts.len())]));
+        // Both where only some lanes run: no barrier can go there, and none is asked for.
+        let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(4)];
+        w.extend(DS_READ_V2_V1_4);
+        w.extend(DS_WRITE_V1_V0);
+        w.push(RESTORE_EXEC);
+        w.push(S_ENDPGM);
+        assert_eq!(native(&w), Some(vec![]));
     }
 
     #[test]
