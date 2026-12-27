@@ -101,7 +101,7 @@ fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super:
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
-    }, false, None, options)
+    }, false, None, options, Some(&Default::default()))
 }
 
 #[test]

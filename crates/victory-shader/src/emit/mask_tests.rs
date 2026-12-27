@@ -898,6 +898,8 @@ fn a_loop_register_that_is_exec_on_every_edge_is_exec_at_the_head() {
     let joins: Vec<_> = p.blocks.iter().flat_map(|b| &b.phis).filter(|ph| ph.reg == ir::Reg::S(4)).collect();
     assert!(!joins.is_empty());
     assert!(joins.iter().all(|ph| st.active.contains(&ph.value)), "s4 at its loop's head is not EXEC");
+    // A compiler's loops: no lane differs from the wave.
+    assert_eq!(structure::unproved(&p, &st, false), None);
     for host32 in [false, true] {
         let r = lowered(NESTED, 64, host32);
         assert!(r.is_ok(), "{host32}: {:?}", r.err());
@@ -1216,7 +1218,7 @@ fn lane_values(
     let io = io::raise(&p, &native)?;
     // Lockstep's program: its branches on masks made compares of the whole mask.
     let q = super::lockstep::branches(&p);
-    let st = if lockstep { structure::lockstep(&q)? } else { fast };
+    let st = if lockstep { structure::lockstep(&q, false)? } else { fast };
     let parts = Parts {
         atomic_lock_rounds: false,
         atomic_umax: false,
@@ -1245,8 +1247,9 @@ fn lane_values(
         bvh_no_hit: false,
         view_marks: false,
     };
-    let l = lower::lower_graphics_pruned(&parts, false, None, super::Options::default())?;
-    let program = l.values.as_ref().expect("console flow or lockstep: every thread at every block");
+    let l = lower::lower_graphics_pruned(&parts, false, None, super::Options::default(), Some(&Default::default()))?;
+    let program = l.values.as_ref().expect("a test's program");
+    assert!(!program.parts, "console flow or lockstep: every thread at every block");
     let run = |reverse| program.run(threads as usize, &[], reverse).output;
     let values = run(false);
     assert_eq!(values, run(true), "the same whichever thread runs first");

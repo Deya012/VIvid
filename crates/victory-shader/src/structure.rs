@@ -32,6 +32,7 @@ use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 use crate::resource::lane_of;
 
+mod proof;
 mod votes;
 
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
@@ -546,11 +547,13 @@ pub struct Structured {
     pub lockstep: bool,
     /// The blocks whose branch on a mask takes the console wave whole (see `votes.rs`).
     pub votes: Vec<usize>,
+    /// The mask joins that are no constant ([`Lanes::unresolved`]).
+    unresolved: HashSet<Value>,
 }
 
 impl Structured {
     pub(crate) fn select_mask(&self, low: Value, high: Option<Value>) -> Option<Bool> {
-        if self.literal {
+        if self.literal || self.lockstep && high.is_some() {
             let key = (low, high?);
             self.paired_masks
                 .get(&key)
@@ -595,17 +598,21 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 /// The form a console wave run in lockstep takes (`emit/lockstep.rs`): every branch tests a
 /// value the same in all lanes (the program's EXEC and VCC branches made SCC tests of the
 /// whole mask first, [`crate::emit`]'s `lockstep_branches`), so every lane reaches every block
-/// and each vector instruction keeps EXEC as its guard.
-pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true)
+/// and each vector instruction keeps EXEC as its guard. `partial`: the group does not fill its
+/// last wave, so EXEC on entry is a mask of its own, not every lane (`s_not` of it sets the bits
+/// of the lanes the group lacks).
+pub fn lockstep(program: &Program, partial: bool) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    (l.lockstep, l.partial) = (true, partial);
+    structure_lanes(l, true)
 }
 
 /// [`structure`] for a compute program whose dispatch may end in a part of
 /// a group: EXEC on entry holds the lanes the dispatch runs
 /// ([`Atom::Dispatched`]) instead of every lane, and every mask derived from
-/// it carries that.
-pub fn structure_limited(program: &Program) -> Result<Structured, ShaderError> {
-    structure_with(program, true, false, false, true)
+/// it carries that. `lockstep`: in the form of [`lockstep`].
+pub fn structure_limited(program: &Program, lockstep: bool) -> Result<Structured, ShaderError> {
+    structure_with(program, true, false, lockstep, true)
 }
 
 /// Builds the whole-wave form with the console's EXEC at each vector use.
@@ -627,6 +634,27 @@ pub fn per_lane(program: &Program) -> Result<Structured, ShaderError> {
     structure_lanes(l, true)
 }
 
+/// Where and why the lanes of a compute program are not shown to give the values the console's wave
+/// does (`proof.rs`), in its [`structure`] `st`. `partial`: the group does not fill its last wave.
+pub(crate) fn unproved(program: &Program, st: &Structured, partial: bool) -> Option<(usize, &'static str)> {
+    let mut l = Lanes::new(program, false).ok()?;
+    if l.no_votes {
+        return None;
+    }
+    // What `st` found, not to find it again.
+    l.unresolved = st.unresolved.clone();
+    l.wide.extend(&st.votes);
+    let (execs, _, cond) = resolve(&mut l).ok()?;
+    (l.prove, l.partial) = (true, partial);
+    let found = l.unproved(&cond, &execs);
+    if let Some((at, why)) = found
+        && votes::trace()
+    {
+        eprintln!("wave vote: lockstep wanted at {at:#x}: {why}");
+    }
+    found
+}
+
 fn structure_with(
     program: &Program,
     helpers: bool,
@@ -645,6 +673,13 @@ fn structure_lanes(mut l: Lanes, helpers: bool) -> Result<Structured, ShaderErro
     if !helpers {
         l.kills.clear();
     }
+    let (execs, kill_lanes, cond) = resolve(&mut l)?;
+    l.finish(&execs, kill_lanes, &cond)
+}
+
+/// EXEC at each instruction, the discards and each block's lanes, once every join holds and every
+/// branch the wave takes whole is found.
+fn resolve(l: &mut Lanes) -> Result<(Execs, Discards, Vec<Bool>), ShaderError> {
     loop {
         let (execs, kill_lanes) = l.masks_in_order();
         while let Some(key) = l.console_pending.pop() {
@@ -655,7 +690,7 @@ fn structure_lanes(mut l: Lanes, helpers: bool) -> Result<Structured, ShaderErro
         if wrong.is_empty() {
             let votes = if l.console || l.lockstep || l.no_votes { Vec::new() } else { l.votes(&cond, &execs) };
             if votes.is_empty() {
-                return l.finish(&execs, kill_lanes, &cond);
+                return Ok((execs, kill_lanes, cond));
             }
             l.wide.extend(votes);
         }
@@ -706,6 +741,8 @@ struct Lanes<'a> {
     literal: bool,
     /// EXEC on entry holds the lanes the dispatch runs ([`structure_limited`]).
     limited: bool,
+    /// The last wave of the group is not full ([`lockstep`], [`unproved`]).
+    partial: bool,
     pair_joins: Map<Key, Vec<Key>>,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
@@ -751,6 +788,11 @@ struct Lanes<'a> {
     wide: Set<usize>,
     /// Blocks ending in a discard's "no lane is left" exit, which no lane takes.
     forced: Set<usize>,
+    /// Past the passes, in [`unproved`].
+    prove: bool,
+    /// For `proof.rs`: the scalars a lane off at a branch brings from its own way that the console's
+    /// wave makes another on the way it takes ([`Lanes::idle`]).
+    skewed: Set<Value>,
 }
 
 /// SCC value `scc` in block `at`, where the program shows it: SCC that a
@@ -858,6 +900,7 @@ impl<'a> Lanes<'a> {
             console_pending: Vec::new(),
             literal,
             limited: false,
+            partial: false,
             pair_joins: Map::default(),
             order,
             index,
@@ -881,6 +924,8 @@ impl<'a> Lanes<'a> {
             no_votes: votes::off(),
             wide: Set::default(),
             forced: Set::default(),
+            prove: false,
+            skewed: Set::default(),
         };
         for block in blocks.iter().filter(|_| !literal) {
             if let Exit::Branch { taken, not_taken } = block.exit
@@ -1012,7 +1057,7 @@ impl<'a> Lanes<'a> {
             // gives each lane its bit).
             let on = if self.limited {
                 self.b.atom(Atom::Dispatched, 0)
-            } else if p.thread_counts {
+            } else if p.thread_counts || self.partial {
                 self.b.atom(Atom::Lane(lo), 0)
             } else {
                 Bool::TRUE
@@ -1403,9 +1448,9 @@ impl<'a> Lanes<'a> {
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
                         }
-                        (&Some(e), _) if self.literal => {
-                            (e != Bool::TRUE && inst.name() != "v_writelane_b32").then_some(e)
-                        }
+                        // It writes the lane it names, on or off.
+                        _ if (self.literal || self.lockstep) && inst.name() == "v_writelane_b32" => None,
+                        (&Some(e), _) if self.literal => (e != Bool::TRUE).then_some(e),
                         (&Some(e), _) => {
                             if let Some((prev, guard)) = last_guard
                                 && prev == e
@@ -1443,18 +1488,25 @@ impl<'a> Lanes<'a> {
         }
         // A partially overwritten pair can be read as a mask, but its two
         // dwords do not denote a single numeric definition.
-        let words = self.masks.iter().filter(|&(&(lo, hi), _)| {
-            !self.literal
+        let paired = self.literal || self.lockstep && self.p.wave64;
+        let one = |&(&(lo, hi), _): &(&Key, &Bool)| {
+            !paired
                 || self.defs.get(&lo) == self.defs.get(&hi)
                     && self.phis.get(&lo).map(|x| x.0) == self.phis.get(&hi).map(|x| x.0)
-        });
+        };
+        let words = self.masks.iter().filter(one);
         Ok(Structured {
             literal: self.literal,
             limited: self.limited,
             mask_inputs,
             scc_votes: self.scc_votes,
             masks: words.clone().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            other: self
+                .other
+                .iter()
+                .filter(|x| !self.lockstep || one(x))
+                .map(|(&(lo, _), &m)| (lo, m))
+                .collect(),
             highs: words
                 .filter(|&(&(lo, hi), _)| lo != hi)
                 .map(|(&(lo, hi), _)| (hi, lo))
@@ -1464,7 +1516,7 @@ impl<'a> Lanes<'a> {
             } else {
                 Map::default()
             },
-            paired_other: if self.literal {
+            paired_other: if paired {
                 self.other
             } else {
                 Map::default()
@@ -1479,6 +1531,7 @@ impl<'a> Lanes<'a> {
             reach: cond.to_vec(),
             lockstep: self.lockstep,
             votes: self.wide.into_iter().collect(),
+            unresolved: self.unresolved,
         })
     }
 
@@ -2000,13 +2053,12 @@ impl<'a> Lanes<'a> {
                     let (m, d) = self.mask(src);
                     (m, d || exec_w)
                 } else {
-                    let born = self.born(k.0);
-                    let atom = if self.literal {
-                        Atom::OpaquePair(k.0, k.1)
+                    if self.literal || self.lockstep && self.split(k) {
+                        (self.pair(k), exec_w)
                     } else {
-                        Atom::Opaque(k.0)
-                    };
-                    (self.b.atom(atom, born), exec_w)
+                        let born = self.born(k.0);
+                        (self.b.atom(Atom::Opaque(k.0), born), exec_w)
+                    }
                 }
             }
         };
@@ -2017,6 +2069,36 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    /// The lane's bit of the numbers in a pair's two dwords.
+    fn pair(&mut self, k: Key) -> Bool {
+        let born = if self.literal { self.born(k.0) } else { self.born(k.0).max(self.born(k.1)) };
+        self.b.atom(Atom::OpaquePair(k.0, k.1), born)
+    }
+
+    /// In a wave64 program: whether the dwords of `k` are not one 64-bit value (an instruction
+    /// wrote one of them alone, on some path). The low dword's own high dword is then not the
+    /// pair's, so nothing may stand for the pair by its low dword only.
+    fn split(&self, k: Key) -> bool {
+        if !self.p.wave64 {
+            return false;
+        }
+        let (mut seen, mut todo) = (Set::default(), vec![k]);
+        while let Some(k) = todo.pop() {
+            if !seen.insert(k) {
+                continue;
+            }
+            match (self.phis.get(&k.0), self.phis.get(&k.1)) {
+                (Some(&(b, lo)), Some(&(c, hi))) if b == c => {
+                    let phis = &self.p.blocks[b].phis;
+                    todo.extend(phis[lo].args.iter().copied().zip(phis[hi].args.iter().copied()));
+                }
+                (None, None) if self.defs.get(&k.0) == self.defs.get(&k.1) => {}
+                _ => return true,
+            }
+        }
+        false
     }
 
     fn move_source(&self, mut value: Value) -> Value {
@@ -2085,6 +2167,9 @@ impl<'a> Lanes<'a> {
             && forward.iter().all(|f| f.1 == m)
         {
             return Some((m, derived));
+        }
+        if self.lockstep && self.split(k) {
+            return Some((self.pair(k), derived));
         }
         if self.literal {
             self.pair_joins.insert(k, args);
@@ -2873,7 +2958,7 @@ mod tests {
         );
         let plain = structure(&p).unwrap();
         assert_eq!(guarded(&plain), 0, "every lane runs, as EXEC says");
-        let limited = structure_limited(&p).unwrap();
+        let limited = structure_limited(&p, false).unwrap();
         let guards = &limited.guards[0];
         let dispatched = |g: Option<Bool>| {
             g.is_some_and(|g| {

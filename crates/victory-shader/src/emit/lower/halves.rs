@@ -174,7 +174,7 @@ impl Lower<'_> {
     /// reaches IR block `ir` together.
     fn exchange_site(&self, ir: usize) -> Result<(), Why> {
         // Both wave-wide forms bring every thread to each exchange.
-        if self.console_cf || self.once[ir] || self.x.st.lockstep {
+        if self.console_cf || self.once.get(ir) == Some(&true) || self.x.st.lockstep {
             return Ok(());
         }
         Err(super::DIVERGENT_EXCHANGE)
@@ -1334,7 +1334,7 @@ pub(super) const MASK_ACROSS: Why = "a lane mask read as data (wave64 on a 32-la
 
 /// The group-shared dwords a D3D12 compute program may declare, at most
 /// (32 KiB).
-const GROUP_SHARED_DWORDS: u32 = 8192;
+pub(crate) const GROUP_SHARED_DWORDS: u32 = 8192;
 
 /// Why a first-lane read stops in halves: the console's first lane may be
 /// in the other half, and the value is not known to be the same there.

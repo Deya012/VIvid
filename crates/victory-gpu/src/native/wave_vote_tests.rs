@@ -595,7 +595,6 @@ fn review_outvoted_lanes_partly_on_cases() -> Vec<Case> {
 }
 
 #[test]
-#[ignore = "wrong at 7b314fdd8: outvoted lanes on in part are Idle::No, left per lane"]
 fn review_outvoted_lanes_partly_on() {
     table(review_outvoted_lanes_partly_on_cases());
 }
@@ -653,7 +652,7 @@ fn review_masks_that_are_no_compares_cases() -> Vec<Case> {
 }
 
 #[test]
-#[ignore = "wrong at 7b314fdd8: masks of constants, user data and joins are not shown to part, left per lane"]
+#[ignore = "wrong in wave64: user data as EXEC, which lockstep refuses"]
 fn review_masks_that_are_no_compares() {
     table(review_masks_that_are_no_compares_cases());
 }
@@ -691,7 +690,7 @@ fn review_scalars_and_lane_reads_in_the_region_cases() -> Vec<Case> {
 }
 
 #[test]
-#[ignore = "wrong at 7b314fdd8: scalars and lane reads where outvoted lanes are off, left per lane"]
+#[ignore = "wrong: a scalar made where the outvoted lanes are off, left per lane"]
 fn review_scalars_and_lane_reads_in_the_region() {
     table(review_scalars_and_lane_reads_in_the_region_cases());
 }
@@ -739,7 +738,7 @@ fn review_ways_that_widen_and_nested_votes_cases() -> Vec<Case> {
 }
 
 #[test]
-#[ignore = "wrong at 7b314fdd8: an EXEC branch to an else, a vote in a loop lanes leave"]
+#[ignore = "wrong: a scalar count of a loop lanes leave, left per lane"]
 fn review_ways_that_widen_and_nested_votes() {
     table(review_ways_that_widen_and_nested_votes_cases());
 }
@@ -801,29 +800,15 @@ fn review_a_pixel_vote_of_a_helper_lane_wave64() {
     pixel_vote_of_a_helper_lane(true);
 }
 
-/// The review's forms that were wrong at 7b314fdd8 (74 of them): what the per-lane flow still
-/// takes by the lane's own bit.
+/// The review's forms that are still wrong, of the 74 that were at 7b314fdd8: what the per-lane
+/// flow takes by the lane's own bit and `structure`'s `proof.rs` lets pass (a scalar that lanes off
+/// where it is made read afterwards), or lockstep refuses (user data as EXEC in wave64).
 fn known_wrong(c: &Case) -> bool {
     match c.name {
-        "a region that narrows EXEC to other lanes"
-        | "the same, EXEC narrowed before by a mask made before"
-        | "an else of other lanes"
-        | "VCCZ of a constant mask"
-        | "SCC of a constant mask ANDed with EXEC"
-        | "VCCZ of user data"
-        | "a select by a constant mask"
-        | "a register written under a constant EXEC"
-        | "a register written under user data as EXEC"
-        | "two compares joined on a scalar branch"
-        | "constants joined on a lane's branch"
-        | "a scalar made past an EXEC skip"
-        | "an EXEC branch to an else, EXEC whole again on both sides" => true,
-        // The two halves of a wave64 exchange, in console flow or if-converted; one host wave does not.
-        "a compare of the region counted" | "a vote in a loop lanes leave, each turn counted" => {
-            !(c.wave64 && c.threads > 32)
-        }
-        // Console flow, for its lane read.
-        "a first lane read in the region" => !(c.wave64 && c.threads <= 64),
+        "a register written under user data as EXEC" => c.wave64,
+        "a scalar made past an EXEC skip" => true,
+        // Console flow, for the exchange between the two halves, counts right.
+        "a vote in a loop lanes leave, each turn counted" => !(c.wave64 && c.threads > 32),
         _ => false,
     }
 }
@@ -841,7 +826,7 @@ fn review_forms_that_hold() {
         review_ways_that_widen_and_nested_votes_cases(),
     ];
     let (wrong, hold): (Vec<Case>, Vec<Case>) = lists.into_iter().flatten().partition(known_wrong);
-    assert_eq!(wrong.len(), 74);
+    assert_eq!(wrong.len(), 11);
     table(hold);
 }
 

@@ -49,7 +49,7 @@ pub(crate) fn lower_limited(
     if !limits || !one_row || parts.st.limited || first.as_ref().is_ok_and(counted) {
         return first;
     }
-    let limited = crate::structure::structure_limited(parts.p).and_then(|st| {
+    let limited = crate::structure::structure_limited(parts.p, false).and_then(|st| {
         let native = parts.native;
         let res = crate::resource::track(parts.p, &native.layout, native.stage, Some(&st))?;
         let parts = Parts {
