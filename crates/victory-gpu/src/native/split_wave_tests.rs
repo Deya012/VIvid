@@ -2004,13 +2004,13 @@ fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
         0xFF01_1801, // v_add_nc_u32_dpp v1, v1, v1 row_shr:8
         0xBEFE_3BFF,
         0xFF00_FF00, // s_bitreplicate_b64_b32 exec, 0xff00ff00
-        0xD778_0002,
+        0xD778_0802, // (fi: lanes 15 and 47, off here, are read)
         0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1
         0x4A02_0501, // v_add_nc_u32_e32 v1, v1, v2
         0x92FE_A0A0, // s_bfm_b64 exec, 32, 32
-        0xD760_0009,
-        0x0001_3F01, // v_readlane_b32 s9, v1, 31
-        0x4A02_0209, // v_add_nc_u32_e32 v1, s9, v1
+        0xD760_000A,
+        0x0001_3F01, // v_readlane_b32 s10, v1, 31
+        0x4A02_020A, // v_add_nc_u32_e32 v1, s10, v1
         0xBEFE_0408, // s_mov_b64 exec, s[8:9]
         0x7E04_0301, // v_mov_b32 v2, v1
         V_LSHLREV_V1_2_V0,

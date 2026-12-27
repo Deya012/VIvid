@@ -12,6 +12,8 @@ pub(crate) struct TestProgram {
     funcs: Vec<String>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
+    /// Lanes of a host wave may run a wave operation apart: each has its own control flow.
+    pub parts: bool,
     lds: Option<u64>,
 }
 
@@ -64,6 +66,8 @@ struct Lane {
     block: usize,
     at: usize,
     done: bool,
+    /// Trips by loop header, since the lane came into the loop.
+    trips: Vec<usize>,
     values: Vec<Option<Data>>,
 }
 
@@ -81,6 +85,7 @@ impl Module {
             funcs: self.funcs.iter().map(|f| f.name.clone()).collect(),
             insts: self.insts.clone(),
             blocks,
+            parts: false,
             lds: self
                 .globals
                 .iter()
@@ -146,7 +151,59 @@ impl TestProgram {
         }
     }
 
-    fn enter(&self, lane: &mut Lane, to: usize) {
+    /// The blocks' places in program order, and each loop's header and blocks.
+    fn program_order(&self) -> (Vec<usize>, Vec<(usize, Vec<bool>)>) {
+        let n = self.blocks.len();
+        let next = |b: usize| match self.blocks[b].term {
+            Some(Term::Br(t)) => vec![t],
+            Some(Term::CondBr(_, t, f)) => vec![t, f],
+            _ => vec![],
+        };
+        // Reverse postorder, a loop's exit after its body.
+        let order = |depth: &[usize]| {
+            let (mut post, mut seen, mut todo) = (Vec::new(), vec![false; n], vec![(0, false)]);
+            while let Some((b, done)) = todo.pop() {
+                if done {
+                    post.push(b);
+                } else if !std::mem::replace(&mut seen[b], true) {
+                    todo.push((b, true));
+                    let mut to = next(b);
+                    to.sort_by_key(|&t| std::cmp::Reverse(depth[t]));
+                    todo.extend(to.into_iter().map(|t| (t, false)));
+                }
+            }
+            let mut at = vec![usize::MAX; n];
+            post.iter().rev().enumerate().for_each(|(k, &b)| at[b] = k);
+            at
+        };
+        let first = order(&vec![0; n]);
+        let there: Vec<usize> = (0..n).filter(|&b| first[b] != usize::MAX).collect();
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for (b, h) in there.iter().flat_map(|&b| next(b).into_iter().map(move |h| (b, h))) {
+            if first[h] > first[b] {
+                continue;
+            }
+            let k = loops.iter().position(|l| l.0 == h).unwrap_or_else(|| {
+                loops.push((h, (0..n).map(|x| x == h).collect()));
+                loops.len() - 1
+            });
+            let mut todo = vec![b];
+            while let Some(x) = todo.pop() {
+                if !std::mem::replace(&mut loops[k].1[x], true) {
+                    todo.extend(there.iter().filter(|&&q| next(q).contains(&x)));
+                }
+            }
+        }
+        let depth: Vec<usize> = (0..n).map(|b| loops.iter().filter(|l| l.1[b]).count()).collect();
+        let at = order(&depth);
+        loops.sort_by_key(|l| at[l.0]);
+        (at, loops)
+    }
+
+    fn enter(&self, lane: &mut Lane, to: usize, loops: &[(usize, Vec<bool>)]) {
+        if let Some(l) = loops.iter().find(|l| l.0 == to) {
+            lane.trips[to] = if l.1[lane.block] { lane.trips[to] + 1 } else { 0 };
+        }
         let values: Vec<_> = self.blocks[to]
             .phis
             .iter()
@@ -192,6 +249,7 @@ impl TestProgram {
                 block: 0,
                 at: 0,
                 done: false,
+                trips: vec![0; self.blocks.len()],
                 values: vec![None; self.insts.len()],
             })
             .collect();
@@ -211,6 +269,14 @@ impl TestProgram {
             lds_atomics: Vec::new(),
             memory: HashMap::new(),
         };
+        let (order_of, loops) = self.program_order();
+        // Of two lanes in one loop, the one trips behind is first.
+        let place = |l: &Lane| {
+            let within = loops.iter().filter(|x| x.1[l.block]);
+            let mut key: Vec<_> = within.map(|x| (order_of[x.0], l.trips[x.0])).collect();
+            key.push((order_of[l.block], l.at));
+            key
+        };
         for _ in 0..200_000 {
             let mut waiting = vec![None; threads];
             let order: Vec<_> = if reverse {
@@ -228,10 +294,10 @@ impl TestProgram {
                     let block = &self.blocks[lane.block];
                     let Some(&i) = block.body.get(lane.at) else {
                         match block.term.expect("terminated block") {
-                            Term::Br(to) => self.enter(lane, to),
+                            Term::Br(to) => self.enter(lane, to, &loops),
                             Term::CondBr(c, t, f) => {
                                 let to = if self.get(lane, c)[0] != 0 { t } else { f };
-                                self.enter(lane, to);
+                                self.enter(lane, to, &loops);
                             }
                             Term::Ret => lane.done = true,
                         }
@@ -397,6 +463,12 @@ impl TestProgram {
                                 }
                                 "dx.op.atomicBinOp.i32" if a[1] == DIRTY => vec![0],
                                 "dx.op.annotateHandle" => g(args[1]),
+                                // A pixel program: the thread's ID in, one value out.
+                                "dx.op.loadInput.f32" => vec![id as u64],
+                                "dx.op.storeOutput.f32" => {
+                                    out.output[id] = a[4] as u32;
+                                    vec![0]
+                                }
                                 "dx.op.rawBufferStore.i32" => {
                                     let at = a[2] as usize / 4;
                                     assert!(at < threads, "output address {at}");
@@ -488,27 +560,36 @@ impl TestProgram {
             }
             for start in (0..threads).step_by(32) {
                 let end = (start + 32).min(threads);
-                let Some(i) = waiting[start] else { continue };
-                if !waiting[start..end].iter().all(|x| *x == Some(i)) {
+                let barrier = |i: u32| {
+                    matches!(self.insts[i as usize].op, Op::Call(f, _) if self.funcs[f as usize] == "dx.op.barrier")
+                };
+                // The lanes that are first in program order run it together where lanes may part.
+                let first = (start..end)
+                    .filter_map(|l| waiting[l].filter(|&i| !barrier(i)).map(|i| (place(&lanes[l]), i)))
+                    .min();
+                let Some((first, i)) = first else { continue };
+                let set: Vec<usize> =
+                    (start..end).filter(|&l| waiting[l] == Some(i) && place(&lanes[l]) == first).collect();
+                if !self.parts && set.len() < end - start {
                     continue;
                 }
                 let Op::Call(f, ref args) = self.insts[i as usize].op else {
                     unreachable!()
                 };
                 let name = self.funcs[f as usize].as_str();
-                if name == "dx.op.barrier" {
-                    continue;
-                }
-                let values: Vec<_> = (start..end)
+                let values: Vec<_> = set
+                    .iter()
+                    .copied()
                     .map(|id| {
                         let arg = |n, lane| self.get(&lanes[lane], args[n])[0];
                         match name {
                             "dx.op.waveGetLaneIndex" => vec![(id - start) as u64],
-                            "dx.op.waveReadLaneFirst.i32" => vec![arg(1, start)],
+                            "dx.op.waveReadLaneFirst.i32" => vec![arg(1, set[0])],
+                            // (A lane not here is read as it last was; HLSL leaves that undefined.)
                             "dx.op.waveReadLaneAt.i32" => vec![arg(1, start + arg(2, id) as usize)],
                             "dx.op.waveActiveBallot" => vec![
-                                (start..end)
-                                    .fold(0, |m, l| m | (u64::from(arg(1, l) != 0) << (l - start))),
+                                set.iter()
+                                    .fold(0, |m, &l| m | (u64::from(arg(1, l) != 0) << (l - start))),
                                 0,
                                 0,
                                 0,
@@ -516,16 +597,17 @@ impl TestProgram {
                             // The sum over the wave, or over the lanes before this one.
                             "dx.op.waveActiveOp.i32" | "dx.op.wavePrefixOp.i32" if arg(2, id) == 0 => {
                                 let to = if name == "dx.op.waveActiveOp.i32" { end } else { id };
-                                let sum = (start..to).fold(0, |x: u32, l| x.wrapping_add(arg(1, l) as u32));
+                                let on = set.iter().filter(|&&l| l < to);
+                                let sum = on.fold(0, |x: u32, &l| x.wrapping_add(arg(1, l) as u32));
                                 vec![u64::from(sum)]
                             }
                             _ => panic!("unimplemented value-test wave op {name}"),
                         }
                     })
                     .collect();
-                for (lane, v) in lanes[start..end].iter_mut().zip(values) {
-                    lane.values[i as usize] = Some(v);
-                    lane.at += 1;
+                for (&l, v) in set.iter().zip(values) {
+                    lanes[l].values[i as usize] = Some(v);
+                    lanes[l].at += 1;
                 }
                 progress = true;
             }

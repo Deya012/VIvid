@@ -652,15 +652,23 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_if_ordered().expect("each value made before its use")
+    }
+
+    /// The same; `None` where a value is used before it is made.
+    pub fn finish_if_ordered(mut self) -> Option<Vec<u8>> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();
+        if !self.m.in_order(&plan) {
+            return None;
+        }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses_with_plan(&plan);
-        self.finish_with_metadata(ud_size, uses, |m| m.write_with_plan(plan))
+        Some(self.finish_with_metadata(ud_size, uses, |m| m.write_with_plan(plan)))
     }
 
     fn finish_with_metadata(

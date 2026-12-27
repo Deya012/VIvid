@@ -159,7 +159,8 @@ refused direct/indirect mesh dispatches and recorded texture copies.
 
 The preferred console-flow lowering remains for named lane accesses that the fast path can
 translate without preserving the other half. Upstream's checked lockstep retry follows a
-refusal, including when `VICTORY_NO_CONSOLE_FLOW=1`; a lockstep retry cannot re-enter the
+refusal (and comes first for a program whose lanes are not shown to have the console's values,
+`docs/native-host.md`), including when `VICTORY_NO_CONSOLE_FLOW=1`; a lockstep retry cannot re-enter the
 preferred console-flow path. Both use the same wide first-lane helper. The half-float wave
 sum uses upstream's reduction helper with no prefix. Console-flow selection uses section
 boundaries without simulating their values, keeping upstream's single-simulation invariant.

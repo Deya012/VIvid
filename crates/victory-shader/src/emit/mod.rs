@@ -1272,8 +1272,9 @@ pub fn emit(
     emit_with(c, native, p, st, io, res, Options::default())
 }
 
-/// [`emit`] made as `options` say. A refused compute program whose console waves the 32-lane host
-/// can follow whole is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's.
+/// [`emit`] made as `options` say. A compute program whose console waves the 32-lane host can
+/// follow whole is translated in lockstep (`lockstep.rs`) if it is not shown to have the console's
+/// values lane by lane, or is refused so; its refusal is then lockstep's.
 pub fn emit_with(
     c: &Container,
     native: &NativeProgram,
@@ -1291,12 +1292,47 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
-    match emit_fast(c, native, p, st, io, res, options, keep, fit) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, p, st, res, &options) => {
-            lockstep::retry(c, native, p, io, res, options)
+    let fits = lockstep::fits(native, p, st, res, &options);
+    let strict = Strict::default();
+    let retry = || lockstep::retry(c, native, p, io, res, options, &strict);
+    // Not shown to have the console's values lane by lane: lockstep, where it takes the program.
+    let first = (fits && lockstep::wanted(native, p, st, options.thread_limits)).then(retry);
+    if let Some(Ok(l)) = first {
+        return Ok(l);
+    }
+    strict.before_lockstep.set(fits && first.is_none());
+    let per_lane = |strict| emit_fast(c, native, p, st, io, res, options, keep, fit, strict);
+    let mut r = per_lane(Some(&strict));
+    if fits && matches!(r, Err(ShaderError::Unsupported { .. })) {
+        strict.before_lockstep.set(false);
+        r = first.unwrap_or_else(retry);
+        if matches!(r, Err(ShaderError::Unsupported { .. })) && strict.asked.get() {
+            r = per_lane(Some(&strict)).or(r);
         }
+    }
+    match r {
+        Err(e @ ShaderError::Unsupported { .. }) if strict.missed.get() => per_lane(None).map_err(|_| e),
         r => r,
     }
+}
+
+/// Joins of lane masks with data, lowered to the console's values or refused. Without it, for a
+/// program refused every other way, they are guessed at: a compute program's mask read as a number
+/// takes the host's lanes, a number read as a mask counts as no lane (a constant 0 or -1 as that),
+/// so does whatever the lanes that skip an if bring for a mask it replaces, and at a loop's header the
+/// mask of the other edge counts as at an if's end. Some lanes may then have other values than the
+/// console's.
+#[derive(Default)]
+pub(crate) struct Strict {
+    /// The program needs the console's lanes ([`lower::Lower`]'s `want_console_lanes`).
+    console: std::cell::Cell<bool>,
+    /// Lockstep has yet to be tried: a program that needs them is refused (and `asked` set).
+    before_lockstep: std::cell::Cell<bool>,
+    asked: std::cell::Cell<bool>,
+    /// A guess was lowered: this try is refused.
+    guessed: std::cell::Cell<bool>,
+    /// A guess would have been lowered otherwise.
+    missed: std::cell::Cell<bool>,
 }
 
 /// Whether `what` refuses a program because its console wave64 runs as two
@@ -1306,11 +1342,18 @@ fn halves_refusal(what: &str) -> bool {
         || what.starts_with("LDS one console wave64 shares without barriers")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The program of this thread's last translation.
+    pub(crate) static LAST: std::cell::Cell<Option<bitcode::TestProgram>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`emit_with`] without the lockstep fallback, preserving linked signatures.
 #[allow(clippy::too_many_arguments)]
 fn emit_fast(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+    strict: Option<&Strict>,
 ) -> Result<HostShader, ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -1453,7 +1496,7 @@ fn emit_fast(
         halves_rendezvous: options.halves_rendezvous,
     };
     let guessed = graphics::is_guessed(c);
-    let (l, heap_index_sources) = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
+    let (l, heap_index_sources) = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options, strict) {
         // A console wave the host splits into 32-lane halves needs both at
         // each group barrier, and lanes that left early for the end never
         // arrive; kept on to the end with EXEC off (`ir::keep_lanes_to_end`),
@@ -1472,7 +1515,7 @@ fn emit_fast(
             let res = resource::track_graphics(
                 &q, &native.layout, native.stage, Some(&st), options.zero_copy_memory,
             )?;
-            return emit_fast(c, native, &q, &st, io, &res, options, keep, fit);
+            return emit_fast(c, native, &q, &st, io, &res, options, keep, fit, strict);
         }
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
@@ -1485,7 +1528,7 @@ fn emit_fast(
             // The literal halves are left out on this path, as on theirs
             // (`lower_limited(.., literal: false, ..)`).
             let killing = Options { disable_literal_halves: true, ..options };
-            let l = lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, killing)?;
+            let l = lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, killing, strict)?;
             let sources = if pixel && l.heap {
                 heap_sources::extract(native, p, &res)
             } else {
@@ -1503,6 +1546,8 @@ fn emit_fast(
             (l, sources)
         }
     };
+    #[cfg(test)]
+    LAST.set(l.values);
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,

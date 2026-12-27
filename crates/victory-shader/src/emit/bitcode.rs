@@ -873,6 +873,29 @@ impl Module {
         true
     }
 
+    /// Whether each value read is one, and made before what reads it in the order `plan` writes
+    /// them (a phi's may come later), as [`Module::write_with_plan`] needs.
+    pub(super) fn in_order(&self, plan: &Plan) -> bool {
+        let mut made = vec![false; self.insts.len()];
+        let there = |v: V, made: &[bool]| !matches!(v, V::Inst(i) if !made[i as usize]);
+        plan.layout.iter().all(|&b| {
+            let block = &self.blocks[b];
+            block.phis.iter().chain(&block.body).filter(|&&i| plan.live[i as usize]).all(|&i| {
+                let op = &self.insts[i as usize].op;
+                let mut valid = true;
+                match op {
+                    Op::Phi(from) => {
+                        let mut read = from.iter().filter(|&&(_, q)| plan.edge(self, q, b));
+                        valid = !read.any(|&(v, _)| self.is_void(self.type_of(v)));
+                    }
+                    _ => for_each_operand(op, |v| valid &= there(v, &made)),
+                }
+                made[i as usize] = !self.is_void(self.insts[i as usize].ty);
+                valid
+            }) && !matches!(self.term(b), Some(Term::CondBr(c, _, _)) if !there(c, &made))
+        })
+    }
+
     /// Binary instructions of this type and opcode that [`Module::write`] writes.
     #[cfg(test)]
     pub fn written_bin_ops(&self, ty: Ty, op: Bin) -> usize {

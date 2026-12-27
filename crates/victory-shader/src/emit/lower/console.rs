@@ -138,6 +138,10 @@ impl Lower<'_> {
         if self.predication.is_some() && self.phi_at.contains_key(&v) {
             return match self.get(v)? { Val::Bit(x) => Ok(x), _ => Err("an SCC join without a bit") };
         }
+        // Counted as read, as `get` does: each edge of a join brings its own SCC.
+        if self.phi_at.contains_key(&v) {
+            self.read_phis.insert(v);
+        }
         match self.vals.get(&v) {
             Some(&Val::Bit(x)) => return Ok(x),
             Some(&Val::Missing(why)) if why != LANE_MASK => return Err(why),

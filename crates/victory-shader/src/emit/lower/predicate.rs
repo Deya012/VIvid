@@ -4,7 +4,8 @@
 //!
 //! Cyclic programs use the synchronized schedule in `synchronized.rs`; the instruction
 //! guards are shared. Memory communication uses the synchronized path, including
-//! acyclic programs. Both are fallbacks after a divergent-exchange refusal.
+//! acyclic programs. Both are fallbacks after a divergent-exchange refusal, and lockstep's
+//! schedules for groups of several wave64 waves.
 //!
 //! ## Selective predication for halves (`Options::host_wave32`)
 //!
@@ -479,12 +480,18 @@ impl Lower<'_> {
                 if self.block[q].is_none() {
                     continue;
                 }
-                let bit = if self.unneeded_edges().contains(&(v, n)) {
+                // What `unneeded_edges` knows is of a lane's own way through the blocks. In console
+                // flow others come by the edge too, so there it stands in only for a mask that is
+                // not known.
+                let unneeded = self.unneeded_edges().contains(&(v, n));
+                let mask = self.x.st.masks.get(&a).or(self.x.st.other.get(&a)).copied();
+                let known = mask.filter(|_| self.console_cf || !unneeded).map(|m| self.boolean(m, at));
+                let bit = if let Some(Ok(bit)) = known {
+                    bit
+                } else if unneeded {
                     self.s.m.bool(false)
-                } else if let Some(&mask) = self.x.st.masks.get(&a) {
-                    self.boolean(mask, at)?
-                } else if let Some(&mask) = self.x.st.other.get(&a) {
-                    self.boolean(mask, at)?
+                } else if let Some(bit) = known {
+                    bit?
                 } else {
                     let lo = self.i32_of(a)?;
                     let hi = high.ok_or("a predicated mask join without its high dword")?;

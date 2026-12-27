@@ -1,5 +1,6 @@
-//! Lockstep: a console wave of at most 64 lanes whose fast translation is refused, run with every
-//! thread of the host group following the wave's one program counter.
+//! Lockstep: a console wave of at most 64 lanes whose fast translation is refused, or not shown to
+//! have the console's values (`structure`'s `proof.rs`), run with every thread of the host group
+//! following the wave's one program counter.
 //!
 //! The fast path (`structure`, decision 0003) runs the program as one lane does: a branch on EXEC
 //! becomes a branch on the lane's own bit, and lanes split up. On a 32-lane host a console wave is
@@ -29,7 +30,7 @@
 //! Groups of any number of waves run so ([`fits_wave32`]). Barriers are added only to a group
 //! of one wave with LDS, whose own the console compiler leaves out.
 
-use super::lower::{clear_of_439, once_blocks, several_waves};
+use super::lower::{GROUP_SHARED_DWORDS, clear_of_439, once_blocks, one_row, several_waves};
 use super::{HostShader, Options, emit_fast};
 use crate::dxbc::Container;
 use crate::gfx10::{self, Fields};
@@ -43,7 +44,7 @@ use crate::resource::Resources;
 /// A branch the lockstep structuriser could not make uniform.
 pub(crate) const NOT_UNIFORM: &str = "a branch not uniform across a console wave run in lockstep";
 
-/// Whether a refused program may run in lockstep: compute on a 32-lane host, wave64 whose group is
+/// Whether a program may run in lockstep: compute on a 32-lane host, wave64 whose group is
 /// one console wave or several full ones ([`several_waves`]), or wave32 as [`fits_wave32`] says.
 pub(super) fn fits(native: &NativeProgram, p: &Program, st: &Structured, res: &Resources, options: &Options) -> bool {
     let StageIo::Cs(cs) = &native.io else { return false };
@@ -57,7 +58,7 @@ pub(super) fn fits(native: &NativeProgram, p: &Program, st: &Structured, res: &R
         && native.stage == HwStage::Cs
         && waves
         && !st.lockstep
-        // VICTORY_NO_LOCKSTEP=1: refuse as the fast path does (for comparisons).
+        // VICTORY_NO_LOCKSTEP=1: what the fast path gives, or its refusal (for comparisons).
         && std::env::var_os("VICTORY_NO_LOCKSTEP").is_none()
 }
 
@@ -73,16 +74,35 @@ fn fits_wave32(native: &NativeProgram, p: &Program, res: &Resources) -> bool {
         && clear_of_439(native, p, res)
 }
 
-/// Whether a compute group does not fill its last console wave.
-fn partial(native: &NativeProgram) -> bool {
+/// Whether a compute group does not fill its last console wave, or may not: with `limits`
+/// ([`Options::thread_limits`]) the dispatch's last group has fewer threads.
+fn partial(native: &NativeProgram, limits: bool) -> bool {
     let StageIo::Cs(cs) = &native.io else { return false };
-    cs.threads.iter().product::<u32>() % if native.wave64 { 64 } else { 32 } != 0
+    limits && one_row(native)
+        || cs.threads.iter().product::<u32>() % if native.wave64 { 64 } else { 32 } != 0
+}
+
+/// Whether the fast path's values are not shown to be the console's (`structure`'s `proof.rs`).
+/// Not for a part-full group with whole-wave sections, which read lanes the group lacks: the console
+/// has these there, and lockstep, which runs the sections as they are, does not. Nor where the host
+/// has no room beside the program's LDS for what a wave64's halves exchange, a dword a lane at most.
+pub(super) fn wanted(native: &NativeProgram, p: &Program, st: &Structured, limits: bool) -> bool {
+    let StageIo::Cs(cs) = &native.io else { return false };
+    let lanes = cs.threads.iter().product::<u32>().next_multiple_of(64);
+    let partial = partial(native, limits);
+    (!native.wave64 || cs.lds_bytes() / 4 + lanes <= GROUP_SHARED_DWORDS)
+        && !(partial && super::wave::has_sections(p))
+        && structure::unproved(p, st, partial).is_some()
 }
 
 /// `p` with branches lockstep can follow, and its structure.
-pub(super) fn structured(native: &NativeProgram, p: &Program) -> Result<(Program, Structured), ShaderError> {
+pub(super) fn structured(
+    native: &NativeProgram,
+    p: &Program,
+    limits: bool,
+) -> Result<(Program, Structured), ShaderError> {
     let q = branches(p);
-    let st = structure::lockstep(&q, partial(native))?;
+    let st = structure::lockstep(&q, partial(native, limits && !native.wave64))?;
     Ok((q, st))
 }
 
@@ -94,8 +114,9 @@ pub(super) fn retry(
     io: &Io,
     res: &Resources,
     options: Options,
+    strict: &super::Strict,
 ) -> Result<HostShader, ShaderError> {
-    let (q, st) = structured(native, p)?;
+    let (q, st) = structured(native, p, options.thread_limits)?;
     if let Some(offset) = divergent(&q, &st) {
         return Err(ShaderError::Unsupported { offset, what: NOT_UNIFORM });
     }
@@ -104,7 +125,7 @@ pub(super) fn retry(
     if let Some((offset, what)) = split_branch(&q, &st, &res.waterfall.reads) {
         return Err(ShaderError::Unsupported { offset, what });
     }
-    emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default())
+    emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default(), Some(strict))
 }
 
 /// The offset of a branch whose condition is not a uniform (SCC) value alone.
@@ -248,6 +269,12 @@ pub(crate) fn branches(p: &Program) -> Program {
         block.insts.extend([cmp, br]);
     }
     q
+}
+
+/// Whether instruction `i` of `block` is a compare [`branches`] added, at its branch's own offset.
+/// Its SCC is that branch's alone: a later block may still read the one the program made before.
+pub(crate) fn added(block: &crate::ir::Block, i: usize) -> bool {
+    block.insts.get(i + 1).is_some_and(|next| next.machine.offset == block.insts[i].machine.offset)
 }
 
 /// Where lockstep LDS takes group barriers, by block and instruction (a barrier goes before the

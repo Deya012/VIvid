@@ -10,15 +10,18 @@
 //! the lowering makes (or refuses) as for a mask read as data. So does an EXEC skip over code that
 //! turns the skipping lanes on again.
 //!
-//! Not exact: the rest stays per lane, right or wrong. Masks of constants, of loaded or joined
-//! values, or made from joins of different vector values, whose lanes may disagree (the console
-//! compiler branches so on conditions it proved uniform too); outvoted lanes that are on in part,
-//! or come back on in an else; scalars and lane reads past an EXEC skip; a pixel's vote that only
-//! helper lanes carry. `victory-gpu`'s `wave_vote_tests` has the known wrong forms, ignored, with
-//! their reasons.
+//! The rest stays per lane here, right or wrong. Masks of constants, of loaded or joined values, or
+//! made from joins of different vector values, whose lanes may disagree (the console compiler
+//! branches so on conditions it proved uniform too); outvoted lanes that are on in part, or come
+//! back on in an else: `proof.rs` finds these in a compute program, which then runs in lockstep if
+//! that takes it. Not found: scalars made past an EXEC skip, or in a loop's turns, that the lanes
+//! off there read; graphics programs, a pixel's vote that only helper lanes carry among them.
+//! `victory-gpu`'s `wave_vote_tests` has the known wrong forms, with their reasons.
 //!
-//! `VICTORY_NO_WAVE_VOTES=1` keeps every branch per lane. `VICTORY_TRACE_WAVE_VOTES=1` prints one
-//! line for each branch made a vote.
+//! `VICTORY_NO_WAVE_VOTES=1` keeps every branch per lane, and turns `proof.rs` off: it sends no
+//! program to lockstep, for any of its reasons. `VICTORY_TRACE_WAVE_VOTES=1` prints one line for
+//! each branch made a vote, and for each compute program not shown to have the console's values,
+//! why and where.
 //!
 //! The idea of the vote atom and what makes a value apart are after Divyanshu Garg's
 //! (scarlett-project `native-runtime`, PR 73, 8758d6fd3, GPL-3.0-or-later).
@@ -30,21 +33,21 @@ pub(super) fn off() -> bool {
     *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_WAVE_VOTES").is_some_and(|v| v == "1"))
 }
 
-fn trace() -> bool {
+pub(super) fn trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_WAVE_VOTES").is_some())
 }
 
 /// A branch's test of a mask.
-struct Test {
+pub(super) struct Test {
     /// The mask, or the two whose difference it is (`s_cmp` of masks); `None`: one the pass does
     /// not know as a mask.
-    masks: Option<Vec<Key>>,
+    pub(super) masks: Option<Vec<Key>>,
     /// The side taken where some lane is in it, and the other.
-    some: usize,
-    none: usize,
+    pub(super) some: usize,
+    pub(super) none: usize,
     /// The lane's own bit, in terms of the branch's condition.
-    bit: Bool,
+    pub(super) bit: Bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -115,14 +118,11 @@ impl Lanes<'_> {
             let clear = self.b.and(on, nb);
             let parted = clear != Bool::FALSE && {
                 let d = apart.get_or_insert_with(|| self.apart(cond, execs));
-                self.parted(b, &t, clear, cond, d, &idom)
+                // What is not shown to differ between lanes is taken as the wave's.
+                let differs = |a| matches!(a, Atom::Lane(c) if d.contains(&c));
+                self.parted(b, &t, clear, cond, differs, &idom) == Some(true)
             };
-            let work = |l: &mut Self| {
-                l.idle(b, t.some, t.none, clear, &pdom, &idom) == Idle::On
-                    || !l.leads(t.some, t.none, &pdom[b])
-                        && l.idle(b, t.none, t.some, clear, &pdom, &idom) == Idle::On
-            };
-            let why = if parted && work(self) {
+            let why = if parted && self.work(b, &t, clear, &pdom, &idom) {
                 Some("its lanes disagree")
             } else if let Some(e) = known.filter(|_| has(&pdom[t.some], t.none)) {
                 // Lanes off at the branch, their bit too.
@@ -145,8 +145,16 @@ impl Lanes<'_> {
         found
     }
 
+    /// Whether the lanes `clear`, outvoted at block `b`'s test, are on where something is done, on
+    /// either way.
+    pub(super) fn work(&mut self, b: usize, t: &Test, clear: Bool, pdom: &[Vec<u64>], idom: &[usize]) -> bool {
+        self.idle(b, t.some, t.none, clear, pdom, idom) == Idle::On
+            || !self.leads(t.some, t.none, &pdom[b])
+                && self.idle(b, t.none, t.some, clear, pdom, idom) == Idle::On
+    }
+
     /// The mask test that ends block `b`.
-    fn test(&mut self, b: usize) -> Option<Test> {
+    pub(super) fn test(&mut self, b: usize) -> Option<Test> {
         let p = self.p;
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             return None;
@@ -179,7 +187,7 @@ impl Lanes<'_> {
     }
 
     /// The masks the instruction writing a SCC value tests.
-    fn tested(&self, def: &Inst) -> Option<Vec<Key>> {
+    pub(super) fn tested(&self, def: &Inst) -> Option<Vec<Key>> {
         let Fields::Sop { dst, src, .. } = &def.fields else {
             return None;
         };
@@ -219,44 +227,47 @@ impl Lanes<'_> {
 
     /// Whether, for some value of what is the wave's, a lane on at the branch `t` of block `b` has
     /// its bit off (`clear`) and another of the wave has it on.
-    fn parted(
+    pub(super) fn parted(
         &mut self,
         b: usize,
         t: &Test,
         clear: Bool,
         cond: &[Bool],
-        apart: &Set<Value>,
+        differs: impl Fn(Atom) -> bool,
         idom: &[usize],
-    ) -> bool {
-        let Some(keys) = &t.masks else { return false };
+    ) -> Option<bool> {
+        let keys = t.masks.as_ref()?;
         let mut parts = Vec::new();
         for &k in keys {
             let k = self.unwrap_key(k);
-            let Some(&m) = self.masks.get(&k).or(self.other.get(&k)) else { return false };
+            let &m = self.masks.get(&k).or(self.other.get(&k))?;
             // The lanes of a mask only lanes reaching its instruction are in (`active`) need not
             // be here.
-            let made = self.def_block(k.0).filter(|&d| self.active.contains(&k.0) && self.dominates(d, b, idom));
-            parts.push(self.b.and(m, cond[made.unwrap_or(b)]));
+            let active = self.active.contains(&k.0);
+            let made = self.def_block(k.0).filter(|&d| active && self.dominates(d, b, idom));
+            // (For `proof.rs`, nor need those of any other.)
+            let here = if self.prove && !active { Bool::TRUE } else { cond[made.unwrap_or(b)] };
+            parts.push(self.b.and(m, here));
         }
         let any = match parts[..] {
             [m] => m,
             [a, c] => self.b.xor(a, c),
-            _ => return false,
+            _ => return None,
         };
         let mut vars = self.b.vars(any);
         vars.extend(self.b.vars(clear));
         let mut keep = vec![false; self.b.atoms.len()];
         for v in vars {
-            // What is not shown to differ between lanes is taken as the wave's.
-            keep[v as usize] = !matches!(self.b.atoms[v as usize], Atom::Lane(c) if apart.contains(&c));
+            // What does not differ between lanes is the wave's.
+            keep[v as usize] = !differs(self.b.atoms[v as usize]);
         }
         let mut memo = Map::default();
         let any = self.b.exists(any, &keep, &mut memo);
         let clear = self.b.exists(clear, &keep, &mut memo);
-        self.b.and(any, clear) != Bool::FALSE
+        Some(self.b.and(any, clear) != Bool::FALSE)
     }
 
-    fn dominates(&self, a: usize, mut b: usize, idom: &[usize]) -> bool {
+    pub(super) fn dominates(&self, a: usize, mut b: usize, idom: &[usize]) -> bool {
         loop {
             if a == b {
                 return true;
@@ -270,7 +281,7 @@ impl Lanes<'_> {
     }
 
     /// Post-dominators, as bitsets over the blocks.
-    fn post_dominators(&self) -> Vec<Vec<u64>> {
+    pub(super) fn post_dominators(&self) -> Vec<Vec<u64>> {
         let p = self.p;
         let n = p.blocks.len();
         let succ = |b: usize| p.blocks[b].exit.successors();
@@ -307,7 +318,7 @@ impl Lanes<'_> {
     }
 
     /// EXEC at the end of block `b`, where the pass knows it.
-    fn exec_out(&self, mut b: usize, idom: &[usize]) -> Option<Bool> {
+    pub(super) fn exec_out(&self, mut b: usize, idom: &[usize]) -> Option<Bool> {
         let known = |k: Key| self.masks.get(&k).or(self.other.get(&k)).copied();
         loop {
             if let Some(k) = self.exec_key(b)? {
@@ -401,7 +412,10 @@ impl Lanes<'_> {
             stack.extend(p.blocks[b].exit.successors());
         }
         let blocks = self.order.iter().copied().filter(|&b| region[b]).collect();
-        let mut walk = Walk { q, start, lanes, idom, region, bits: Map::default(), blocks, pairs: Map::default() };
+        let exec = self.exec_out(q, idom).unwrap_or(Bool::TRUE);
+        let on = self.prove && self.b.implies(lanes, exec);
+        let (bits, pairs) = Default::default();
+        let mut walk = Walk { q, start, lanes, on, idom, region, bits, blocks, pairs, at: None };
         // Every bit the region makes, to a fixpoint from `Top`.
         for _ in 0..64 {
             let mut changed = false;
@@ -410,7 +424,7 @@ impl Lanes<'_> {
                 changed |= self.walk_block(&mut walk, b);
             }
             if self.b.overflow {
-                return Idle::No;
+                return self.unknown();
             }
             if !changed {
                 return match self.idle_region(&mut walk, stop) {
@@ -419,13 +433,19 @@ impl Lanes<'_> {
                 };
             }
         }
-        Idle::No
+        self.unknown()
+    }
+
+    /// What a walk that cannot tell says: for `proof.rs`, that the lanes may have work.
+    fn unknown(&self) -> Idle {
+        if self.prove { Idle::On } else { Idle::No }
     }
 
     fn idle_region(&mut self, w: &mut Walk, stop: usize) -> Idle {
         let p = self.p;
         for k in 0..w.blocks.len() {
             let b = w.blocks[k];
+            w.at = Some(b);
             // A whole-wave section (a reduction) runs in every lane, off or not.
             let sections: Vec<_> = crate::emit::section_ranges(p, b).collect();
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -433,22 +453,25 @@ impl Lanes<'_> {
                     continue;
                 }
                 if whole(inst) {
-                    return Idle::No;
+                    return self.unknown();
                 }
                 let vector = !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. });
                 let written = inst.writes.iter().any(|x| matches!(x.0, Reg::V(_)))
                     && inst.name() != "v_writelane_b32";
-                if !(vector && (written || effect(inst))) {
+                // (For `proof.rs`, too: a compare, a first-lane read, whose result has the lanes in.)
+                let others = self.prove && inst.name() != "v_readlane_b32";
+                if !(vector && (written || effect(inst) || others)) {
                     continue;
                 }
-                let Some(key) = self.key(|r| inst.read(r), EXEC) else { return Idle::No };
+                let Some(key) = self.key(|r| inst.read(r), EXEC) else { return self.unknown() };
                 match self.walk_bit(w, key) {
                     Bit::Is(x) if self.b.and(x, w.lanes) == Bool::FALSE => {}
                     Bit::Is(x) if self.b.implies(w.lanes, x) => return Idle::On,
-                    _ => return Idle::No,
+                    _ => return self.unknown(),
                 }
             }
         }
+        w.at = None;
         // What is read past the region, or in it on a later visit.
         let mut live: Set<Value> = Set::default();
         let mut later: Vec<Value> = Vec::new();
@@ -483,16 +506,29 @@ impl Lanes<'_> {
             .collect();
         let mut idle = Idle::Yes;
         for (_, v) in made {
-            let Some(&(b, _)) = self.defs.get(&v).or(self.phis.get(&v)) else { return Idle::No };
+            let Some(&(b, _)) = self.defs.get(&v).or(self.phis.get(&v)) else { return self.unknown() };
             // Read through a join at the stop only: compared there.
             if b != w.q && !self.dominates(b, w.q, w.idom) {
                 continue;
             }
             if !self.kept(w, v) {
-                if self.on_in(w, b) {
+                if w.on || self.on_in(w, b) {
                     return Idle::On;
                 }
+                self.skewed.insert(v);
                 idle = Idle::No;
+            }
+        }
+        // Where the ways meet past both, what this one makes is not what the other brings.
+        for (_, block) in p.blocks.iter().enumerate().filter(|&(b, _)| b != stop && !w.region[b]) {
+            for f in block.phis.iter().filter(|f| !matches!(f.reg, Reg::V(_)) && live.contains(&f.value)) {
+                let made = |v: Value| self.def_block(v).is_some_and(|d| w.region[d]);
+                if block.preds.iter().zip(&f.args).any(|(&q, &a)| w.region[q] && made(a)) {
+                    if w.on {
+                        return Idle::On;
+                    }
+                    self.skewed.insert(f.value);
+                }
             }
         }
         let Some(block) = p.blocks.get(stop) else { return idle };
@@ -506,7 +542,7 @@ impl Lanes<'_> {
                 continue;
             }
             // The other half of the register's pair.
-            let pair = self.pair_of(block, i);
+            let pair = self.pair_of(block, i).filter(|_| !self.number(phi.value));
             let mut now = Bit::Top;
             for &k in &args {
                 let Some(key) = pair.map(|(lo, hi)| (block.phis[lo].args[k], block.phis[hi].args[k])) else {
@@ -525,10 +561,11 @@ impl Lanes<'_> {
             if !matches!(now, Bit::Is(_)) {
                 // Made where the lanes are on: theirs on the way they do not take.
                 if args.iter().any(|&k| {
-                    self.def_block(phi.args[k]).is_some_and(|d| w.region[d] && self.on_in(w, d))
+                    self.def_block(phi.args[k]).is_some_and(|d| w.region[d] && (w.on || self.on_in(w, d)))
                 }) {
                     return Idle::On;
                 }
+                self.skewed.insert(phi.value);
                 idle = Idle::No;
             }
         }
@@ -558,6 +595,11 @@ impl Lanes<'_> {
         }
         let of = |c: u8| block.phis.iter().position(|f| f.reg == Reg::S(c));
         if code % 2 == 0 { Some((i, of(code + 1)?)) } else { Some((of(code - 1)?, i)) }
+    }
+
+    /// For `proof.rs`: whether `v` is no mask but the number each lane brings, whatever its bit.
+    fn number(&self, v: Value) -> bool {
+        self.prove && !self.masks.keys().any(|k| k.0 == v || k.1 == v)
     }
 
     /// Whether the value `v` a region's block makes, and that a block past it reads, is in the
@@ -611,11 +653,28 @@ impl Lanes<'_> {
         let before = self
             .def_block(u.0)
             .is_some_and(|b| w.start != b && self.dominates(b, w.start, w.idom));
-        if before {
+        if before && !(self.prove && self.remade(w, u.0)) {
             let now = self.bit_now(u);
             return self.join_bits(w, now, next);
         }
         next
+    }
+
+    /// Whether every way through the region to the block that reads makes `v` again first.
+    fn remade(&self, w: &Walk, v: Value) -> bool {
+        let (Some(d), Some(at)) = (self.def_block(v), w.at) else { return false };
+        let mut seen = vec![false; w.region.len()];
+        let mut stack = vec![w.start];
+        while let Some(b) = stack.pop() {
+            if b == d || !w.region[b] || std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            if b == at {
+                return false;
+            }
+            stack.extend(self.p.blocks[b].exit.successors());
+        }
+        true
     }
 
     /// Whether one instruction, or one block's joins, write both dwords.
@@ -644,7 +703,7 @@ impl Lanes<'_> {
         k
     }
 
-    fn def_block(&self, v: Value) -> Option<usize> {
+    pub(super) fn def_block(&self, v: Value) -> Option<usize> {
         self.defs.get(&v).or(self.phis.get(&v)).map(|x| x.0)
     }
 
@@ -688,6 +747,7 @@ impl Lanes<'_> {
                     x = self.join_bits(w, x, now);
                 }
                 if w.region[pred] {
+                    w.at = Some(pred);
                     let next = self.walk_bit(w, a);
                     x = self.join_bits(w, x, next);
                 }
@@ -695,6 +755,7 @@ impl Lanes<'_> {
             let x = self.lower_bit(w, k, x);
             set(w, k, x);
         }
+        w.at = Some(b);
         for inst in &block.insts {
             let scalar = matches!(inst.fields, Fields::Sop { .. });
             let mut out: Vec<(Key, Bit)> = Vec::new();
@@ -815,7 +876,7 @@ impl Lanes<'_> {
 
     /// The old values of the VGPRs instruction `i` of block `b` writes that it reads only to keep
     /// them in the lanes off.
-    fn old_reads(&self, b: usize, i: usize) -> Vec<Value> {
+    pub(super) fn old_reads(&self, b: usize, i: usize) -> Vec<Value> {
         let p = self.p;
         let inst = &p.blocks[b].insts[i];
         let mut old: Vec<(Reg, Value)> = inst
@@ -864,17 +925,7 @@ impl Lanes<'_> {
                         continue;
                     }
                     let name = inst.name();
-                    let own = match &inst.fields {
-                        Fields::Valu(x) => {
-                            x.dpp.is_some()
-                                || ["v_mbcnt", "v_writelane", "v_permlane", "v_interp"]
-                                    .iter()
-                                    .any(|n| name.starts_with(n))
-                        }
-                        Fields::Vintrp { .. } => true,
-                        Fields::Ds { .. } => name.contains("swizzle") || name.contains("permute"),
-                        _ => false,
-                    } || name.contains("atomic");
+                    let own = lanes_work(inst);
                     let reads = inst.reads.iter().any(|&(r, x)| match r {
                         Reg::V(_) => apart.contains(&x) && !olds[b][i].contains(&x),
                         Reg::S(EXEC | 127) | Reg::Scc => false,
@@ -902,11 +953,29 @@ impl Lanes<'_> {
     }
 }
 
+/// Whether an instruction gives each lane a value of its own.
+pub(super) fn lanes_work(inst: &Inst) -> bool {
+    let name = inst.name();
+    name.contains("atomic")
+        || match &inst.fields {
+            Fields::Valu(x) => {
+                x.dpp.is_some()
+                    || ["v_mbcnt", "v_writelane", "v_permlane", "v_interp"].iter().any(|n| name.starts_with(n))
+            }
+            Fields::Vintrp { .. } => true,
+            Fields::Ds { .. } => name.contains("swizzle") || name.contains("permute"),
+            _ => false,
+        }
+}
+
 /// A walk of the blocks between a branch and where its ways meet ([`Lanes::idle`]).
 struct Walk<'a> {
     q: usize,
     start: usize,
     lanes: Bool,
+    /// For `proof.rs`: they are on at the branch, so any mask or scalar that comes out of the walk
+    /// another than it went in counts.
+    on: bool,
     idom: &'a [usize],
     region: Vec<bool>,
     bits: Map<Key, Bit>,
@@ -914,6 +983,8 @@ struct Walk<'a> {
     blocks: Vec<usize>,
     /// The pair each dword the region makes is of.
     pairs: Map<Value, Key>,
+    /// The block that reads, where one does.
+    at: Option<usize>,
 }
 
 #[cfg(test)]

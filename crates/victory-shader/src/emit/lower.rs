@@ -37,6 +37,7 @@ mod first_lane;
 #[path = "half_views.rs"]
 mod half_views;
 mod halves;
+pub(super) use halves::GROUP_SHARED_DWORDS;
 mod marks;
 mod meet;
 mod packed;
@@ -339,14 +340,21 @@ thread_local! {
 
 #[cfg(any(test, all(windows, feature = "host")))]
 pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, ShaderError> {
-    lower_graphics_pruned(parts, guessed, None, super::Options::default())
+    lower_graphics_pruned(parts, guessed, None, super::Options::default(), None)
 }
 
 // `KeptOutputs` and `prune_signature` are `mesh`'s (a semantic's channels read, and the
 // linked layout).
 
-pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
-    let lowered = lower_flows(parts, guessed, keep, options);
+/// `strict`: see [`super::Strict`].
+pub(crate) fn lower_graphics_pruned(
+    parts: &Parts,
+    guessed: bool,
+    keep: Option<&KeptOutputs>,
+    options: super::Options,
+    strict: Option<&super::Strict>,
+) -> Result<Lowered, ShaderError> {
+    let lowered = lower_flows(parts, guessed, keep, options, strict);
     // A program of one console wave whose votes (`structure::votes`) the per-lane flow cannot
     // take: console flow, where every branch is the whole wave's, if it was only the votes.
     match lowered {
@@ -358,13 +366,13 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
             let before = crate::structure::per_lane(parts.p).and_then(|st| {
                 let mut parts = parts.clone();
                 parts.st = &st;
-                lower_flows(&parts, guessed, keep, options)
+                lower_flows(&parts, guessed, keep, options, strict)
             });
             let st = crate::structure::structure_console(parts.p);
             let console = before.and(st).and_then(|st| {
                 let mut parts = parts.clone();
                 parts.st = &st;
-                lower_program(&parts, guessed, true, keep, options.per_vertex_center, false)
+                lower_program(&parts, guessed, true, keep, options.per_vertex_center, false, strict)
             });
             console.or(lowered)
         }
@@ -389,7 +397,13 @@ pub(super) fn several_waves(native: &NativeProgram, p: &Program, res: &Resources
         && !console_flow_off()
 }
 
-fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
+fn lower_flows(
+    parts: &Parts,
+    guessed: bool,
+    keep: Option<&KeptOutputs>,
+    options: super::Options,
+    strict: Option<&super::Strict>,
+) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
         // Each wave of a group of several follows its own program counter (`predicate.rs`,
@@ -399,12 +413,20 @@ fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options
             if !several_waves(parts.native, parts.p, parts.res, &options) {
                 return Err(ShaderError::Unsupported { offset: 0, what: DIVERGENT_EXCHANGE });
             }
-            return lower_program(parts, guessed, true, keep, options.per_vertex_center, false);
+            let lower = |parts: &Parts| {
+                lower_program(parts, guessed, true, keep, options.per_vertex_center, false, strict)
+            };
+            if options.thread_limits && one_row(parts.native) {
+                // The lanes past the count stay, outside EXEC from the entry on.
+                let st = crate::structure::structure_limited(parts.p, true)?;
+                return lower(&Parts { st: &st, ..parts.clone() });
+            }
+            return lower(parts);
         }
-        return lower_program_limited(parts, guessed, keep, &options);
+        return lower_program_limited(parts, guessed, keep, &options, strict);
     }
     if console_flow_off() {
-        return lower_program_limited(parts, guessed, keep, &options);
+        return lower_program_limited(parts, guessed, keep, &options, strict);
     }
     let eligible = console::eligible(parts);
     // `VICTORY_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -415,7 +437,7 @@ fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
-        match lower_program_limited(parts, guessed, keep, &options) {
+        match lower_program_limited(parts, guessed, keep, &options, strict) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
             // A wave32 group of one console wave: the host wave is the console's.
@@ -428,7 +450,7 @@ fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options
                 let result = crate::structure::structure_console(parts.p).and_then(|st| {
                     let mut converted = parts.clone();
                     converted.st = &st;
-                    lower_program(&converted, guessed, true, keep, options.per_vertex_center, false)
+                    lower_program(&converted, guessed, true, keep, options.per_vertex_center, false, strict)
                 });
                 if trace {
                     let kind = if predicate::scheduled(parts.p) { "schedule" } else { "if-conversion" };
@@ -447,7 +469,7 @@ fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options
     let st = crate::structure::structure_console(parts.p)?;
     let mut parts = parts.clone();
     parts.st = &st;
-    let lowered = lower_program(&parts, guessed, true, keep, options.per_vertex_center, false);
+    let lowered = lower_program(&parts, guessed, true, keep, options.per_vertex_center, false, strict);
     if trace {
         eprintln!("console flow: {} bytes of code, {why}: {}", parts.native.code.len(), match &lowered {
             Ok(_) => "translated".to_string(),
@@ -455,6 +477,11 @@ fn lower_flows(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options
         });
     }
     lowered
+}
+
+/// A compute group of one dimension, which a dispatch counted in threads can end in a part of.
+pub(super) fn one_row(native: &NativeProgram) -> bool {
+    matches!(&native.io, StageIo::Cs(cs) if cs.threads[0] > 1 && cs.threads[1..] == [1, 1])
 }
 
 /// The per-lane lowering with the retries of [`retry::lower_limited`]: a
@@ -467,31 +494,31 @@ fn lower_program_limited(
     guessed: bool,
     keep: Option<&KeptOutputs>,
     options: &super::Options,
+    strict: Option<&super::Strict>,
 ) -> Result<Lowered, ShaderError> {
     let (pvc, limits) = (options.per_vertex_center, options.thread_limits);
     let literal = !options.disable_literal_halves;
-    let first = lower_program_literal(parts, guessed, keep, pvc, literal, limits);
+    let first = lower_program_literal(parts, guessed, keep, pvc, literal, limits, strict);
     let counted = |l: &Lowered| {
         l.user_data
             .iter()
             .any(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
     };
-    let one_row = matches!(
-        &parts.native.io,
-        StageIo::Cs(cs) if cs.threads[0] > 1 && cs.threads[1..] == [1, 1]
-    );
-    if !limits || !one_row || parts.st.limited || first.as_ref().is_ok_and(counted) {
+    if !limits || !one_row(parts.native) || parts.st.limited || first.as_ref().is_ok_and(counted) {
         return first;
     }
-    let limited = crate::structure::structure_limited(parts.p).and_then(|st| {
+    let limited = crate::structure::structure_limited(parts.p, parts.st.lockstep).and_then(|st| {
         let native = parts.native;
-        let res = crate::resource::track(parts.p, &native.layout, native.stage, Some(&st))?;
+        // Lockstep has the fast path's (`lockstep::retry`).
+        let res = (!st.lockstep)
+            .then(|| crate::resource::track(parts.p, &native.layout, native.stage, Some(&st)))
+            .transpose()?;
         let parts = Parts {
             st: &st,
-            res: &res,
+            res: res.as_ref().unwrap_or(parts.res),
             ..parts.clone()
         };
-        lower_program_literal(&parts, guessed, keep, pvc, false, limits)
+        lower_program_literal(&parts, guessed, keep, pvc, false, limits, strict)
     });
     match limited {
         Ok(limited) if counted(&limited) => Ok(limited),
@@ -509,8 +536,9 @@ fn lower_program_literal(
     per_vertex_center: bool,
     literal_halves: bool,
     limits: bool,
+    strict: Option<&super::Strict>,
 ) -> Result<Lowered, ShaderError> {
-    let original = lower_program(parts, guessed, false, keep, per_vertex_center, limits);
+    let original = lower_program(parts, guessed, false, keep, per_vertex_center, limits, strict);
     if !literal_halves
         || !parts.host_wave32
         || !parts.native.wave64
@@ -543,6 +571,7 @@ fn lower_program(
     keep: Option<&KeptOutputs>,
     per_vertex_center: bool,
     limits: bool,
+    strict: Option<&super::Strict>,
 ) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     #[cfg(test)]
@@ -566,11 +595,29 @@ fn lower_program(
                 parts, &bad, keep, per_vertex_center, &plan, &found, console, guessed, console_cf,
             );
         lower.barycentrics = barycentrics;
-        let r = lower.run(limits);
+        lower.strict = strict;
+        if let Some(strict) = strict {
+            strict.console.set(false);
+            strict.guessed.set(false);
+        }
+        let mut r = lower.run(limits);
         let found = found.into_inner();
         if !found.is_empty() {
             plan.extend(found);
             continue;
+        }
+        if let Some(strict) = strict.filter(|s| s.console.get() && !console) {
+            strict.missed.set(true);
+            if strict.before_lockstep.get() {
+                strict.asked.set(true);
+                return Err(ShaderError::Unsupported { offset: 0, what: "a lane mask read on the console's lanes" });
+            }
+            console = true;
+            continue;
+        }
+        if let Some(strict) = strict.filter(|s| s.guessed.get()) {
+            strict.missed.set(true);
+            r = r.and(Err(unsupported(0, "a lane mask whose bit for some lanes is a guess")));
         }
         match r {
             Ok(l) => return Ok(l),
@@ -789,6 +836,8 @@ struct Lower<'a> {
     /// lanes, so lane n is console lane n (in [`Lower::halves`], console
     /// lane n of the half the host wave holds).
     console_lanes: bool,
+    /// See [`super::Strict`].
+    strict: Option<&'a super::Strict>,
     /// All lanes follow console control flow; EXEC guards vector instructions.
     console_cf: bool,
     predication: Option<predicate::Predication>,
@@ -1043,6 +1092,7 @@ type UniformBit = (Bool, bool, Vec<(Atom, bool)>);
 type PendingMask = (V, usize, usize, Option<(Value, Value)>);
 /// What a value holding a lane mask read as a number stops with.
 const LANE_MASK: Why = "a lane mask read as data";
+const ENTRY_SCC: Why = "SCC on entry";
 const MASK_CYCLE: Why = "a lane mask whose lanes depend on its own value";
 const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 /// [`Lower::mask_number`]'s refusals that [`Lower::mask_half_number`] shares.
@@ -1817,6 +1867,7 @@ impl<'a> Lower<'a> {
             has_discard: false,
             src0: None,
             console_lanes,
+            strict: None,
             console_cf,
             predication: (multi_console && !synchronized)
                 .then(predicate::Predication::default),
@@ -2970,10 +3021,12 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             output_store_args: self.s.m.written_prefix_call_args("dx.op.storeOutput."),
             #[cfg(test)]
-            // Also the console flow's and lockstep's, whose every thread runs every block: tests
-            // of their lanes' values.
-            values: (self.synchronized || self.console_cf || self.x.st.lockstep)
-                .then(|| self.s.m.test_program()),
+            // For tests of the lanes' values. (`parts`: threads may take different blocks.)
+            values: Some({
+                let mut program = self.s.m.test_program();
+                program.parts = !(self.synchronized || self.console_cf || self.x.st.lockstep);
+                program
+            }),
             #[cfg(test)]
             uses_lane_index: self.s.m.has_function("dx.op.waveGetLaneIndex"),
             #[cfg(test)]
@@ -2994,7 +3047,7 @@ impl<'a> Lower<'a> {
             cbuffer_rows: self.s.m.written_calls("dx.op.cbufferLoadLegacy.i32"),
             #[cfg(test)]
             unary_f32: self.s.m.written_unary_f32_flushes(),
-            dxil: self.s.finish(),
+            dxil: self.s.finish_if_ordered().ok_or_else(|| unsupported(0, "a value used before it is made"))?,
             user_data,
             samplers: self.samplers,
         })
@@ -3260,9 +3313,13 @@ impl<'a> Lower<'a> {
                     None if self.pops && self.x.io.initialized_sgprs == Some(n + 1) => {
                         Val::I32(self.s.m.i32(1 << 16))
                     }
+                    // A guess: clear where the wave starts. No compiler's program reads it there.
+                    None if matches!(n, 106 | 107) && (self.x.st.lockstep || self.console_cf) => {
+                        Val::I32(self.s.m.i32(0))
+                    }
                     None => Val::Missing("a hardware SGPR input"),
                 },
-                Reg::Scc => Val::Missing("SCC on entry"),
+                Reg::Scc => Val::Missing(ENTRY_SCC),
                 Reg::V(_) => match io_inputs.get(&v) {
                     Some(&Input::VertexId)
                         if self.rect_pass.as_ref().is_some_and(|rp| rp.vid_val == v) =>
@@ -4115,6 +4172,9 @@ impl<'a> Lower<'a> {
             None => (v, false),
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+        if !self.console_lanes && self.mask_data == MaskData::Console {
+            self.want_console_lanes();
+        }
         // `Atom::Quad` evaluates to `true` as an EXEC derivative shortcut (`atom`), not the
         // mask's quad-expanded bits: route any `s_wqm`-derived mask through `mask_number`.
         let has_quad = self
@@ -4133,7 +4193,33 @@ impl<'a> Lower<'a> {
             && !self.x.st.literal
             && !self.ballots.contains_key(&lo)
         {
-            let xy = self.mask_number(lo)?;
+            match self.mask_number(lo) {
+                Ok(xy) => {
+                    self.ballots.insert(lo, xy);
+                }
+                // A compare made in whole quads: in lockstep each lane has its own bit of those
+                // (`Atom::Quad`) if the `s_wqm` has a number, and the ballot is exact.
+                Err(why) => {
+                    let support = self.x.st.bools.support(m);
+                    let known = self.x.st.lockstep
+                        && !own_number
+                        && self.x.st.active.contains(&lo)
+                        && support.iter().all(|a| match a {
+                            Atom::Quad(v) => *v != lo && self.mask_dword(*v).is_ok(),
+                            _ => true,
+                        });
+                    if !known {
+                        return Err(why);
+                    }
+                }
+            }
+        }
+        // So has an `s_wqm`'s in lockstep, where `Atom::Quad` asks for this number.
+        if self.x.st.lockstep
+            && self.x.st.bools.support(m).contains(&Atom::Quad(lo))
+            && !self.ballots.contains_key(&lo)
+            && let Ok(xy) = self.mask_number(lo)
+        {
             self.ballots.insert(lo, xy);
         }
         let (x, y) = match self.ballots.get(&lo) {
@@ -6871,7 +6957,21 @@ impl<'a> Lower<'a> {
             Atom::Uniform(v) if self.x.st.literal && !self.group_scalars.contains(&v) => {
                 Err("an SCC value that may differ between 32-lane halves")
             }
-            Atom::Uniform(v) if self.console_cf => self.scc_bit(v),
+            Atom::Uniform(v) if self.console_cf => {
+                // Asked for elsewhere than here (a mask of an earlier block, a join's edge once every
+                // block is lowered): where SCC is made.
+                let (cur, ir) = match self.def_block.get(&v) {
+                    Some(&b) if at != self.cur && b != self.cur_ir => {
+                        (self.tail[b].ok_or("SCC written after its use")?, b)
+                    }
+                    _ => (self.cur, self.cur_ir),
+                };
+                let was = (self.cur, self.cur_ir);
+                (self.cur, self.cur_ir) = (cur, ir);
+                let bit = self.scc_bit(v);
+                (self.cur, self.cur_ir) = was;
+                bit
+            }
             Atom::Uniform(v) => match self.get(v)? {
                 Val::Bit(x) => Ok(x),
                 Val::I32(x) => {
@@ -6915,6 +7015,19 @@ impl<'a> Lower<'a> {
             // shortcut: "some lane of the quad is set" is taken as true: the
             // lanes it adds only feed derivatives, and exports keep their own
             // masks. Wrong if such a section had a side effect.
+            // In lockstep EXEC alone keeps a lane out of code its wave runs, so there the lane
+            // takes its bit of the mask's number, where that is known.
+            Atom::Quad(v) if self.x.st.lockstep && self.opaque_open.insert(v) => {
+                let high = self.pair_high(v).or_else(|| self.mask_high(v));
+                let was = std::mem::replace(&mut self.mask_ok, true);
+                let words = self.i32_of(v).and_then(|lo| Ok((lo, high.map(|h| self.i32_of(h)).transpose()?)));
+                self.mask_ok = was;
+                self.opaque_open.remove(&v);
+                Ok(match words {
+                    Ok((lo, hi)) => self.lane_bit(at, lo, hi),
+                    Err(_) => self.s.m.bool(true),
+                })
+            }
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
@@ -13377,7 +13490,11 @@ impl<'a> Lower<'a> {
                     let m = m
                         .and_then(|(m, high)| match st.lockstep {
                             true => st.select_mask(m, high),
-                            false => st.masks.get(&m).copied(),
+                            false => st.masks.get(&m).copied().or_else(|| {
+                                // A constant's bit. Lockstep first: a sum not made may count as 0.
+                                self.guess();
+                                st.other.get(&m).copied().filter(|&m| m == Bool::TRUE || m == Bool::FALSE)
+                            }),
                         })
                         .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
@@ -13577,27 +13694,18 @@ impl<'a> Lower<'a> {
                     row
                 };
                 let source = self.s.m.bin(c, Bin::Or, row, pick);
-                // In a partial row the selector can name an absent lane
-                // even with no explicit EXEC guard. With FI clear, use a
-                // ballot and a live index for the DXIL lane read.
-                let same_row_active = if !cross_row && v.opsel & 1 == 0 {
-                    Some(self.host_lane_active(source, guard, false))
-                } else {
-                    None
-                };
+                // In a partial row, or a block some lanes skip, the selector
+                // can name an absent lane even with no explicit EXEC guard.
+                // With FI clear, use a ballot and a live index for the DXIL
+                // lane read.
+                let src_active =
+                    (v.opsel & 1 == 0).then(|| self.host_lane_active(source, guard, false));
                 let source =
-                    same_row_active.map_or(source, |on| self.s.m.select(c, on, source, lane));
+                    src_active.map_or(source, |on| self.s.m.select(c, on, source, lane));
                 let value = self.read_lane(value, source);
 
                 // With FI clear, guest EXEC controls whether the source
                 // contributes. BOUND_CTRL selects zero or keeps the old dst.
-                let src_active = same_row_active.or_else(|| {
-                    let active = guard.filter(|_| v.opsel & 1 == 0)?;
-                    let active = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
-                    let active = self.read_lane(active, source);
-                    let zero = self.s.m.i32(0);
-                    Some(self.s.m.cmp(c, pred::NE, active, zero))
-                });
                 if let Some(src_active) = src_active {
                     if v.opsel & 2 != 0 {
                         let zero = self.s.m.i32(0);
@@ -13734,28 +13842,8 @@ impl<'a> Lower<'a> {
                 let mut r = self.read_in_half(x, src);
                 // Without `fi:1` (opsel bit 0), reading an inactive lane yields 0
                 // (`bound_ctrl:1`, opsel bit 1) or keeps the destination's old value.
-                if v.opsel & 1 == 0
-                    && let Some(on) = guard
-                {
-                    let i32t = self.s.t.i32;
-                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                    let ballot = self
-                        .s
-                        .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
-                    let (lo, hi) = (
-                        self.s.m.extract(c, ballot, 0),
-                        self.s.m.extract(c, ballot, 1),
-                    );
-                    let active = if self.host32 {
-                        let k31 = k(self, 31);
-                        let in_half = self.s.m.bin(c, Bin::And, src, k31);
-                        let bit = self.s.m.bin(c, Bin::LShr, lo, in_half);
-                        let one = k(self, 1);
-                        let bit = self.s.m.bin(c, Bin::And, bit, one);
-                        self.s.m.cmp(c, pred::NE, bit, k0)
-                    } else {
-                        self.lane_bit_of(c, src, lo, hi)
-                    };
+                if v.opsel & 1 == 0 {
+                    let active = self.host_lane_active(src, guard, false);
                     let fallback = if v.opsel & 2 != 0 {
                         k0
                     } else if let Some(Operand::Vector { reg, .. }) = v.dst
@@ -16555,7 +16643,7 @@ impl<'a> Lower<'a> {
             if k == n || !self.joins_masks(arg, &mut Vec::new()) {
                 continue;
             }
-            some = true;
+            some |= self.one_trip(b, k, n);
             let budget = std::cell::Cell::new(4096);
             if !self.mask_clear_in(arg, &on_n, &mut Vec::new(), &budget) {
                 return false;
@@ -16757,7 +16845,7 @@ impl<'a> Lower<'a> {
             let Some(&m) = st.masks.get(arg).filter(|_| k != n) else {
                 continue;
             };
-            some = true;
+            some |= self.one_trip(b, k, n);
             let mut lanes = on_n.clone();
             lanes.push((m, true));
             if st.bools.meet(&lanes) {
@@ -16765,6 +16853,37 @@ impl<'a> Lower<'a> {
             }
         }
         some
+    }
+
+    /// Whether the wave may have run the block of edge `k` into `b` when lanes come by edge `n`:
+    /// not where one enters a loop and the other goes round it.
+    fn one_trip(&self, b: usize, k: usize, n: usize) -> bool {
+        let back = |k: usize| self.dominates(b, self.x.p.blocks[b].preds[k]);
+        match self.strict {
+            Some(strict) if back(k) != back(n) => {
+                strict.missed.set(true);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// What is lowered now is a guess: a compute program goes to lockstep, if that takes it.
+    fn guess(&self) {
+        if let Some(strict) = self.strict.filter(|_| self.mask_data == MaskData::Console) {
+            strict.guessed.set(true);
+        }
+    }
+
+    /// A compute program takes a mask's number, or a lane's bit of a number, through a join the
+    /// structure does not follow, on the host's lanes: goes again on the console's, except where
+    /// that asks for wider waves than the host has (D3DMetal then runs nothing).
+    fn want_console_lanes(&self) {
+        let x = self.x;
+        let wider = x.native.wave64 && x.narrow_waves && !x.wave32_host && !x.host_wave32;
+        if let Some(strict) = self.strict.filter(|_| !wider) {
+            strict.console.set(true);
+        }
     }
 
     /// Whether, at a per-lane join `b` that edge `n` reaches by a per-lane branch, another edge
@@ -19894,6 +20013,13 @@ impl<'a> Lower<'a> {
                 if regs.is_empty() {
                     break;
                 }
+                // The program's own SCC is still there past a compare lockstep adds.
+                if super::lockstep::added(block, i) {
+                    if inst.reads.iter().any(|r| regs.contains(&r.0)) {
+                        tainted.extend(inst.writes.iter().map(|w| w.1));
+                    }
+                    continue;
+                }
                 let guard = st.guards[b][i];
                 if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
                     return false;
@@ -20668,13 +20794,24 @@ impl<'a> Lower<'a> {
                     ) if read && self.overwritten_movreld_edge(b, phi, n).is_some() => {
                         self.s.m.undef(self.s.t.i32)
                     }
+                    // A guess, as for VCC: SCC is clear where the wave starts.
+                    (Some(Val::Missing(ENTRY_SCC)), true)
+                        if read && (self.x.st.lockstep || self.console_cf) =>
+                    {
+                        self.s.m.bool(false)
+                    }
                     (Some(Val::Bit(_)), false) if read => {
                         retry.push((phi.value, "an SCC joined with SGPR values"));
                         continue 'phi;
                     }
                     // A lane mask joined with data at a join every lane
-                    // enters along one edge, read as an SCC vote.
-                    _ if read && bit && self.x.st.scc_votes.contains_key(&arg) => {
+                    // enters along one edge, read as an SCC vote. So is a mask operation's SCC,
+                    // where all the wave's lanes run the block that makes it.
+                    _ if read
+                        && bit
+                        && (self.x.st.scc_votes.contains_key(&arg)
+                            || (self.x.st.lockstep || self.console_cf) && self.mask_scc.contains_key(&arg)) =>
+                    {
                         match self.get(arg).and_then(|v| match v {
                             Val::Bit(x) => Ok(x),
                             _ => Err("an SCC without a value"),
@@ -20940,14 +21077,21 @@ impl<'a> Lower<'a> {
                     // Guess, as there: where the whole wave skips the region, the data this edge
                     // brings is a reused register the code never reads as a mask.
                     (None, _) if !uniform && self.no_mask_lane_through_joins(b, &phi.args, n) => {
+                        let known = self.x.st.other.get(&arg).copied().filter(|&m| {
+                            !self.x.st.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_) | Atom::Quad(_)))
+                        });
+                        if known.is_some_and(|m| m != Bool::FALSE) {
+                            self.guess();
+                        }
                         self.s.m.bool(false)
                     }
                     // A per-lane join in compute where the register holds data written along
                     // this edge only (a descriptor, a constant, a constant-buffer dword loaded in
                     // a region the other lanes skip: the compiler reused a register the mask was
                     // dead in, so lanes coming along it read no mask from it). With console lanes
-                    // the lane's bit of the number, as at a uniform join; else, or where it is no
-                    // number, 0. Only data made from no mask (`made_without_masks`) counts. Data
+                    // the lane's bit of the number, as at a uniform join; else a number of all lanes
+                    // or none is that bit, and any other asks for those lanes. 0 where it is no
+                    // number. Only data made from no mask (`made_without_masks`) counts. Data
                     // from before the region (an old value the region's mask replaces for every
                     // lane on the console, the saved EXEC say) stays refused.
                     // VIctory-macOS 6f8fe556 (the ray-traced shadows' BVH walks).
@@ -20965,6 +21109,13 @@ impl<'a> Lower<'a> {
                             Some(&Val::I32(word)) if self.console_lanes => {
                                 self.read_number(arg, None);
                                 self.lane_bit(qb, word, None)
+                            }
+                            Some(&Val::I32(word)) => {
+                                let all = self.all_or_none(word, None);
+                                if all.is_none() {
+                                    self.want_console_lanes();
+                                }
+                                self.s.m.bool(all.unwrap_or(false))
                             }
                             _ => self.s.m.bool(false),
                         }
